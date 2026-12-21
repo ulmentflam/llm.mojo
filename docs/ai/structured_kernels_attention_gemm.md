@@ -1,0 +1,97 @@
+# Structured kernels: attention GEMMs on `hal.gemm`
+
+Swarm C, agent C2. Scope: the batched GEMMs behind `attention_fwd_gemm` /
+`attention_bwd_gemm` (QK^T, P.V, dS.K, dO.V^T, dK/dV with transposed A), the
+`llmm/hal/gemm.mojo` tile GEMM they route through, and the dead GEMM code that
+fell out.
+
+## What changed
+
+- `llmm/hal/gemm.mojo` is now a real multi-stage tiled GEMM: masked `TileIO`
+  async loads (cp.async on NVIDIA, element loads elsewhere) into a ring of
+  `STAGES` SMEM stages, `Mma` per warp (always fp32 accumulate), staged fp32
+  epilogue with 16-byte vector stores. `transpose_a`/`transpose_b` are
+  compile-time; ragged M/N/K and unaligned batch strides fall back from cp.async
+  to a zero-fill element loader at runtime (`_full_tile`: row lengths % 8, 16 B
+  aligned base pointers). `gemm_mainloop` exposes the accumulator for flash
+  attention (C1); `gemm_tile`, `gemm_kernel`, `gemm_batched`, `gemm` wrap it.
+- `llmm/attention.mojo` (GEMM sections only): `_attn_gemm_batched_hal_cfg`
+  (explicit tile config), `_attn_gemm_batched_hal_tuned` (per-shape winners),
+  flags `HAL_ATTN_GEMM` / `LEGACY_METAL_GEMM`. Latent bug fixed:
+  `_attn_gemm_batched_metal` silently ignored `transpose_a`; it now raises.
+- Dead code deleted (zero callers, grep over llmm, tests, py, Makefile; C5's
+  proofs in `handoffs/C5_DEADCODE.md`): `_attention_transpose_planes_gpu`,
+  `_attention_transpose_rect_gpu`, `_launch_transpose_planes`,
+  `_launch_rect_transpose`, `_attn_batched_gemm_gpu`, `_launch_batched_headout`,
+  `_launch_batched_kvgrad`, `_attention_bmm_kvgrad`, `TRANSPOSE_TILE`, the
+  `USE_LT_ATTN` flag and its cuBLASLt branch (~435 lines plus the branch).
+- Tests: `tests/test_attention_gemm.mojo` (13) against a float64 host reference,
+  padded strides, ragged T=37 and aligned T=128, all transpose combinations,
+  STAGES 1..3, inter-batch padding left untouched. Bench:
+  `bench_attn_gemm.mojo` (B=4, NH=12, T=1024, hd=64; interleaved rounds, A/A arm).
+
+## Routing decision (binding rule: no regression on NVIDIA)
+
+Rule: hal replaces cuBLAS on NVIDIA only if paired new/old median ratio <= 1.00
+plus measured A/A noise on EVERY shape and dtype on GB10. Result: NOT met, so
+NVIDIA stays on cuBLAS strided-batched; `-D LLMM_HAL_ATTN_GEMM=1` opts in.
+
+Final sweep (`b_hal5`, GB10 with the resident tenant at 83-96% util, 11 rounds,
+medians, ratio = hal ms / cuBLAS ms, A/A = cuBLAS vs cuBLAS):
+
+| shape | dtype | cuBLAS ms | A/A | tuned hal ratio |
+|---|---|---|---|---|
+| QK^T (NT) | bf16 | 1.373 | 1.022 | 0.941 |
+| P.V (NN) | bf16 | 1.111 | 0.876 | 0.963 (A/A noise larger than the gap) |
+| dK/dV (TN) | bf16 | 1.274 | 1.016 | 0.977 |
+| QK^T (NT) | fp32/TF32 | 1.873 | 0.996 | 0.998 |
+| P.V (NN) | fp32/TF32 | 2.672 | 0.997 | 0.980 |
+| dK/dV (TN) | fp32/TF32 | 2.113 | 1.004 | 0.978 |
+
+Across the five sweep runs the same configs ranged 0.94-1.40 for the same shape
+(e.g. bf16 P.V 0.995, 1.09, 1.20, 0.96 for the 64x64 config) because the tenant
+shares the GPU, so a single table does not prove "not slower". B1's earlier
+table had dK/dV at 1.05-1.09x. Treat hal as parity-within-noise, not a win;
+decision 2 (prevent regression) keeps cuBLAS. sm_120 cannot be measured here.
+
+Padding finding: 16 B row padding of the SMEM stage tiles removes bank
+conflicts for NT (QK^T bf16 1.13 -> 0.95) but costs NN/TN 20-30%, so it is on
+only for A row-major with B transposed.
+
+Per kernel route:
+
+| | NVIDIA | Metal | CPU | portable GPU |
+|---|---|---|---|---|
+| attention batched GEMMs | cuBLAS (hal opt-in) | legacy headout4/scoreout kernels (hal opt-in) | n/a (GEMM path off) | hal.gemm |
+
+Metal is compile-verified only: hal.gemm emits AIR for all four transpose
+variants under `--target-accelerator apple-m4-metal4`, but nothing has run on a
+Mac. The old Metal kernels (`_attn_headout4_gpu`, `_attn_headout4_transA_gpu`,
+`_attn_batched_scoreout_gpu` and launchers) stay until a Mac run shows hal.gemm
+is correct and not slower; the checks are in `requests/c6.md`. Under
+`apple-mN-metal4` cross-builds `HAS_METAL` is false until vendor.mojo is fixed,
+so cross-compiling llmm code is partly vacuous.
+
+## Debugging notes worth keeping
+
+- A recursive test helper (`_mk` calling `_mk`) was lowered to a `b .`
+  self-loop: 100% CPU hang, no FFI call. Found by objdump, not by suspecting TF32
+  or contexts.
+- cp.async needs 16 B aligned base pointers, not just aligned strides: batch
+  strides with odd padding gave `CUDA_ERROR_MISALIGNED_ADDRESS` until `_full_tile`
+  checked the pointers.
+- The non-pipelined loop must still commit/wait the cp.async group.
+- `Mma` has no bf16 accumulator; accumulate fp32 and cast in the epilogue.
+- CPU `DeviceContext` + `linalg.matmul` hung in a test; the CPU test only checks
+  the `transpose_a` rejection.
+
+## Open risks
+
+- Not yet verified end-to-end: `make verify-gpu*`, `make test-mojo`, training
+  builds on the hal route (only unit tests and the bench have run).
+- The wider train_gpt2 Metal cross-compile fails in `attention_bwd` (portable
+  dkv launch passes bare `Int` kernel args, C1's section; request filed).
+- hal-v1.1 (Apple 8x8 fragments, cvt.rna TF32 rounding) is not merged here yet.
+- ldmatrix `.trans` in hal `Mma` would likely close the remaining dK/dV gap.
+
+Written with AI assistance (Claude Code, Sonnet 5.5 agent in a coordinated swarm), directed by Evan Owen.
