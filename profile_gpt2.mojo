@@ -2,6 +2,7 @@ from std.os import getenv
 from std.sys import argv, exit, has_accelerator
 from max.gpu.host.info import is_cpu
 from max.gpu.host import DeviceContext
+from llmm.vendor import CPU_CTX_TARGET, GPU_CTX_TARGET
 from std.time import global_perf_counter_ns
 
 
@@ -63,9 +64,10 @@ def run_profile[
 ](
     B: Int, T: Int, num_layers: Int, num_steps: Int, trace_path: String
 ) raises -> None:
-    var ctx: DeviceContext[]
+    comptime CT = CPU_CTX_TARGET if is_cpu[target]() else GPU_CTX_TARGET
+    var ctx: DeviceContext[CT]
     comptime if is_cpu[target]():
-        ctx = DeviceContext(api="cpu")
+        ctx = DeviceContext[CT](api="cpu")
     else:
         ctx = DeviceContext()
 

@@ -19,6 +19,7 @@ pass even if the union were omitted entirely.
 
 
 from max.gpu.host import DeviceContext
+from llmm.vendor import CPU_CTX_TARGET, GPU_CTX_TARGET
 from max.algorithm import sync_parallelize
 from std.math import ceildiv
 from std.bit import pop_count
@@ -252,7 +253,7 @@ def test_union_makes_row_lists_rank_invariant() raises:
     IDENTICAL run lists. Without the union step this test fails while every
     existing ZeRO test still passes, because they all feed every rank the same
     batch."""
-    var ctx = DeviceContext(api="cpu")
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
     comptime N = 2
     var coord = heap_alloc[CpuCoordinator](1)
     coord[] = CpuCoordinator(N)
@@ -437,7 +438,7 @@ def test_divergent_range_lists_are_rejected() raises:
     """The identical-range-lists invariant was documented but unenforced, and
     violating it corrupts silently rather than hanging. The guard must turn
     that into a loud error."""
-    var ctx = DeviceContext(api="cpu")
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
     comptime N = 2
     comptime OPT = 16
     var coord = heap_alloc[CpuCoordinator](1)
@@ -751,7 +752,7 @@ def test_row_sparse_matches_dense_with_divergent_tokens() raises:
     in llmm/zero.mojo and docs/ai/test_zero_hang.md. Before that fix, a
     scratch build of this test hung 3/3 at a 60 s cap. After it, the same
     build passed 100/100 runs in under 0.1 s each."""
-    var ctx = DeviceContext(api="cpu")
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
     comptime N = 2
     comptime OPT = WTE_ELEMS // N
     var coord = heap_alloc[CpuCoordinator](1)

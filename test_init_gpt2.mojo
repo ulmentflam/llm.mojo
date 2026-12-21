@@ -19,6 +19,7 @@ from std.sys import argv, exit
 from std.math import sqrt
 
 from max.gpu.host import DeviceContext
+from llmm.vendor import CPU_CTX_TARGET, GPU_CTX_TARGET
 
 from train_gpt2 import GPT2, Parameters, ZERO_INIT_PROJ, _parameter_name
 
@@ -31,7 +32,7 @@ def main() raises:
     if len(args) > 1:
         ref_path = String(args[1])
 
-    var ctx = DeviceContext(api="cpu")
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
     var mojo = GPT2["cpu", 1, False]("d12", rank=0, zero_stage=0, ctx=ctx)
     var ref_model = GPT2["cpu", 1, False](ref_path, rank=0, zero_stage=0, ctx=ctx)
 

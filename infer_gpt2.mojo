@@ -1,8 +1,11 @@
 from std.sys import argv, exit, has_accelerator
 from std.os import getenv
 from max.gpu.host import DeviceContext
+from max.gpu.host.info import is_cpu
+from llmm.vendor import CPU_CTX_TARGET, GPU_CTX_TARGET
 
 
+from llmm.head_layout import null_mut_ptr
 from llmm.memory import MutMemPtr, ImmutMemPtr, heap_alloc
 from llmm.sampler import random_f32
 from llmm.tokenizer import Tokenizer, safe_print
@@ -106,7 +109,12 @@ def refuse_stock_safetensors_in_flagged_build(checkpoint_path: String) raises:
 def run_infer[
     target: StaticString,
 ](checkpoint_path: String, gen_max_length: Int, seed: UInt64) raises -> None:
-    var ctx = DeviceContext()
+    comptime CT = CPU_CTX_TARGET if is_cpu[target]() else GPU_CTX_TARGET
+    var ctx: DeviceContext[CT]
+    comptime if is_cpu[target]():
+        ctx = DeviceContext[CT](api="cpu")
+    else:
+        ctx = DeviceContext()
     refuse_stock_safetensors_in_flagged_build(checkpoint_path)
 
     var model = GPT2[target, 1](
@@ -132,8 +140,7 @@ def run_infer[
     var tokenizer = Tokenizer("gpt2_tokenizer.bin")
 
     var gen_tokens = heap_alloc[Scalar[DType.int32]](gen_max_length)
-    var zero = 0
-    var null_int32_ptr = MutMemPtr[DType.int32](unsafe_from_address=zero)
+    var null_int32_ptr = null_mut_ptr[DType.int32]()
     var rng_state = seed
 
     # Warm-up: forward() lazily allocates activations sized to its FIRST call's
@@ -172,7 +179,12 @@ def run_eval[
 ](
     checkpoint_path: String, eval_path: String, batch_size: Int, seq_len: Int
 ) raises -> None:
-    var ctx = DeviceContext()
+    comptime CT = CPU_CTX_TARGET if is_cpu[target]() else GPU_CTX_TARGET
+    var ctx: DeviceContext[CT]
+    comptime if is_cpu[target]():
+        ctx = DeviceContext[CT](api="cpu")
+    else:
+        ctx = DeviceContext()
     refuse_stock_safetensors_in_flagged_build(checkpoint_path)
 
     var model = GPT2[target, 1](
@@ -221,7 +233,12 @@ def run_loss[
 ](
     checkpoint_path: String, data_path: String, batch_size: Int, seq_len: Int
 ) raises -> None:
-    var ctx = DeviceContext()
+    comptime CT = CPU_CTX_TARGET if is_cpu[target]() else GPU_CTX_TARGET
+    var ctx: DeviceContext[CT]
+    comptime if is_cpu[target]():
+        ctx = DeviceContext[CT](api="cpu")
+    else:
+        ctx = DeviceContext()
     refuse_stock_safetensors_in_flagged_build(checkpoint_path)
     var model = GPT2[target, 1](
         checkpoint_path,

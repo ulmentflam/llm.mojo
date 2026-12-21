@@ -41,7 +41,7 @@ from train_gpt2 import GPT2, Parameters, GPT2_DTYPE, UNTIED_HEAD
 def dump_tensor[
     dtype: DType
 ](
-    ctx: DeviceContext[], ptr: MutMemPtr[dtype], n: Int, path: String
+    ctx: DeviceContext, ptr: MutMemPtr[dtype], n: Int, path: String
 ) raises -> None:
     var host_buf = ctx.enqueue_create_host_buffer[dtype](n)
     ctx.enqueue_copy(
@@ -71,7 +71,7 @@ def dump_tensor[
 def dump_global[
     dtype: DType
 ](
-    ctx: DeviceContext[],
+    ctx: DeviceContext,
     ptr: MutMemPtr[dtype],
     n: Int,
     out_dir: String,
@@ -89,7 +89,7 @@ def _zero_pad2(n: Int) -> String:
 def dump_per_layer[
     dtype: DType
 ](
-    ctx: DeviceContext[],
+    ctx: DeviceContext,
     ptr: MutMemPtr[dtype],
     num_layer: Int,
     per_layer_n: Int,
