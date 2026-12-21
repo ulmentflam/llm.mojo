@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Token sampler (Mojo `llmm.sampler`, `max_gpt2_common.sample_softmax`, `tests/_sampler_reference.py`) subtracts the max logit before exp and accumulates norm and cdf in float64: llm.c's raw expf underflows to 0 below about -87.3, GPT-2 logits at <|endoftext|> positions are -90..-222, so every term was 0 and the n-1 fallback (token 50256) fired every time, producing <|endoftext|> streams. Deliberate behaviour change: draws no longer match llm.c's.
 - A dataloader shard that fails to open raises a catchable error again (it
   aborted on the first Mojo 1.3 build); `split` skips absent planes by
   comparing against the placeholder; `matmul` asserts at compile time that the
