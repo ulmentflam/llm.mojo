@@ -49,7 +49,7 @@ def dump_tensor[
         dst_ptr=rebind[Pointer[Scalar[dtype], MutAnyOrigin]](
             host_buf.unsafe_ptr().as_unsafe_any_origin()
         ),
-        src_ptr=rebind[Pointer[Scalar[dtype], ImmutAnyOrigin]](
+        src_ptr=rebind[Pointer[Scalar[dtype], ImmAnyOrigin]](
             ptr.as_unsafe_any_origin()
         ),
         size=n,

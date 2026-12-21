@@ -173,12 +173,6 @@ struct TraceProfiler(Movable):
         self.has_t0 = False
         self.t0_ns = 0
 
-    # Build a tracer from an environment variable holding the output path. An
-    # unset/empty variable yields a disabled tracer.
-    @staticmethod
-    def from_env(name: String = "LLMM_PROFILE_TRACE") -> Self:
-        return Self(getenv(name))
-
     def _append(mut self, frag: String):
         if self.n_events > 0:
             self.body += ","

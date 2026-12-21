@@ -76,7 +76,7 @@ def _read_scale(
         dst_ptr=rebind[Pointer[Scalar[DType.float32], MutAnyOrigin]](
             host_buf.unsafe_ptr().as_unsafe_any_origin()
         ),
-        src_ptr=rebind[Pointer[Scalar[DType.float32], ImmutAnyOrigin]](
+        src_ptr=rebind[Pointer[Scalar[DType.float32], ImmAnyOrigin]](
             state.scale.unsafe_ptr().as_unsafe_any_origin()
         ),
         size=1,

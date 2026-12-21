@@ -44,11 +44,6 @@ comptime ROTARY_BASE = 1024.0
 comptime ROTARY_BLOCK = 128
 
 
-def rotary_pairs(head_dim: Int) -> Int:
-    """Number of rotated pairs per head (the non-identity ones): hd / 4."""
-    return head_dim // 4
-
-
 def rotary_table_host(max_seq_len: Int, head_dim: Int) -> List[Float32]:
     """fp32 [cos | sin] table, each [max_seq_len, hd/4] row-major.
 
