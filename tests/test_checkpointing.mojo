@@ -238,7 +238,7 @@ def _append_bytes(path: String, k: Int) raises:
     var builtins = Python.import_module("builtins")
     var f = builtins.open(path, "ab")
     _ = f.write(builtins.bytes(k))
-    f.close()
+    f^.close()
 
 
 def _truncate_bytes(path: String, k: Int) raises:
@@ -741,7 +741,7 @@ def test_state_checkpoint_sharded_muon_t6() raises:
         var short = open(path, "r").read_bytes()
         var f = open(path, "w")
         f.write_bytes(short[: len(short) - 4])
-        f.close()
+        f^.close()
         assert_equal(
             _raises_with(
                 path,
@@ -1224,7 +1224,7 @@ def _plant_magic(path: String, magic: Int) raises:
     var f = builtins.open(path, "r+b")
     _ = f.seek(0)
     _ = f.write(struct_.pack("<i", magic))
-    f.close()
+    f^.close()
 
 
 def test_peek_model_arch_flags_accepts_the_legacy_llm_c_magic() raises:
@@ -1284,7 +1284,7 @@ def test_unflagged_init_note_names_the_missing_bits() raises:
 def _write_text(path: String, text: String) raises:
     var f = open(path, "w")
     f.write(text)
-    f.close()
+    f^.close()
 
 
 def _hf_arch_refusal(config_text: String, expected: Int) raises -> String:

@@ -45,7 +45,7 @@ struct EvalDataLoader:
     var current_example_index: Int  # The next example we would read
 
     # File handle and header info.
-    var eval_file: FileHandle
+    var eval_file: Optional[FileHandle]
     var header_bytes: Int
     var longest_example_bytes: Int
 
@@ -84,7 +84,7 @@ struct EvalDataLoader:
         self.can_fit_examples = batch_size // ASSUMED_NUM_COMPLETIONS
 
         self.eval_file = open(filename, "r")
-        var header_bytes = self.eval_file.read_bytes(self.header_bytes)
+        var header_bytes = self.eval_file.value().read_bytes(self.header_bytes)
         if len(header_bytes) < self.header_bytes:
             raise Error(
                 "EvalDataLoader error: header is too short in file " + filename
@@ -148,7 +148,7 @@ struct EvalDataLoader:
         # llmm/dataloader.mojo — only ever does absolute seeks. Examples are
         # small (bounded by longest_example_bytes), so this costs nothing
         # measurable for a one-shot eval pass.)
-        _ = self.eval_file.seek(Int(self.header_bytes))
+        _ = self.eval_file.value().seek(Int(self.header_bytes))
         for i in range(self.start_example_index):
             _ = self._read_example_payload(i)
         self.current_example_index = self.start_example_index
@@ -160,7 +160,9 @@ struct EvalDataLoader:
         # the delimiter/index, and returns the payload as a uint16 list
         # (label, num_completions, context_length, context tokens, then each
         # completion as [length, tokens...]).
-        var subheader_bytes = self.eval_file.read_bytes(6)  # 3 * sizeof(uint16)
+        var subheader_bytes = self.eval_file.value().read_bytes(
+            6
+        )  # 3 * sizeof(uint16)
         if len(subheader_bytes) < 6:
             raise Error("EvalDataLoader error: truncated example sub-header")
         var subheader_ptr = rebind[Pointer[UInt8, MutUntrackedOrigin]](
@@ -186,7 +188,7 @@ struct EvalDataLoader:
             raise Error(
                 "EvalDataLoader error: non-positive example payload size"
             )
-        var raw_bytes = self.eval_file.read_bytes(payload_bytes)
+        var raw_bytes = self.eval_file.value().read_bytes(payload_bytes)
         if len(raw_bytes) < payload_bytes:
             raise Error("EvalDataLoader error: truncated example payload")
         var raw_ptr = rebind[Pointer[UInt8, MutUntrackedOrigin]](
@@ -271,13 +273,17 @@ struct EvalDataLoader:
 
     def close(mut self):
         try:
-            self.eval_file.close()
+            if self.eval_file:
+                var old = self.eval_file.take()
+                old^.close()
         except:
             pass
 
     def __deinit__(deinit self):
         try:
-            self.eval_file.close()
+            if self.eval_file:
+                var old = self.eval_file.take()
+                old^.close()
         except:
             pass
         if self.has_allocated:

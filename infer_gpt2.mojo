@@ -80,7 +80,7 @@ def refuse_stock_safetensors_in_flagged_build(checkpoint_path: String) raises:
     """
     if ARCH_FLAGS == 0 or not checkpoint_path.endswith(".safetensors"):
         return
-    var slash_idx = checkpoint_path.rfind("/")
+    var slash_idx = checkpoint_path.rfind("/").or_else(-1)
     var config_dir = String(
         checkpoint_path[byte=0:slash_idx]
     ) if slash_idx >= 0 else String(".")
@@ -239,7 +239,7 @@ def run_loss[
     var file = open(data_path, "r")
     _ = file.read_bytes(256 * 4)  # llm.c data header
     var raw = file.read_bytes((n + 1) * 2)
-    file.close()
+    file^.close()
     if len(raw) < (n + 1) * 2:
         raise Error("data shard shorter than B*T+1 tokens")
     var inputs = heap_alloc[Scalar[DType.int32]](n)

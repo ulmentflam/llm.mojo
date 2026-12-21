@@ -302,7 +302,7 @@ def write_model_checkpoint[
     var file = open(path, "w")
     write_buffer[DType.int32](file, header, CHECKPOINT_HEADER_SIZE)
     write_buffer[dtype](file, params, num_parameters)
-    file.close()
+    file^.close()
     header.unsafe_free()
 
 
@@ -351,7 +351,7 @@ def peek_model_header(path: String) raises -> ModelHeader:
     """
     var file = open(path, "r")
     var header = read_model_header(file)
-    file.close()
+    file^.close()
     return header^
 
 
@@ -366,7 +366,7 @@ def peek_model_arch_flags(path: String) raises -> Int:
     var file = open(path, "r")
     var header = heap_alloc[Int32](CHECKPOINT_HEADER_SIZE)
     read_and_copy[DType.int32](file, header, CHECKPOINT_HEADER_SIZE)
-    file.close()
+    file^.close()
     var magic = Int(header.unsafe_load(0))
     var flags = Int(header.unsafe_load(MODEL_FLAGS_SLOT))
     header.unsafe_free()
@@ -397,7 +397,7 @@ def read_model_checkpoint[
     var header = read_model_header(file)
     var num_parameters = header.config.num_parameters()
     if capacity < num_parameters:
-        file.close()
+        file^.close()
         raise Error(
             "Checkpoint error: params buffer too small (need "
             + String(num_parameters)
@@ -411,7 +411,7 @@ def read_model_checkpoint[
     )
     var file_bytes = Int(getsize(path))
     if file_bytes != expect_bytes:
-        file.close()
+        file^.close()
         raise Error(
             "Checkpoint error: model file "
             + path
@@ -426,7 +426,7 @@ def read_model_checkpoint[
             + ")"
         )
     read_and_copy[dtype](file, params_out, num_parameters)
-    file.close()
+    file^.close()
     return header^
 
 
@@ -495,14 +495,14 @@ def write_state_checkpoint[
     write_buffer[dtype](file, v_memory, n_v)
     if state.muon_ownership_version != 0:
         if not muon_m_memory:
-            file.close()
+            file^.close()
             header.unsafe_free()
             raise Error(
                 "Checkpoint error: muon_ownership_version set but no"
                 " muon_m_memory given"
             )
         write_buffer[dtype](file, muon_m_memory.value(), state.muon_shard_elems)
-    file.close()
+    file^.close()
     header.unsafe_free()
 
 
@@ -593,7 +593,7 @@ def read_state_checkpoint[
     ) or (
         expect_process_rank >= 0 and state.process_rank != expect_process_rank
     ):
-        file.close()
+        file^.close()
         raise Error(
             "Cannot resume: state file "
             + path
@@ -611,7 +611,7 @@ def read_state_checkpoint[
     var want_owner = Bool(muon_m_out)
     var have_owner = state.muon_ownership_version != 0
     if want_owner != have_owner:
-        file.close()
+        file^.close()
         raise Error(
             "Cannot resume: state file "
             + path
@@ -624,7 +624,7 @@ def read_state_checkpoint[
         state.muon_ownership_version != 1
         or state.muon_shard_elems != expect_muon_shard_elems
     ):
-        file.close()
+        file^.close()
         raise Error(
             "Cannot resume: state file "
             + path
@@ -642,7 +642,7 @@ def read_state_checkpoint[
     var expect_bytes = head_bytes + (shard_num_parameters + n_v + n_mu) * elem
     var file_bytes = Int(getsize(path))
     if file_bytes != expect_bytes:
-        file.close()
+        file^.close()
         raise Error(
             "Cannot resume: state file "
             + path
@@ -670,7 +670,7 @@ def read_state_checkpoint[
     # size, which would otherwise load a prefix of m and v silently). This
     # catches a file that grew between the size check and the read.
     var trailing = file.read_bytes(1)
-    file.close()
+    file^.close()
     if len(trailing) != 0:
         raise Error(
             "Cannot resume: state file "
