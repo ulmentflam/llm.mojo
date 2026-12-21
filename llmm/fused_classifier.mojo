@@ -432,7 +432,7 @@ def _chunk_merge(
 ) -> Tuple[Scalar[DType.float32], Scalar[DType.float32]]:
     """Online-softmax merge of a running (max, sum-exp) pair with one tile's
     pair. Both `exp` arguments are <= 0 by construction, so neither factor can
-    overflow; an empty tile arrives as (MIN_FINITE, 0) and is absorbed as a
+    overflow; an empty tile arrives as (min_finite, 0) and is absorbed as a
     no-op."""
     var m_new = max(m_run, m_tile)
     var s_new = s_run * exp(m_run - m_new) + s_tile * exp(m_tile - m_new)
@@ -469,7 +469,7 @@ def chunked_ce_pass1_cpu[
             # leading dimension is an arbitrary runtime value. An aligned load
             # off a misaligned base faults.
             var base = row * tile_ld
-            var m_tile = Scalar[DType.float32].MIN_FINITE
+            var m_tile = Scalar[DType.float32].min_finite
             var s_tile = Scalar[DType.float32](0)
             for c in range(valid_cols):
                 var x = tile_ptr[unsafe_offset=base + c].cast[DType.float32]()
@@ -527,7 +527,7 @@ def chunked_ce_pass1_gpu[
         # Scalar, block-strided (hence coalesced) reads. Deliberately NOT the
         # 128-bit vectorized form used on the full-row path: a tile's leading
         # dimension is a runtime value with no alignment guarantee.
-        var m_t = Scalar[DType.float32].MIN_FINITE
+        var m_t = Scalar[DType.float32].min_finite
         var s_t = Scalar[DType.float32](0)
         for c in range(tid, valid_cols, BLOCK_SIZE):
             var x = tile_ptr[unsafe_offset=base + c].cast[DType.float32]()
