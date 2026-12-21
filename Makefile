@@ -13,7 +13,13 @@ export MOJO_PYTHON_LIBRARY
 TRAIN_MOJO_SRC := train_gpt2.mojo
 TRAIN_BIN := build/train_gpt2
 TRAIN_RUNNER := scripts/run_train_gpt2.sh
-MOJO_INCLUDES := -I .
+# macOS only: build for the Metal 4 deployment target of this chip
+# (apple-m<N>-metal4). Release/acquire atomics (hal CounterPipeline) are
+# rejected on plain metal:N, and relaxed atomics are wrong on Apple (Mac probe
+# runs 1-2, pb_pipe_own). Empty on Linux, so NVIDIA/CPU builds are unchanged.
+METAL4_CHIP := $(shell [ "$$(uname -s)" = Darwin ] && sysctl -n machdep.cpu.brand_string 2>/dev/null | sed -n 's/^Apple M\([0-9][0-9]*\).*/\1/p')
+MOJO_TARGET_FLAGS := $(if $(METAL4_CHIP), --target-accelerator apple-m$(METAL4_CHIP)-metal4,)
+MOJO_INCLUDES := -I .$(MOJO_TARGET_FLAGS)
 # Link libm explicitly: from-scratch weight init (llmm/rand.mojo) draws Gaussian
 # noise via sinf/cosf, which the backend fuses into sincosf — a libm symbol that
 # the AOT linker otherwise reports as "DSO missing from command line".
@@ -424,7 +430,12 @@ check: lint build-mojo build build-profile compile-rest
 # not compile ON PURPOSE. Gating on them would mean a red board by design.
 COMPILE_ONLY_MOJO := bench_collectives.mojo bench_gemm.mojo \
                      bench_gemm_vocab_tiles.mojo dump_grads_gpt2.mojo \
-                     infer_gpt2.mojo test_gpt2.mojo
+                     infer_gpt2.mojo test_gpt2.mojo \
+                     bench_attn_gemm.mojo bench_attn_portable.mojo
+# NVIDIA-only: bench_attn_flash forces BR=BC=64 flash tiles whose SMEM assert
+# fails on Metal (the trainer never routes flash there), and bench_hal_vs_cublas
+# uses sm_80+ mma shapes and cuBLASLt. Both build for the native NVIDIA target.
+COMPILE_ONLY_MOJO_NVIDIA := bench_attn_flash.mojo bench_hal_vs_cublas.mojo
 
 compile-rest: | $(PIXI_STAMP)
 	@fail=0; \
@@ -434,6 +445,11 @@ compile-rest: | $(PIXI_STAMP)
 			-o /dev/null "$$f" || fail=1; \
 	done; \
 	if [ "$(HAS_NVIDIA_GPU)" = 1 ]; then \
+		for f in $(COMPILE_ONLY_MOJO_NVIDIA); do \
+			echo "==> compile-only: $$f"; \
+			$(PIXI) run mojo build $(MOJO_INCLUDES) $(MOJO_LINK_FLAGS) \
+				-o /dev/null "$$f" || fail=1; \
+		done; \
 		echo "==> compile-only: calibrate_fp8_scales.mojo (-D LLMM_PRECISION=fp8)"; \
 		$(PIXI) run mojo build -D LLMM_PRECISION=fp8 $(MOJO_INCLUDES) \
 			$(MOJO_LINK_FLAGS) -o /dev/null calibrate_fp8_scales.mojo || fail=1; \

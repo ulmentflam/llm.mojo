@@ -58,7 +58,10 @@ through `MutKernelPtr`; out of scope.
 `gpu_trace_begin/end` (kernel side, thread 0 of each block) on top of `hal.trace`'s
 `KernelTrace` / `trace_event`. Host side emits one Perfetto "X" event per block
 (`pid=1`, `tid=block`) into the existing `TraceProfiler`. `globaltimer` and the host perf
-counter are different clocks, so the GPU lane is rebased to its own first event.
+counter are different clocks, so the GPU lane has its own origin: `TraceProfiler.complete(gpu_clock=True)`
+rebases to the first GPU event (`gpu_t0_ns`), separate from the host `t0_ns`. (The first version passed raw
+`globaltimer` values through the host origin, which underflowed UInt64 when host events were present; V4 M1,
+fixed in I2 and covered by a mixed host+GPU check in the test.) The `process_name` metadata is emitted once.
 
 Off by default (`-D LLMM_TRACE_GPU=1` turns it on). Proof that the ABI/PTX is unchanged when off
 (sm_121, `probe_c5/trace_ptx.mojo`, `--target-accelerator sm_121 --emit asm`): the kernel
@@ -72,15 +75,31 @@ byte-identical after name normalisation (3 `.param`s, 0 `globaltimer`); with the
 
 `_assert_ctx_matches_target[target](ctx)` now guards every public matmul entry point that has both
 (`matmul_fwd_lowp/fp4`, `matmul_bias_bwd`, `matmul_bwd`, `matmul_lm_head_fwd/bwd_tile`, d_input/d_weight/bwd for lowp and fp4),
-not only fwd/d_input/d_weight. The original d_input/d_weight guard had demoted their docstrings to dead string literals;
+not only fwd/d_input/d_weight, plus (I2, V4 L2) the three direct vendor GEMMs `lowp_gemm_devscale`,
+`lowp_gemm_fp4` and `bf16_control_gemm`. Compile-fail probe (`target="gpu"` + `DeviceContext[CPU_CTX_TARGET]`):
+`bf16_control_gemm` now fails with the guard message and built silently before; for `lowp_gemm_devscale` / `lowp_gemm_fp4`
+the same pairing is rejected before and after, but by the downstream `compile_function` constraint (the L1 masking), so the
+guard there is defence in depth, not a new rejection. The original d_input/d_weight guard had demoted their docstrings to dead string literals;
 the guard now sits below the docstring. Attention (Metal GEMM call sites) is requested from C1/C2.
+
+### 4b. TestSuite exit status (V6 INFO-4, checked in I2)
+
+V6 saw a failing TestSuite binary exit 0. It does not reproduce on this toolchain (Mojo 1.3.0): a one-test file whose
+test fails (`TestSuite.discover_tests[__functions_in_module()]().run()` in `main() raises`) exits rc=1, directly, through a
+pipe (PIPESTATUS), through `gpu_slot.sh` and through `scripts/test_log.py`. The stdlib `TestSuite.run()` raises an
+`Error(report)` when `report.failures > 0`, and an uncaught raise from `main` is a non-zero exit. All 48 test files
+use this form; the 6 with a cleanup step wrap it as `try: ...run() except e: cleanup; raise e^`, which keeps the
+non-zero exit. So no change to `tests/_gpu_test_common.mojo` and nothing to rewrite. If an rc=0 is seen again, look for a
+masking `| tee`/`|| true` in the calling script, or a main that catches the error (the only way `.run()` returns).
+`make test-mojo` gates on the rc and on the parsed summary.
 
 ## 5. Gates
 
 - `make lint` passes on every commit. All six `train_gpt2` configs (default, `LLMM_BF16`, fp8, fp4, `WORLD_SIZE=16`) build; all
-  43 test/tool entrypoints build.
+  test/tool entrypoints build (the count grew with the hal merge; `make check` is the authority).
 - `make verify-cpu`, `make verify-gpu`, `make verify-gpu-tf32`: pass. `make test-mojo`: 35 files, 336 passed, 1 skipped, 0 failed
-  (equal to the mojo-1.3 baseline).
+  at C5's original run (equal to the mojo-1.3 baseline then). Stale after the hal merge (V4 L3): on I2's tree (sc/i2, mojo-1.3 @ 8b41684 plus I2) it is
+  45 files, 405 passed, 1 skipped, 0 failed.
 - Perf neutrality (bf16, B=4 T=1024, 14 steps, steps 4-14 medians, old = mojo-1.3 `g1-perf` binary, new = sc/c5, 5 interleaved
   pairs in one gpu_slot window, GPU shared with a ~39 GB stratum tenant at 96% util): old 320.8 326.6 300.0 325.0 324.9 ms,
   new 300.3 323.9 315.2 295.4 328.7 ms; paired new/old 0.936 0.992 1.050 0.909 1.012, median 0.992. A/A (old vs old,

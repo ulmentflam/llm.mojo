@@ -1,5 +1,5 @@
 from extensibility import register
-from std.memory import stack_allocation
+from std.memory import OpaquePointer, stack_allocation
 from std.math import ceildiv
 from layout import TileTensor
 from layout.coord import Coord
@@ -92,7 +92,7 @@ def _fp8_gemm_lock() -> Pointer[Atomic[Int32], MutUntrackedOrigin]:
     var p = heap_alloc[Scalar[DType.int32]](1)
     p[unsafe_offset=0] = 0
     external_call["KGEN_CompilerRT_InsertGlobal", NoneType](
-        StringSlice(name), p.unsafe_bitcast[NoneType]()
+        StringSpan(name), p.unsafe_bitcast[NoneType]()
     )
     var winner = _get_global_or_null(name)
     if winner:
@@ -904,6 +904,7 @@ def lowp_gemm_devscale[
     via quantize_dual_devscale, because the same tensor at the same scale is
     also needed in another orientation elsewhere this step.
     """
+    _assert_ctx_matches_target[target](ctx)
     comptime assert is_gpu[target](), (
         "lowp_gemm_devscale is GPU-only; low-precision kernels are never"
         " instantiated for the cpu target"
@@ -1305,6 +1306,7 @@ def lowp_gemm_fp4[
     16 a^T b) passes extra_scale=1/16 to recover the untransformed result
     for free.
     """
+    _assert_ctx_matches_target[target](ctx)
     comptime assert is_gpu[target](), (
         "lowp_gemm_fp4 is GPU-only; low-precision kernels are never"
         " instantiated for the cpu target"
@@ -1412,6 +1414,7 @@ def bf16_control_gemm[
     reference), which isolates GEMM/readback harness issues from kernel
     numerics.
     """
+    _assert_ctx_matches_target[target](ctx)
     comptime assert is_gpu[target](), "bf16_control_gemm is GPU-only"
     _matmul_cublaslt[DType.bfloat16, True, False](
         d_ptr,

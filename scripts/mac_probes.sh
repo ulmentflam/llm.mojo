@@ -59,6 +59,9 @@ EXTRA_PROBES=(
   "t:test_hal_reduce|tests/test_hal_reduce.mojo|-I tests"
   "t:test_hal_pipeline|tests/test_hal_pipeline.mojo|-I tests @METAL4"
   "t:test_hal_launch|tests/test_hal_launch.mojo|-I tests"
+  "t:test_attention_flash|tests/test_attention_flash.mojo|-I tests @METAL4"
+  "t:test_attention_gemm|tests/test_attention_gemm.mojo|-I tests"
+  "t:test_attention_gemm_hal|tests/test_attention_gemm.mojo|-I tests -D LLMM_HAL_ATTN_GEMM=1"
 )
 
 # CROSS mode also builds every hal kernel for real through tests/mac/hal_xc.mojo (a
