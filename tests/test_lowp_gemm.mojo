@@ -57,15 +57,8 @@ def _bits_of_fp8[dtype: DType](x: Scalar[dtype]) -> UInt8:
 # ===----------------------------------------------------------------------=== #
 
 
-def _sat(x: Float32, max_normal: Float32) -> Float32:
-    # Mojo 1.3's SIMD.cast wraps on overflow where 1.2's host fp8 cast
-    # saturated; clamp the oracle's input so it keeps the saturating semantics
-    # the manual encoder is specified against.
-    return min(max(x, -max_normal), max_normal)
-
-
 def _check_encode_decode(x: Float32) raises:
-    var e4_native = _sat(x, E4M3_MAX).cast[DType.float8_e4m3fn]()
+    var e4_native = x.cast[DType.float8_e4m3fn]()
     var e4_native_bits = _bits_of_fp8(e4_native)
     var e4_manual = encode_e4m3(x)
     assert_true(
@@ -84,7 +77,7 @@ def _check_encode_decode(x: Float32) raises:
         "e4m3 decode mismatch x=" + String(x),
     )
 
-    var e5_native = _sat(x, E5M2_MAX).cast[DType.float8_e5m2]()
+    var e5_native = x.cast[DType.float8_e5m2]()
     var e5_native_bits = _bits_of_fp8(e5_native)
     var e5_manual = encode_e5m2(x)
     assert_true(
@@ -157,7 +150,7 @@ def test_encode_near_max_no_nan_pattern() raises:
     var mismatches = 0
     var x = Float32(256.0)
     while x <= Float32(480.0):
-        var native = _bits_of_fp8(_sat(x, E4M3_MAX).cast[DType.float8_e4m3fn]())
+        var native = _bits_of_fp8(x.cast[DType.float8_e4m3fn]())
         var manual = encode_e4m3(x)
         if native != manual:
             mismatches += 1
@@ -181,7 +174,7 @@ def test_encode_near_max_no_nan_pattern() raises:
     var mismatches5 = 0
     var y = Float32(32768.0)
     while y <= Float32(60000.0):
-        var native5 = _bits_of_fp8(_sat(y, E5M2_MAX).cast[DType.float8_e5m2]())
+        var native5 = _bits_of_fp8(y.cast[DType.float8_e5m2]())
         var manual5 = encode_e5m2(y)
         if native5 != manual5:
             mismatches5 += 1
