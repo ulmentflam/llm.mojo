@@ -45,6 +45,7 @@ from std.testing import assert_almost_equal, assert_true, TestSuite
 
 from std.math import ceildiv, exp, log
 from max.gpu.host import DeviceContext
+from llmm.vendor import CPU_CTX_TARGET, GPU_CTX_TARGET
 
 from llmm.memory import (
     MutMemPtr,
@@ -281,7 +282,7 @@ def test_production_geometry_chunks_and_pads() raises:
 
 
 def test_loss_matches_float64_log_sum_exp() raises:
-    var ctx = DeviceContext(api="cpu")
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
 
     var logits = _alloc(ROWS * V_P)
     _fill_logits(logits, 3)
@@ -324,7 +325,7 @@ def test_late_max_forces_the_rescale() raises:
     # earlier tiles accumulate against a stale, much smaller max and must be
     # corrected. A missing rescale inflates the loss by exp(spike - early_max),
     # i.e. by orders of magnitude, not by rounding.
-    var ctx = DeviceContext(api="cpu")
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
 
     var logits = _alloc(ROWS * V_P)
     _fill_logits(logits, 11)
@@ -362,7 +363,7 @@ def test_early_max_needs_no_rescale() raises:
     # The mirror image: max in the FIRST tile, so every later merge takes the
     # `m_tile < m` side of the branch and must leave the running sum alone apart
     # from adding its own down-scaled contribution.
-    var ctx = DeviceContext(api="cpu")
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
 
     var logits = _alloc(ROWS * V_P)
     _fill_logits(logits, 5)
@@ -403,7 +404,7 @@ def test_early_max_needs_no_rescale() raises:
 
 
 def test_dlogits_match_float64_reference_everywhere() raises:
-    var ctx = DeviceContext(api="cpu")
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
 
     var logits = _alloc(ROWS * V_P)
     _fill_logits(logits, 7)
@@ -449,7 +450,7 @@ def test_dlogits_match_float64_reference_everywhere() raises:
 def test_dlogits_padding_is_exactly_zero() raises:
     # Not "close to zero" — exactly zero. The backward GEMMs read the [V, V_p)
     # columns as real data.
-    var ctx = DeviceContext(api="cpu")
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
 
     var logits = _alloc(ROWS * V_P)
     _fill_logits(logits, 2)
@@ -485,7 +486,7 @@ def test_dlogits_sum_to_zero_per_row() raises:
     # sum_c (p_c - onehot_c) * dloss = (1 - 1) * dloss = 0. It catches a
     # mis-normalized sum-exp — the thing chunking is most likely to break —
     # even if both fp32 paths were wrong the same way.
-    var ctx = DeviceContext(api="cpu")
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
 
     var logits = _alloc(ROWS * V_P)
     _fill_logits(logits, 13)
@@ -525,7 +526,7 @@ def test_tile_width_one_still_works() raises:
     # Degenerate chunking: 37 tiles of one column each. Every merge sees a
     # single-element tile, which is the harshest test of the recurrence's
     # seeding and of the padding handling.
-    var ctx = DeviceContext(api="cpu")
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
 
     var logits = _alloc(ROWS * V_P)
     _fill_logits(logits, 17)
@@ -564,7 +565,7 @@ def test_all_padding_tile_is_absorbed() raises:
     # tile at 30 is ENTIRELY padding and its `valid_cols` is 0. The merge must
     # absorb it as a no-op rather than poisoning the running max with the
     # MIN_FINITE sentinel an empty reduction produces.
-    var ctx = DeviceContext(api="cpu")
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
 
     var logits = _alloc(ROWS * V_P)
     _fill_logits(logits, 23)

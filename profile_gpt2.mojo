@@ -2,6 +2,8 @@ from std.os import getenv
 from std.sys import argv, exit, has_accelerator
 from max.gpu.host.info import is_cpu
 from max.gpu.host import DeviceContext
+from std.sys.info import CompilationTarget
+from llmm.vendor import CPU_CTX_TARGET, GPU_CTX_TARGET
 from std.time import global_perf_counter_ns
 
 
@@ -60,20 +62,21 @@ def _env_int(name: String, default: Int) raises -> Int:
 
 def run_profile[
     target: StaticString,
+    CT: CompilationTarget,
 ](
     B: Int, T: Int, num_layers: Int, num_steps: Int, trace_path: String
 ) raises -> None:
-    var ctx: DeviceContext[]
+    var ctx: DeviceContext[CT]
     comptime if is_cpu[target]():
-        ctx = DeviceContext(api="cpu")
+        ctx = DeviceContext[CT](api="cpu")
     else:
-        ctx = DeviceContext()
+        ctx = DeviceContext[CT]()
 
     # Build the GPT-2 124M model from the checkpoint matching the build dtype:
     # the bf16 build (-D LLMM_BF16) loads the bf16 weights, fp32 the fp32 ones.
     comptime use_bf16 = GPT2_DTYPE == DType.bfloat16
     comptime checkpoint = "gpt2_124M_bf16.bin" if use_bf16 else "gpt2_124M.bin"
-    var model = GPT2[target, 1](
+    var model = GPT2[target, CT, 1](
         checkpoint,
         rank=0,
         zero_stage=0,
@@ -203,7 +206,7 @@ def main() raises -> None:
             print("bf16 build supports only the GPU target (CPU stays fp32).")
             exit(1)
         comptime if has_accelerator():
-            run_profile["gpu"](B, T, layers, steps, trace_path)
+            run_profile["gpu", GPU_CTX_TARGET](B, T, layers, steps, trace_path)
         else:
             print(
                 "No accelerator detected on this host; GPU profiling"
@@ -213,7 +216,9 @@ def main() raises -> None:
     else:
         if target == "gpu":
             comptime if has_accelerator():
-                run_profile["gpu"](B, T, layers, steps, trace_path)
+                run_profile["gpu", GPU_CTX_TARGET](
+                    B, T, layers, steps, trace_path
+                )
             else:
                 print(
                     "No accelerator detected on this host; GPU profiling"
@@ -221,7 +226,7 @@ def main() raises -> None:
                 )
                 exit(1)
         elif target == "cpu":
-            run_profile["cpu"](B, T, layers, steps, trace_path)
+            run_profile["cpu", CPU_CTX_TARGET](B, T, layers, steps, trace_path)
         else:
             print("Unknown target:", target, "(expected 'cpu' or 'gpu')")
             exit(1)
