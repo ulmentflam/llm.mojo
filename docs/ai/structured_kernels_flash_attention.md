@@ -7,8 +7,8 @@ portable sections only), `tests/test_attention_flash.mojo` (new),
 ## Result in one paragraph
 
 A new FlashAttention-2 forward and backward (head_dim 64) written on `hal.Mma`
-and `hal.TileIO` is **1.5x faster end to end than the cuBLAS GEMM attention on
-GB10** (bf16 and TF32 fp32), and ~200x faster than the old scalar portable
+and `hal.TileIO` is **1.4x faster end to end than the cuBLAS GEMM attention on
+GB10** (bf16 and TF32 fp32; V9's paired step ratio 0.718 / 0.712, C1's own 1.5x was against a heavier tenant), and ~200x faster than the old scalar portable
 kernels. The forward alone is NOT a win (the GEMM backward then has to recompute
 QK^T because no P is stored), so the two ship together. The old TensorCore flash
 forward and `USE_FLASH_FWD` are deleted. Metal is compile-verified only (not run
@@ -205,7 +205,7 @@ every row, so no A/A column was needed to call it).
   (trainers, verify binaries, tests, benches); the A/B arms are the final code.
 - `make test-mojo` equivalent (all 43 `tests/test_*.mojo` built and run on GB10,
   one file at a time): 0 failed; per-file counts equal C5's mojo-1.3 run for every
-  file it covers; new files here: test_attention_flash 11, test_attention_gemm 13,
+  file it covers; new files here: test_attention_flash 11 (13 after F1; final tree: 13), test_attention_gemm 13 (final tree: 15),
   test_hal_* (gemm 8, launch 5, mma 9, pipeline 4, reduce 11, tile_io 3, trace 2).
 - `tests/test_attention_flash`: 13/13 (F1; 11/11 when C1 wrote this).
 - verify-gpu-tf32 (fp32 default path, now flash): loss 5.2695193, steps 0.37800196

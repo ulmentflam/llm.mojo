@@ -96,8 +96,8 @@ is correct and not slower; the checks are in `requests/c6.md`. (`HAS_METAL` is t
   TF32 kernel for 16-aligned shapes under COMPUTE_32F on this handle.
 - The portable-GPU row of the older table ("hal.gemm") described a route that
   cannot run: `_attn_gemm_batched` is only reached when USE_GEMM_ATTENTION.
-- The wider train_gpt2 Metal cross-compile fails in `attention_bwd` (portable
-  dkv launch passes bare `Int` kernel args, C1's section; request filed).
+- The train_gpt2 Metal cross-compile failure in `attention_bwd` (bare `Int` kernel
+  args) was fixed by C1; it builds for `apple-m4-metal4` on the final tree.
 - ldmatrix `.trans` in hal `Mma` would likely close the remaining dK/dV gap.
 
 Written with AI assistance (Claude Code, Sonnet 5.5 agent in a coordinated swarm), directed by Evan Owen.

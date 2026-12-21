@@ -124,8 +124,8 @@ The fp8 and fp4 kernels have no Metal path (cuBLASLt).
 - verify-cpu, verify-gpu, verify-gpu-tf32 all pass on the final tree. Full
   `make test-mojo` was run by V6 on sc/c4 (42 files, 376 passed, 0 failed) and
   again on the integration tree by I1 (see commit).
-- hal-v1 was not announced when this was written; the branch merges `sc/c0` at
-  `aee8f1b` (`tile_io.mojo` is identical to the earlier uncommitted copy the
+- hal-v1 was not announced when this was written; the branch merged `sc/c0` at
+  `aee8f1b` (everything is merged on mojo-1.3 now) (`tile_io.mojo` is identical to the earlier uncommitted copy the
   kernels were first built against).
 - `layernorm.mojo` has a comment naming the deleted `matmul_bias_bwd_gpu`
   (C3's file, left).

@@ -99,14 +99,15 @@ masking `| tee`/`|| true` in the calling script, or a main that catches the erro
   test/tool entrypoints build (the count grew with the hal merge; `make check` is the authority).
 - `make verify-cpu`, `make verify-gpu`, `make verify-gpu-tf32`: pass. `make test-mojo`: 35 files, 336 passed, 1 skipped, 0 failed
   at C5's original run (equal to the mojo-1.3 baseline then). Stale after the hal merge (V4 L3): on I2's tree (sc/i2, mojo-1.3 @ 8b41684 plus I2) it is
-  45 files, 405 passed, 1 skipped, 0 failed.
+  45 files, 405 passed, 1 skipped, 0 failed. On the final integration tree (Z1, sc/z1): 46 files, 416 passed, 1 skipped, 0 failed.
 - Perf neutrality (bf16, B=4 T=1024, 14 steps, steps 4-14 medians, old = mojo-1.3 `g1-perf` binary, new = sc/c5, 5 interleaved
   pairs in one gpu_slot window, GPU shared with a ~39 GB stratum tenant at 96% util): old 320.8 326.6 300.0 325.0 324.9 ms,
   new 300.3 323.9 315.2 295.4 328.7 ms; paired new/old 0.936 0.992 1.050 0.909 1.012, median 0.992. A/A (old vs old,
   adjacent runs) swings 0.92-1.08, so the window is noisy to about +-5%; the bar (median <= 1.00 + A/A) holds. The final step-14 loss is identical
   (3.796651 both), and the two binaries are the same size, as expected for deletions of comptime-dead code.
-- Metal: `--target-accelerator apple-m4-metal4` currently FAILS on the unmodified mojo-1.3 code (attention.mojo ~5324
-  `enqueue_function` passes bare `Int`); filed to C1/C2. Compile-verified only; never run on a Mac.
+- Metal: `--target-accelerator apple-m4-metal4` failed on the unmodified mojo-1.3 code (attention.mojo `enqueue_function`
+  passed bare `Int`); C1 fixed it (Int64 casts) and `train_gpt2.mojo` cross-compiles again on the final integration tree (Z1,
+  rc=0, 0 errors). Compile-verified only; never run on a Mac.
 
 ## AI use statement
 

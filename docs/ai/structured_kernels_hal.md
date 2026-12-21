@@ -11,7 +11,7 @@ cross-compile targets.
 
 | Target | Status |
 | --- | --- |
-| NVIDIA sm_121 (GB10) | Run-verified: `tests/test_hal_{mma,pipeline,reduce,tile_io,gemm,launch,trace}.mojo` all pass (mma 9, pipeline 4, reduce 10, tile_io 3, gemm 7, launch 5, trace 2). |
+| NVIDIA sm_121 (GB10) | Run-verified: `tests/test_hal_{mma,pipeline,reduce,tile_io,gemm,launch,trace}.mojo` all pass (final tree: mma 9, pipeline 4, reduce 11, tile_io 3, gemm 13, launch 5, trace 2). |
 | NVIDIA sm_120a | Compile-verified (PTX emitted for every hal kernel). |
 | Apple Metal 4 | Probes run once on an M4 Max (see "First Mac run"): release/acquire pipeline, reduce and tile I/O pass; the 16x16 MMA failed and was replaced by 8x8 (hal-v1.1, compile-verified, awaiting the second Mac run). The hal test files themselves have not yet run on the Mac. |
 | CPU | Run-verified for Mma, gemm_tile, reduce, tile copy, launch. |
@@ -89,8 +89,7 @@ Metal builds that use `CounterPipeline` must target `apple-mN-metal4` (plain
 `metal:N` rejects release atomics). `llmm/vendor.mojo` now treats an arch string
 starting with `apple-` as Apple, so `HAS_METAL` and the tests' GPU gates are true
 under that target (before, they were silently false and the GPU tests compiled to
-nothing). The Makefile passes no `--target-accelerator`; the proposed change is
-in `requests/coordinator.md` of the swarm scratchpad.
+nothing). The Makefile now passes `--target-accelerator apple-mN-metal4` on macOS (I2; a no-op on Linux).
 
 ### Mac setup gotcha
 
@@ -121,8 +120,8 @@ MetalToolchain`. If a Mac run fails to build everything, check this first.
   signature requests from C1-C6 (`requests/c0.md`).
 - First Mac batch must pass `test_hal_mma`, `test_hal_tile_io`, `test_hal_reduce`
   and `test_hal_pipeline` (with `@METAL4`) before any Metal path relies on them.
-- `PartialsReduce`, `OnlineSoftmax` and `fast_exp` are exercised by their tests,
-  not yet by a production kernel (C3).
+- (Done by C3: `BlockReducer`, `OnlineSoftmax`, `PartialsReduce` and `fast_exp`
+  now run in production kernels, see structured_kernels_rowwise.md.)
 
 ## AI use statement
 

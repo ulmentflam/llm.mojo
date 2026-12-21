@@ -551,6 +551,72 @@ the one built.
     binary (`_dispatch_world_size`); the binaries differ only through
     `WORLD_SIZE_DEF` (section 5.3).
 
+## 8. Swarm C (structured kernels)
+
+Swarm C moved the hand-written GPU/Metal/CPU kernels onto a small shared layer,
+`llmm/hal/` (tile I/O, Mma, pipeline, reduce, launch, trace, gemm), built on
+Modular's portable pieces, under one rule: no performance regression on NVIDIA.
+Wherever a hal kernel was not measured as not-slower on GB10, the old
+implementation stays the NVIDIA route and the hal one ships for the other targets
+or as an opt-in. Docs, one per family:
+
+- [`structured_kernels_hal_design.md`](structured_kernels_hal_design.md): the plan and the probe results it rests on.
+- [`structured_kernels_hal.md`](structured_kernels_hal.md): what `llmm/hal/` became, departures from the plan, first Mac run.
+- [`structured_kernels_flash_attention.md`](structured_kernels_flash_attention.md): FlashAttention-2 fwd+bwd on hal; the GB10 default.
+- [`structured_kernels_attention_gemm.md`](structured_kernels_attention_gemm.md): the batched attention GEMMs on `hal.gemm`; stays on cuBLAS on NVIDIA.
+- [`structured_kernels_rowwise.md`](structured_kernels_rowwise.md): softmax, fused classifier, LayerNorm, global norm, Muon on hal reducers.
+- [`structured_kernels_lowp.md`](structured_kernels_lowp.md): fp8/fp4 transpose kernels on `TransposeTile`; GEMMs stay on cuBLASLt.
+- [`structured_kernels_cleanup.md`](structured_kernels_cleanup.md): dead code, deprecation sweep, GPU trace hook, ctx/target guard.
+
+### 8.1 Routing after Swarm C
+
+Compile-verified means `--target-accelerator apple-m4-metal4` cross-compiles
+only; nothing in the Metal column that is hal-based has run on a Mac except the
+reduce, tile-copy and release/acquire probes. sm_120 has never been measured
+(no such card on the dev box), so it keeps the pre-Swarm-C route wherever the
+rule needed a measurement.
+
+| Kernel family | NVIDIA GB10 (sm_121) | NVIDIA sm_120 (RTX PRO 6000) | Metal | Portable GPU (`LLMM_FORCE_PORTABLE_GPU`) | CPU |
+| --- | --- | --- | --- | --- | --- |
+| Attention fwd+bwd, head_dim 64 | hal flash (default) | cuBLAS GEMM attention; flash opt-in via `-D LLMM_HAL_FLASH_FWD=1 -D LLMM_HAL_FLASH_BWD=1` | legacy scalar GEMM attention; hal flash opt-in, compile-verified | hal flash (default) | unchanged vectorized row kernel |
+| Attention, head_dim != 64 or fp32 with `LLMM_NO_TF32` | legacy GEMM route | same | same | legacy scalar kernels | unchanged |
+| Attention batched GEMMs (GEMM route only) | cuBLAS strided-batched; `-D LLMM_HAL_ATTN_GEMM=1` opts in | same | legacy kernels; hal.gemm opt-in, compile-verified | not reached (flash route) | not reached |
+| Linear-layer GEMMs | cuBLAS / cuBLASLt (untouched) | same | existing Metal path (untouched) | untouched | untouched |
+| fp8 / fp4 GEMMs and quantize | cuBLASLt; the transpose kernels use `hal.TransposeTile` | same, unmeasured | none (no fp8/fp4 path); wgrad transpose-add uses `TransposeTile`, compile-verified | none | none |
+| Row-wise: softmax, fused classifier, LayerNorm, global norm, Muon momentum | hal `BlockReducer` / `OnlineSoftmax` / `fast_exp` (`ex2.approx.ftz`) | same, unmeasured | same source, accurate `exp`; compile-verified, `pc_reduce` probe passed on M4 Max | same source | softmax keeps its SIMD `vectorize` path; `CpuReducer` elsewhere |
+| Dead code, trace hook, ctx/target guard | all targets (trace is NVIDIA-only; `-D LLMM_TRACE_GPU=1`) | same | guard yes, trace stamps 0 | yes | guard yes |
+
+Headline numbers (each from its doc, GB10 shared with a tenant, paired
+interleaved A/B with an A/A arm): flash step time 0.718x bf16 and 0.712x fp32
+versus GEMM attention (V9); row-wise kernels new/old within A/A noise, most with
+byte-identical PTX; fp8 transposes byte-identical gradients on all 148 tensors;
+attention GEMMs on hal 0.94-1.00x of cuBLAS, parity within noise, so cuBLAS stays.
+
+### 8.2 Open items
+
+1. **The RTX PRO 6000 (sm_120) has not been measured.** Flash, `hal.gemm` and the
+   hal row-wise kernels were only A/B'd on GB10; sm_120 keeps cuBLAS GEMM attention
+   until `bench_attn_flash` and a trainer A/B run on that card.
+2. **Mac run 2 is pending.** Run 1 (M4 Max, family 9) passed the reduce, tile I/O and
+   release/acquire probes, failed the 16x16 MMA (needs GPU family 10) and the relaxed
+   atomics. hal-v1.1 replaced the 16x16 form with 8x8 `simdgroup_matrix`; it is
+   compile-verified only. Run 2 must pass `test_hal_mma`, `test_hal_tile_io`,
+   `test_hal_reduce`, `test_hal_pipeline`, `test_attention_flash` and the
+   `pa_mma_apple` probe before any Metal route moves onto hal (`make mac-probes`).
+3. **fp8 val loss shifts under flash.** 74-step fp8 val is 3.5196 with flash against
+   3.5361 with GEMM attention, both deterministic; `verify-fp8-grads` (already a FAIL
+   on mojo-1.3 and main) changes its table: median cosine improves, the worst
+   tensors get worse. Unexplained; needs an owner.
+4. **cuBLAS `COMPUTE_32F` is not strict for aligned shapes.** Pre-existing: cuBLAS can
+   still pick a TF32 kernel for 16-aligned shapes on this handle, which affects the
+   `LLMM_NO_TF32` verify gate (`verify-gpu`) and why the NO_TF32 attention route
+   stays on cuBLAS.
+5. **The quiet-GPU perf confirmation is pending.** Every Swarm C A/B ran with a
+   resident ~39 GB tenant at 65-96% utilisation, so the paired ratios are
+   trustworthy but absolute step times are about 2.3x inflated and a few-percent
+   difference cannot be ruled out. A final no-regression pass on an idle GPU is
+   still to do.
+
 ## AI use statement
 
 Written with AI assistance (Claude Code, Sonnet agent D1), directed by Evan
@@ -564,3 +630,6 @@ numbers in section 4 were re-read from the logs. The 1.3 behaviours were
 established by compiling and running probes against the installed 1.3.0
 toolchain (the unsafe_dangling, FileHandle and DeviceContext findings) and by
 the CUDA 13.0 headers (the cuBLAS bindings), not from release notes alone.
+
+Section 8 (Swarm C routing and open items) was written by agent Z1 (Sonnet) from the
+`structured_kernels_*.md` docs and the integration tree, directed by Evan Owen.
