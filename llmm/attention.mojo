@@ -1,6 +1,6 @@
 from extensibility import register
 from layout import TileTensor
-from layout.tile_layout import row_major
+from layout.layout import row_major
 from layout.tile_tensor import stack_allocation as tile_stack_allocation
 
 from std.sys import simd_width_of, align_of, is_defined
@@ -11,15 +11,17 @@ from std.utils.index import Index
 from linalg.matmul import matmul
 from linalg.matmul.vendor import blas
 from _cublas.cublas import (
-    cublasGemmStridedBatchedEx,
     ComputeType,
     Algorithm,
     check_cublas_error,
+)
+from llmm.cublas_ext import (
+    cublasGemmStridedBatchedEx,
     _convert_to_cublas_transpose,
 )
 from _cublas.dtype import DataType
 from linalg.matmul.vendor.blas import _get_global_handle
-from layout.tensor_core import TensorCore
+from layout.tensor_core import TensorCore, shape_16x8x16
 from max.gpu.primitives import warp
 from max.gpu.primitives import block
 from extensibility import InputTensor
@@ -1441,12 +1443,8 @@ def _attention_flash_fwd_gpu[
     var m_sh = _flash_sh[DType.float32, 1, BR]()
     var l_sh = _flash_sh[DType.float32, 1, BR]()
 
-    var qk = TensorCore[
-        DType.float32, dtype, Index(16, 8, 16), transpose_b=True
-    ]()
-    var pv = TensorCore[
-        DType.float32, dtype, Index(16, 8, 16), transpose_b=True
-    ]()
+    var qk = TensorCore[DType.float32, dtype, shape_16x8x16, transpose_b=True]()
+    var pv = TensorCore[DType.float32, dtype, shape_16x8x16, transpose_b=True]()
     comptime NWARPS = BR // 16
     comptime NTHREADS = NWARPS * WARP_SIZE
     var t = Int(thread_idx.x)
@@ -1494,16 +1492,14 @@ def _attention_flash_fwd_gpu[
             barrier()
 
             comptime for n in range(BC // 8):
-                var c0 = qk.c_reg_tile_type.stack_allocation().fill(0.0)
+                var c0 = tile_stack_allocation[
+                    DType.float32, address_space=AddressSpace.local
+                ](type_of(qk).c_fragment_layout).fill(0.0)
                 comptime for kk in range(HEAD_DIM // 16):
-                    var qa = qk.load_a(
-                        q_sh.tile[16, 16](warp_id, kk).to_layout_tensor()
-                    )
-                    var kb = qk.load_b(
-                        k_sh.tile[8, 16](n, kk).to_layout_tensor()
-                    )
+                    var qa = qk.load_a(q_sh.tile[16, 16](warp_id, kk))
+                    var kb = qk.load_b(k_sh.tile[8, 16](n, kk))
                     c0 = qk.mma_op(qa, kb, c0)
-                qk.store_d(s_sh.tile[16, 8](warp_id, n).to_layout_tensor(), c0)
+                qk.store_d(s_sh.tile[16, 8](warp_id, n), c0)
             barrier()
 
             if t < BR:
@@ -1543,16 +1539,14 @@ def _attention_flash_fwd_gpu[
             # k-tiles (BC//16 dense MMAs per n) — this is what makes the big-tile
             # version keep the tensor cores busy vs one MMA per n at BC=16.
             comptime for n in range(HEAD_DIM // 8):
-                var oc = pv.c_reg_tile_type.stack_allocation().fill(0.0)
+                var oc = tile_stack_allocation[
+                    DType.float32, address_space=AddressSpace.local
+                ](type_of(pv).c_fragment_layout).fill(0.0)
                 comptime for kk in range(BC // 16):
-                    var pa = pv.load_a(
-                        p_sh.tile[16, 16](warp_id, kk).to_layout_tensor()
-                    )
-                    var vb = pv.load_b(
-                        vt_sh.tile[8, 16](n, kk).to_layout_tensor()
-                    )
+                    var pa = pv.load_a(p_sh.tile[16, 16](warp_id, kk))
+                    var vb = pv.load_b(vt_sh.tile[8, 16](n, kk))
                     oc = pv.mma_op(pa, vb, oc)
-                pv.store_d(pv_sh.tile[16, 8](warp_id, n).to_layout_tensor(), oc)
+                pv.store_d(pv_sh.tile[16, 8](warp_id, n), oc)
             barrier()
             if t < BR:
                 var orow = o_sh.ptr.unsafe_offset(t * HEAD_DIM)
@@ -4420,7 +4414,7 @@ def _attn_gemm_batched_metal[
                 ),
                 row_major(M, N),
             )
-            matmul[transpose_b=True, target="gpu"](c, a, b, ctx=ctx)
+            matmul[transpose_b=True](c, a, b, ctx=ctx)
     else:
         for bh in range(BH):
             var a = TileTensor(
@@ -4441,7 +4435,7 @@ def _attn_gemm_batched_metal[
                 ),
                 row_major(M, N),
             )
-            matmul[transpose_b=False, target="gpu"](c, a, b, ctx=ctx)
+            matmul[transpose_b=False](c, a, b, ctx=ctx)
 
 
 @always_inline

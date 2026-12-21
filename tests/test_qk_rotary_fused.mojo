@@ -82,7 +82,7 @@ def _merge(dq: List[Float32], dk: List[Float32]) -> List[Float32]:
 # --- runners: every one takes/returns plain lists, target picks the context --- #
 
 
-def _with_ctx[target: StaticString]() raises -> DeviceContext:
+def _with_ctx[target: StaticString]() raises -> DeviceContext[]:
     comptime if target == "cpu":
         return DeviceContext(api="cpu")
     else:
