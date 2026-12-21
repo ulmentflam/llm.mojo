@@ -33,12 +33,19 @@ def main() raises:
         ref_path = String(args[1])
 
     var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
-    var mojo = GPT2["cpu", 1, False]("d12", rank=0, zero_stage=0, ctx=ctx)
-    var ref_model = GPT2["cpu", 1, False](ref_path, rank=0, zero_stage=0, ctx=ctx)
+    var mojo = GPT2["cpu", CPU_CTX_TARGET, 1, False](
+        "d12", rank=0, zero_stage=0, ctx=ctx
+    )
+    var ref_model = GPT2["cpu", CPU_CTX_TARGET, 1, False](
+        ref_path, rank=0, zero_stage=0, ctx=ctx
+    )
 
     if mojo.num_parameters != ref_model.num_parameters:
-        print("result gate=init status=fail reason=num_parameters",
-              mojo.num_parameters, ref_model.num_parameters)
+        print(
+            "result gate=init status=fail reason=num_parameters",
+            mojo.num_parameters,
+            ref_model.num_parameters,
+        )
         exit(1)
 
     var ok = True
@@ -52,8 +59,12 @@ def main() raises:
         var nonzero_r = 0
         var sumsq_m = Float64(0.0)
         for i in range(n):
-            var a = mojo.params_memory[unsafe_offset=offset + i].cast[DType.float32]()
-            var b = ref_model.params_memory[unsafe_offset=offset + i].cast[DType.float32]()
+            var a = mojo.params_memory[unsafe_offset=offset + i].cast[
+                DType.float32
+            ]()
+            var b = ref_model.params_memory[unsafe_offset=offset + i].cast[
+                DType.float32
+            ]()
             var d = abs(a - b)
             if d > maxdiff:
                 maxdiff = d
@@ -66,7 +77,13 @@ def main() raises:
         var is_proj = (
             t == Parameters.attn_proj_weight or t == Parameters.proj_weight
         )
-        var is_weight = is_proj or t == Parameters.wpe or t == Parameters.qkv_weight or t == Parameters.fc_weight or t == Parameters.wte
+        var is_weight = (
+            is_proj
+            or t == Parameters.wpe
+            or t == Parameters.qkv_weight
+            or t == Parameters.fc_weight
+            or t == Parameters.wte
+        )
         var tensor_ok = maxdiff <= INIT_TOL
         # Planted-value structure checks (a tolerance alone would pass if both
         # sides were wrongly all-zero).
@@ -97,8 +114,10 @@ def main() raises:
         offset += n
 
     print(
-        "result gate=init zero_init_proj=" + String(ZERO_INIT_PROJ)
-        + " status=" + String("pass" if ok else "fail")
+        "result gate=init zero_init_proj="
+        + String(ZERO_INIT_PROJ)
+        + " status="
+        + String("pass" if ok else "fail")
     )
     if not ok:
         exit(1)

@@ -31,6 +31,7 @@ from std.os import makedirs
 from std.os.path import exists
 
 from max.gpu.host import DeviceContext
+from llmm.vendor import GPU_CTX_TARGET
 
 from llmm.memory import MutMemPtr, heap_alloc
 from llmm.io import write_buffer, read_and_copy
@@ -120,10 +121,11 @@ def main() raises:
         "gpt2_124M_untied_bf16.bin" if GPT2_DTYPE
         == DType.bfloat16 else "gpt2_124M_untied.bin"
     ) if UNTIED_HEAD else (
-        "gpt2_124M_bf16.bin" if GPT2_DTYPE == DType.bfloat16 else "gpt2_124M.bin"
+        "gpt2_124M_bf16.bin" if GPT2_DTYPE
+        == DType.bfloat16 else "gpt2_124M.bin"
     )
     comptime state_path = "gpt2_124M_untied_debug_state.bin" if UNTIED_HEAD else "gpt2_124M_debug_state.bin"
-    var model = GPT2["gpu", 1, False](
+    var model = GPT2["gpu", GPU_CTX_TARGET, 1, False](
         checkpoint,
         rank=0,
         zero_stage=0,

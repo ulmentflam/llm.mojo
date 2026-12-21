@@ -81,7 +81,7 @@ def _fill_batch(x: MutMemPtr[DType.int32], y: MutMemPtr[DType.int32]):
 
 
 def _run_two_steps(
-    ctx: DeviceContext,
+    ctx: DeviceContext[CPU_CTX_TARGET],
     stall: Bool,
     out_grads: MutMemPtr[DType.float32],
 ) raises:
@@ -102,7 +102,9 @@ def _run_two_steps(
     var x = heap_alloc[Scalar[DType.int32]](B * T)
     var y = heap_alloc[Scalar[DType.int32]](B * T)
     _fill_batch(x, y)
-    var model = GPT2["cpu", 1](CKPT, rank=0, zero_stage=0, ctx=ctx)
+    var model = GPT2["cpu", CPU_CTX_TARGET, 1](
+        CKPT, rank=0, zero_stage=0, ctx=ctx
+    )
     assert_true(model.num_parameters == MODEL_PARAMS, "unexpected param count")
     model.debug_stall_cpu_queue = stall
     var host = ctx.enqueue_create_host_buffer[GPT2_DTYPE](MODEL_PARAMS)
@@ -125,7 +127,7 @@ def _run_two_steps(
 def test_stall_holds_back_queued_copy() raises:
     # Premise of the gradient test: a write queued behind stall_cpu_queue has
     # not landed when control returns to the host, and lands by synchronize().
-    var ctx = DeviceContext[GPT2["cpu", 1].CT](api="cpu")
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
     var src = ctx.enqueue_create_host_buffer[DType.float32](16)
     var dst = ctx.enqueue_create_buffer[DType.float32](16)
     for i in range(16):
@@ -159,7 +161,7 @@ def test_stalled_cpu_queue_does_not_change_gradients() raises:
     # barrier is missing, the stalled run reads the stale buffer (for the
     # dL/dloss seed: all-zero dlogits, so every gradient is zero), and the
     # comparison fails on thousands of elements.
-    var ctx = DeviceContext[GPT2["cpu", 1].CT](api="cpu")
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
     var ref_grads = heap_alloc[Scalar[DType.float32]](2 * NUM_PARAMS)
     var got_grads = heap_alloc[Scalar[DType.float32]](2 * NUM_PARAMS)
     _run_two_steps(ctx, False, ref_grads)

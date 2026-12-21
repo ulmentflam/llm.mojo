@@ -514,7 +514,7 @@ def test_divergent_range_lists_are_rejected() raises:
 def _run_encoder_bucket[
     row_sparse: Bool
 ](
-    ctx: DeviceContext,
+    ctx: DeviceContext[CPU_CTX_TARGET],
     coord: Pointer[CpuCoordinator, MutUntrackedOrigin],
     n_ranks: Int,
     chunk_rows: Int,

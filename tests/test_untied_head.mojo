@@ -81,9 +81,11 @@ def _remove(path: String):
 
 
 def _load_raises(path: String, needle: String) raises -> Bool:
-    var ctx = DeviceContext[GPT2["cpu", 1].CT](api="cpu")
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
     try:
-        var model = GPT2["cpu", 1](path, rank=0, zero_stage=0, ctx=ctx)
+        var model = GPT2["cpu", CPU_CTX_TARGET, 1](
+            path, rank=0, zero_stage=0, ctx=ctx
+        )
         _ = model^
     except e:
         return needle in String(e)
@@ -102,8 +104,10 @@ def test_tied_file_loads_head_as_wte_copy() raises:
         print("SKIP test_tied_file_loads_head_as_wte_copy: tied build")
         return
     _write_file(CKPT, 3, False, 0)
-    var ctx = DeviceContext[GPT2["cpu", 1].CT](api="cpu")
-    var model = GPT2["cpu", 1](CKPT, rank=0, zero_stage=0, ctx=ctx)
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
+    var model = GPT2["cpu", CPU_CTX_TARGET, 1](
+        CKPT, rank=0, zero_stage=0, ctx=ctx
+    )
     _remove(CKPT)
     assert_equal(model.num_parameters, N16 + HEAD_N)
     var seen_nonzero = 0
@@ -125,8 +129,10 @@ def test_untied_file_loads_planted_head() raises:
         print("SKIP test_untied_file_loads_planted_head: tied build")
         return
     _write_file(CKPT, 13, True, 0)
-    var ctx = DeviceContext[GPT2["cpu", 1].CT](api="cpu")
-    var model = GPT2["cpu", 1](CKPT, rank=0, zero_stage=0, ctx=ctx)
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
+    var model = GPT2["cpu", CPU_CTX_TARGET, 1](
+        CKPT, rank=0, zero_stage=0, ctx=ctx
+    )
     _remove(CKPT)
     assert_equal(model.num_parameters, N16 + HEAD_N)
     for i in range(V * C):
@@ -151,8 +157,10 @@ def test_untied_file_roundtrip_through_trainer_config() raises:
         print("SKIP test_untied_file_roundtrip: tied build")
         return
     _write_file(CKPT, 13, True, 0)
-    var ctx = DeviceContext[GPT2["cpu", 1].CT](api="cpu")
-    var model = GPT2["cpu", 1](CKPT, rank=0, zero_stage=0, ctx=ctx)
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
+    var model = GPT2["cpu", CPU_CTX_TARGET, 1](
+        CKPT, rank=0, zero_stage=0, ctx=ctx
+    )
     var cfg = model._checkpoint_config()
     assert_equal(cfg.untied_head, 1)
     assert_equal(cfg.num_parameters(), model.num_parameters)
@@ -207,7 +215,7 @@ comptime GT = 8
 
 
 def _fwd_bwd(
-    mut model: GPT2["cpu", 1],
+    mut model: GPT2["cpu", CPU_CTX_TARGET, 1],
     x: MutMemPtr[DType.int32],
     y: MutMemPtr[DType.int32],
     grads: MutMemPtr[DType.float32],
@@ -261,9 +269,13 @@ def test_untied_head_gradient_split_matches_tied() raises:
         x[unsafe_offset=i] = Int32(i * 3 + 1)
         y[unsafe_offset=i] = Int32((i * 29 + 11) % V)
         present[unsafe_offset=Int(x[unsafe_offset=i])] = 1
-    var ctx = DeviceContext[GPT2["cpu", 1].CT](api="cpu")
-    var tied = GPT2["cpu", 1](CKPT, rank=0, zero_stage=0, ctx=ctx)
-    var untied = GPT2["cpu", 1](CKPT, rank=0, zero_stage=0, ctx=ctx)
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
+    var tied = GPT2["cpu", CPU_CTX_TARGET, 1](
+        CKPT, rank=0, zero_stage=0, ctx=ctx
+    )
+    var untied = GPT2["cpu", CPU_CTX_TARGET, 1](
+        CKPT, rank=0, zero_stage=0, ctx=ctx
+    )
     _remove(CKPT)
     tied.head_tied = True
     assert_true(not untied.head_tied, "untied model has an idle head")
@@ -339,8 +351,10 @@ def _head_step(
     `-l_head head_mult` (and `-l_adam adam_mult` under Muon); the updated flat
     parameters go to `dst`. Weight decay is nonzero so a head the optimizer
     touched at lr 0 would still have to stay put (decay is lr-scaled)."""
-    var ctx = DeviceContext[GPT2["cpu", 1].CT](api="cpu")
-    var model = GPT2["cpu", 1](CKPT, rank=0, zero_stage=0, ctx=ctx)
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
+    var model = GPT2["cpu", CPU_CTX_TARGET, 1](
+        CKPT, rank=0, zero_stage=0, ctx=ctx
+    )
     if opt == "muon":
         model.enable_muon(Float32(0.95), adam_mult)
     model.head_lr_mult = head_mult
@@ -386,8 +400,10 @@ def test_untied_head_lr_mult() raises:
     var p1e = heap_alloc[Float32](NT)  # explicit 1 (or = l_adam under Muon)
     var p2 = heap_alloc[Float32](NT)  # -l_head 2 (AdamW) / 4 (Muon, l_adam 2)
     var init = heap_alloc[Float32](N16)
-    var ctx0 = DeviceContext[GPT2["cpu", 1].CT](api="cpu")
-    var m0 = GPT2["cpu", 1](CKPT, rank=0, zero_stage=0, ctx=ctx0)
+    var ctx0 = DeviceContext[CPU_CTX_TARGET](api="cpu")
+    var m0 = GPT2["cpu", CPU_CTX_TARGET, 1](
+        CKPT, rank=0, zero_stage=0, ctx=ctx0
+    )
     for i in range(N16):
         init[unsafe_offset=i] = m0.params_memory[unsafe_offset=i].cast[
             DType.float32
@@ -462,10 +478,12 @@ def test_untied_grad_norm_covers_head() raises:
     for i in range(GB * GT):
         x[unsafe_offset=i] = Int32((i * 7) % 8)
         y[unsafe_offset=i] = Int32((i * 29 + 11) % V)
-    var ctx = DeviceContext[GPT2["cpu", 1].CT](api="cpu")
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
     var NT = N16 + HEAD_N
     for idle in range(2):
-        var model = GPT2["cpu", 1](CKPT, rank=0, zero_stage=0, ctx=ctx)
+        var model = GPT2["cpu", CPU_CTX_TARGET, 1](
+            CKPT, rank=0, zero_stage=0, ctx=ctx
+        )
         model.head_tied = idle == 1
         var g = heap_alloc[Float32](NT)
         _ = _fwd_bwd(model, x, y, g)

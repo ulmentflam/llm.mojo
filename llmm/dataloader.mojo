@@ -214,7 +214,15 @@ struct DataLoader:
 
         self.reset()
 
+    def _require_file(self) raises:
+        # A shard that failed to open leaves tokens_file empty. On Mojo 1.2 the
+        # (closed) handle stayed in the field and the next seek/read raised a
+        # catchable "invalid file handle"; Optional.value() on empty aborts.
+        if not self.tokens_file:
+            raise Error("DataLoader error: invalid file handle")
+
     def _load_shard_metadata(mut self) raises:
+        self._require_file()
         # Read header: 256 Int32 integers = 1024 bytes
         _ = self.tokens_file.value().seek(0)
         var header_bytes = self.tokens_file.value().read_bytes(
@@ -348,6 +356,7 @@ struct DataLoader:
         )  # +1 because we need to read one extra token for the targets.
         var bytes_to_read = tokens_to_read * self.token_size
 
+        self._require_file()
         _ = self.tokens_file.value().seek(Int(current_offset))
         var bytes_read = self.tokens_file.value().read_bytes(bytes_to_read)
         if len(bytes_read) < bytes_to_read:
