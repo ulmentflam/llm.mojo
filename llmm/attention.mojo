@@ -42,7 +42,7 @@ from llmm.split import split_fwd, split_bwd
 from llmm.merge import merge_fwd, merge_bwd
 from llmm.qk_norm import qk_rows_fwd, qk_rows_bwd
 from llmm.head_layout import null_immut_ptr
-from llmm.matmul import _matmul_cublaslt
+from llmm.hal.gemm import gemm_batched
 from llmm.profiler import traced_parallelize
 from llmm.memory import ImmutKernelPtr, MutKernelPtr, heap_alloc
 from llmm.vendor import HAS_CUBLAS, HAS_METAL, USE_TF32
@@ -124,9 +124,6 @@ comptime KVCachePtr = Pointer[KVCache, MutUntrackedOrigin]
 # ===----------------------------------------------------------------------=== #
 
 comptime UNROLL = 4
-comptime USE_LT_ATTN = False  # cuBLASLt-batched attention: verified NEUTRAL — it
-# selects the identical cutlass wmma/tensorop kernels as cublasGemmStridedBatchedEx
-# (hd=64 is at the hardware floor for both APIs, same as llm.c). Path kept, off.
 comptime MAX_HEAD_DIM = 128
 
 # Metal batched-scoreout gate (_attention_bmm_scoreout). The single-launch batched
@@ -1262,6 +1259,22 @@ def attention_fwd_gpu[
 # See docs/ai/metal_port_gotchas_and_optimizations.md P11.
 
 comptime USE_GEMM_ATTENTION = HAS_CUBLAS or HAS_METAL
+
+# Which batched-GEMM implementation backs the GEMM attention path:
+#   NVIDIA (HAS_CUBLAS)  cuBLAS strided-batched  -- the default. hal.gemm measured
+#                        within noise but not uniformly faster on GB10 (see
+#                        docs/ai/structured_kernels_attention_gemm.md), and sm_120
+#                        cannot be measured from here; opt in with
+#                        -D LLMM_HAL_ATTN_GEMM=1.
+#   Metal (HAS_METAL)    the existing scalar headout4 / headout4_transA kernels and
+#                        per-head linalg.matmul -- the default until a Mac run
+#                        verifies hal.gemm (it is compile-verified only); opt in
+#                        with -D LLMM_HAL_ATTN_GEMM=1.
+#   portable GPU         hal.gemm (nothing else exists there).
+comptime HAL_ATTN_GEMM = is_defined["LLMM_HAL_ATTN_GEMM"]() or not (
+    HAS_CUBLAS or HAS_METAL
+)
+comptime LEGACY_METAL_GEMM = HAS_METAL and not HAL_ATTN_GEMM
 
 # Softmax-forward vectorized-load A/B (item 3): width=1 is the original
 # scalar-per-thread-per-iteration load (bit-identical baseline); True switches
@@ -3461,330 +3474,6 @@ def _attention_bwd_p_and_ds_gpu[
             idx += grid_stride
 
 
-comptime TRANSPOSE_TILE = 32
-
-
-@always_inline
-def _attention_transpose_planes_gpu[
-    dtype: DType,
-    BLOCK_SIZE: Int,
-](
-    num_planes_arg: Int64,
-    seq_len_arg: Int64,
-    src_ptr: ImmutKernelPtr[dtype],
-    dst_ptr: MutKernelPtr[dtype],
-) -> None:
-    var num_planes = Int(num_planes_arg)
-    var seq_len = Int(seq_len_arg)
-    # Coalesced per-plane transpose of a [num_planes, T, T] buffer using 32×32
-    # shared-memory tiles (padded to avoid bank conflicts). Reads a tile
-    # coalesced, writes the transposed tile coalesced — a naive strided
-    # scatter store here dominates the backward.
-    comptime TILE = TRANSPOSE_TILE
-    comptime STRIDE = TILE + 1  # pad to avoid shared-memory bank conflicts
-    # Metal fix: use tile.ptr[i] directly to preserve AddressSpace.SHARED.
-    var tile = tile_stack_allocation[dtype, address_space=AddressSpace.SHARED](
-        row_major[TILE, STRIDE]()
-    )
-
-    var plane = seq_len * seq_len
-    var tiles = ceildiv(seq_len, TILE)
-    var tiles_per_plane = tiles * tiles
-    var total_tiles = num_planes * tiles_per_plane
-
-    var tx = Int(thread_idx.x) % TILE
-    var ty = Int(thread_idx.x) // TILE
-    comptime ROW_STEP = BLOCK_SIZE // TILE
-
-    var bt = Int(block_idx.x)
-    while bt < total_tiles:
-        var bh = bt // tiles_per_plane
-        var rem = bt % tiles_per_plane
-        var tile_row = (rem // tiles) * TILE
-        var tile_col = (rem % tiles) * TILE
-        var base = bh * plane
-
-        var r = ty
-        while r < TILE:
-            var gr = tile_row + r
-            var gc = tile_col + tx
-            if gr < seq_len and gc < seq_len:
-                tile.ptr[unsafe_offset=r * STRIDE + tx] = src_ptr[
-                    unsafe_offset=base + gr * seq_len + gc
-                ]
-            r += ROW_STEP
-        barrier()
-
-        r = ty
-        while r < TILE:
-            var gr = tile_col + r
-            var gc = tile_row + tx
-            if gr < seq_len and gc < seq_len:
-                dst_ptr[unsafe_offset=base + gr * seq_len + gc] = tile.ptr[
-                    unsafe_offset=tx * STRIDE + r
-                ]
-            r += ROW_STEP
-        barrier()
-
-        bt += Int(grid_dim.x)
-
-
-@always_inline
-def _attention_transpose_rect_gpu[
-    dtype: DType,
-    BLOCK_SIZE: Int,
-](
-    num_planes_arg: Int64,
-    rows_arg: Int64,
-    cols_arg: Int64,
-    src_ptr: ImmutKernelPtr[dtype],
-    dst_ptr: MutKernelPtr[dtype],
-) -> None:
-    var num_planes = Int(num_planes_arg)
-    var rows = Int(rows_arg)
-    var cols = Int(cols_arg)
-    # Coalesced transpose of each [rows, cols] plane → [cols, rows], 32×32 tiles.
-    # Used for the small [T,hd]↔[hd,T] transposes that let dK/dV avoid
-    # transposing the big [T,T] dS/P matrices.
-    comptime TILE = TRANSPOSE_TILE
-    comptime STRIDE = TILE + 1
-    # Metal fix: use tile.ptr[i] directly to preserve AddressSpace.SHARED.
-    var tile = tile_stack_allocation[dtype, address_space=AddressSpace.SHARED](
-        row_major[TILE, STRIDE]()
-    )
-
-    var src_plane = rows * cols
-    var dst_plane = cols * rows
-    var tiles_r = ceildiv(rows, TILE)
-    var tiles_c = ceildiv(cols, TILE)
-    var tiles_per_plane = tiles_r * tiles_c
-    var total_tiles = num_planes * tiles_per_plane
-
-    var tx = Int(thread_idx.x) % TILE
-    var ty = Int(thread_idx.x) // TILE
-    comptime ROW_STEP = BLOCK_SIZE // TILE
-
-    var bt = Int(block_idx.x)
-    while bt < total_tiles:
-        var bh = bt // tiles_per_plane
-        var rem = bt % tiles_per_plane
-        var tile_row = (rem // tiles_c) * TILE  # offset along rows
-        var tile_col = (rem % tiles_c) * TILE  # offset along cols
-        var src_base = bh * src_plane
-        var dst_base = bh * dst_plane
-
-        var r = ty
-        while r < TILE:
-            var gr = tile_row + r
-            var gc = tile_col + tx
-            if gr < rows and gc < cols:
-                tile.ptr[unsafe_offset=r * STRIDE + tx] = src_ptr[
-                    unsafe_offset=src_base + gr * cols + gc
-                ]
-            r += ROW_STEP
-        barrier()
-
-        # dst is [cols, rows]: element (tile_col+r, tile_row+tx).
-        r = ty
-        while r < TILE:
-            var gr = tile_col + r
-            var gc = tile_row + tx
-            if gr < cols and gc < rows:
-                dst_ptr[unsafe_offset=dst_base + gr * rows + gc] = tile.ptr[
-                    unsafe_offset=tx * STRIDE + r
-                ]
-            r += ROW_STEP
-        barrier()
-
-        bt += Int(grid_dim.x)
-
-
-@always_inline
-def _attn_batched_gemm_gpu[
-    dt: DType,
-    BM: Int,  # output rows per threadgroup  (= BK)
-    BN: Int,  # output cols per threadgroup
-    BK: Int,  # K-tile step  (must equal BM so A-tile = B-tile element count)
-](
-    bh_arg: Int64,  # total batch×head count (BH = B*NH)
-    M_arg: Int64,  # output rows (T or HD)
-    N_arg: Int64,  # output cols (HD or T)
-    K_arg: Int64,  # inner dimension (T)
-    a_ptr: ImmutKernelPtr[dt],  # [bh, M, K]
-    b_ptr: ImmutKernelPtr[dt],  # [bh, K, N]
-    c_ptr: MutKernelPtr[dt],  # [bh, M, N]
-    a_stride_arg: Int64,  # M*K
-    b_stride_arg: Int64,  # K*N
-    c_stride_arg: Int64,  # M*N
-    tiles_m_arg: Int64,  # ceildiv(M, BM)
-    tiles_n_arg: Int64,  # ceildiv(N, BN)
-) -> None:
-    var bh = Int(bh_arg)
-    var M = Int(M_arg)
-    var N = Int(N_arg)
-    var K = Int(K_arg)
-    var a_stride = Int(a_stride_arg)
-    var b_stride = Int(b_stride_arg)
-    var c_stride = Int(c_stride_arg)
-    var tiles_m = Int(tiles_m_arg)
-    var tiles_n = Int(tiles_n_arg)
-    # Generic tiled batched GEMM: C[bh, M, N] = A[bh, M, K] · B[bh, K, N].
-    # One threadgroup per (head, m-tile, n-tile); flat grid encodes the triple.
-    # BM = BK is required so A-tile [BM,BK] and B-tile [BK,BN] can both be loaded
-    # in one barrier using the same (ty,tx) thread mapping for B and the first
-    # BM*BK threads for A.
-    #
-    # Shared-memory layout (Metal: access via .ptr directly, no GENERIC casts):
-    #   a_sh[BM, BK+1]  — +1 column padding avoids bank conflicts
-    #   b_sh[BK, BN+1]
-    #
-    # Thread mapping: ty = tid // BN  (output row in tile),  tx = tid % BN  (col).
-    # All BM*BN threads load one B element each (ty ∈ [0,BK), tx ∈ [0,BN)).
-    # First BM*BK threads load one A element each.
-    # NOTE: BN must equal N when used for headout (N=HD=64, BN=64) so the full N
-    # dimension is covered in one tile (no n-tile loop needed, tiles_n=1).
-    var a_sh = tile_stack_allocation[dt, address_space=AddressSpace.SHARED](
-        row_major[BM, BK + 1]()
-    )
-    var b_sh = tile_stack_allocation[dt, address_space=AddressSpace.SHARED](
-        row_major[BK, BN + 1]()
-    )
-
-    var tid = Int(thread_idx.x)  # [0, BM*BN)
-    var ty = tid // BN  # output-tile row   [0, BM)
-    var tx = tid % BN  # output-tile col   [0, BN)
-
-    # Decode flat block index → (head, m-tile, n-tile).
-    var bid = Int(block_idx.x)
-    var bh_idx = bid // (tiles_m * tiles_n)
-    var rem = bid % (tiles_m * tiles_n)
-    var tile_m = rem // tiles_n
-    var tile_n = rem % tiles_n
-    var m_off = tile_m * BM
-    var n_off = tile_n * BN
-
-    var a_base = bh_idx * a_stride + m_off * K
-    var b_base = bh_idx * b_stride + n_off
-    var c_base = bh_idx * c_stride + m_off * N + n_off
-
-    var acc = Scalar[dt](0.0)
-
-    for k in range(0, K, BK):
-        # Load A tile [BM, BK]: first BM*BK threads, each loads one element.
-        # (BM=BK, so BM*BK = BK*BK ≤ BM*BN always when BK ≤ BN.)
-        if tid < BM * BK:
-            var ra = tid // BK  # row in A tile  [0, BM)
-            var ca = tid % BK  # col in A tile  [0, BK)
-            a_sh.ptr[unsafe_offset=ra * (BK + 1) + ca] = a_ptr[
-                unsafe_offset=a_base + ra * K + k + ca
-            ]
-        # Load B tile [BK, BN]: all threads, one element each.
-        # ty ∈ [0, BM=BK) serves as the k-row index; tx as the n-col index.
-        b_sh.ptr[unsafe_offset=ty * (BN + 1) + tx] = b_ptr[
-            unsafe_offset=b_base + (k + ty) * N + tx
-        ]
-        barrier()
-
-        # Accumulate: acc += sum_{kk} A_sh[ty, kk] * B_sh[kk, tx]
-        for kk in range(BK):
-            acc = fma(
-                a_sh.ptr[unsafe_offset=ty * (BK + 1) + kk],
-                b_sh.ptr[unsafe_offset=kk * (BN + 1) + tx],
-                acc,
-            )
-        barrier()
-
-    # Boundary guard: write if within M×N (needed when tiles don't divide evenly).
-    if m_off + ty < M and n_off + tx < N:
-        c_ptr[unsafe_offset=c_base + ty * N + tx] = acc
-
-
-def _launch_batched_headout[
-    dtype: DType,
-](
-    a_ptr: ImmutKernelPtr[dtype],  # [BH, T, T]   — dS or P (big matrix)
-    b_ptr: ImmutKernelPtr[dtype],  # [BH, T, HD]  — K or dO (small matrix)
-    c_ptr: MutKernelPtr[dtype],  # [BH, T, HD]  — output
-    BH: Int,
-    T: Int,
-    HD: Int,
-    ctx: DeviceContext,
-) raises:
-    # Batched headout GEMM: C[BH,T,HD] = A[BH,T,T] · B[BH,T,HD].
-    # Used on Metal for dQ = dS·K and (forward) A·V.
-    # Tile: BM=BK=16 rows, BN=HD=64 cols (full N in one tile), 1024 threads/group.
-    # Grid: (BH × T/BM) flat blocks.
-    comptime BM = 16
-    comptime BK = 16  # must equal BM
-    comptime BN = 64  # = HD; covers all 64 head-dim cols in one tile
-    comptime THREADS = BM * BN  # = 1024
-    var tiles_m = ceildiv(T, BM)
-    var tiles_n = ceildiv(HD, BN)  # = 1 when HD=64=BN
-    var num_blocks = BH * tiles_m * tiles_n
-    comptime k = _attn_batched_gemm_gpu[dtype, BM, BN, BK]
-    var compiled = ctx.compile_function[k]()
-    ctx.enqueue_function(
-        compiled,
-        Int64(BH),
-        Int64(T),
-        Int64(HD),
-        Int64(T),
-        a_ptr,
-        b_ptr,
-        c_ptr,
-        Int64(T * T),
-        Int64(T * HD),
-        Int64(T * HD),
-        Int64(tiles_m),
-        Int64(tiles_n),
-        grid_dim=(num_blocks,),
-        block_dim=(THREADS,),
-    )
-
-
-def _launch_batched_kvgrad[
-    dtype: DType,
-](
-    a_ptr: ImmutKernelPtr[dtype],  # [BH, HD, T]  — Qᵀ or dOᵀ (small matrix)
-    b_ptr: ImmutKernelPtr[dtype],  # [BH, T,  T]  — dS or P   (big matrix)
-    c_ptr: MutKernelPtr[dtype],  # [BH, HD, T]  — output dKᵀ or dVᵀ
-    BH: Int,
-    T: Int,
-    HD: Int,
-    ctx: DeviceContext,
-) raises:
-    # Batched kvgrad GEMM: C[BH,HD,T] = A[BH,HD,T] · B[BH,T,T].
-    # Used on Metal for dKᵀ = Qᵀ·dS and dVᵀ = dOᵀ·P (after rect-transposing Q/dO).
-    # Tile: BM=BK=16 rows (of HD=64), BN=32 cols (of T=1024), 512 threads/group.
-    # Grid: (BH × HD/BM × T/BN) flat blocks.
-    comptime BM = 16
-    comptime BK = 16  # must equal BM
-    comptime BN = 32  # T=1024 needs tiles_n = T/BN steps
-    comptime THREADS = BM * BN  # = 512
-    var tiles_m = ceildiv(HD, BM)  # = 4 when HD=64
-    var tiles_n = ceildiv(T, BN)  # = 32 when T=1024
-    var num_blocks = BH * tiles_m * tiles_n
-    comptime k = _attn_batched_gemm_gpu[dtype, BM, BN, BK]
-    var compiled = ctx.compile_function[k]()
-    ctx.enqueue_function(
-        compiled,
-        Int64(BH),
-        Int64(HD),
-        Int64(T),
-        Int64(T),
-        a_ptr,
-        b_ptr,
-        c_ptr,
-        Int64(HD * T),
-        Int64(T * T),
-        Int64(HD * T),
-        Int64(tiles_m),
-        Int64(tiles_n),
-        grid_dim=(num_blocks,),
-        block_dim=(THREADS,),
-    )
-
-
 # ---------------------------------------------------------------------------
 # Metal-only batched headout kernel (4-rows-per-thread):
 # C[BH,M,N] = A[BH,M,K] · B[BH,K,N] where M=K=T, N=HD.
@@ -4298,79 +3987,6 @@ def _cublas_dt[dt: DType]() -> DataType:
         return DataType.R_16F
 
 
-def _launch_transpose_planes[
-    dtype: DType,
-](
-    src_ptr: ImmutKernelPtr[dtype],
-    dst_ptr: MutKernelPtr[dtype],
-    num_planes: Int,
-    seq_len: Int,
-    ctx: DeviceContext,
-) raises:
-    # Metal helper: per-plane transpose of a [num_planes, T, T] buffer via the
-    # coalesced 32×32-tile kernel. Used so the dK/dV gradient GEMMs can avoid the
-    # transpose_a linalg.matmul cannot express (#6626) — we materialise dSᵀ / Pᵀ
-    # and run plain (transpose_a-free) per-head GEMMs.
-    comptime BLOCK_SIZE = 256
-    comptime SM_OVERPROVISION = 32
-    var tiles = ceildiv(seq_len, TRANSPOSE_TILE)
-    var total_tiles = num_planes * tiles * tiles
-    var num_sm = ctx.get_attribute(DeviceAttribute.MULTIPROCESSOR_COUNT)
-    var num_blocks = max(min(total_tiles, SM_OVERPROVISION * num_sm), 1)
-    comptime k = _attention_transpose_planes_gpu[dtype, BLOCK_SIZE]
-    var compiled = ctx.compile_function[k]()
-    ctx.enqueue_function(
-        compiled,
-        Int64(num_planes),
-        Int64(seq_len),
-        src_ptr,
-        dst_ptr,
-        grid_dim=(num_blocks,),
-        block_dim=(BLOCK_SIZE,),
-    )
-
-
-def _launch_rect_transpose[
-    dtype: DType,
-](
-    src_ptr: ImmutKernelPtr[dtype],
-    dst_ptr: MutKernelPtr[dtype],
-    num_planes: Int,
-    rows: Int,
-    cols: Int,
-    ctx: DeviceContext,
-) raises:
-    # NOTE: No longer on the Metal backward path — the four Phase-C rect-transposes
-    # (Q→Qᵀ, dKᵀ→dK, dO→dOᵀ, dVᵀ→dV) were eliminated by folding the A-transpose
-    # into `_launch_headout4_transA`'s shared-memory load. Retained as a general
-    # coalesced rect-transpose helper.
-    # Metal helper: per-plane transpose of a [num_planes, rows, cols] buffer →
-    # [num_planes, cols, rows] via the coalesced 32×32-tile rect-transpose kernel.
-    # Used for the small [T,HD]↔[HD,T] transposes in Phase C of the backward pass
-    # (transposing Q and dO before their GEMMs, and transposing dKᵀ/dVᵀ after).
-    # Each [T,HD] plane is 256 KB (16× smaller than a [T,T] plane at T=1024,HD=64),
-    # making this ~16× cheaper than _launch_transpose_planes on the same BH planes.
-    comptime BLOCK_SIZE = 256
-    comptime SM_OVERPROVISION = 32
-    var tiles_r = ceildiv(rows, TRANSPOSE_TILE)
-    var tiles_c = ceildiv(cols, TRANSPOSE_TILE)
-    var total_tiles = num_planes * tiles_r * tiles_c
-    var num_sm = ctx.get_attribute(DeviceAttribute.MULTIPROCESSOR_COUNT)
-    var num_blocks = max(min(total_tiles, SM_OVERPROVISION * num_sm), 1)
-    comptime k = _attention_transpose_rect_gpu[dtype, BLOCK_SIZE]
-    var compiled = ctx.compile_function[k]()
-    ctx.enqueue_function(
-        compiled,
-        Int64(num_planes),
-        Int64(rows),
-        Int64(cols),
-        src_ptr,
-        dst_ptr,
-        grid_dim=(num_blocks,),
-        block_dim=(BLOCK_SIZE,),
-    )
-
-
 @always_inline
 def _attn_gemm_batched_metal[
     dt: DType,
@@ -4387,6 +4003,7 @@ def _attn_gemm_batched_metal[
     transpose_b: Bool,
     BH: Int,
     ctx: DeviceContext,
+    transpose_a: Bool = False,
 ) raises:
     # Metal (vendor-neutral) batched GEMM: one `linalg.matmul` per head over the
     # BH contiguous [.,.] planes. Row-major C[M,N] = A[M,K] · op_b(B), where
@@ -4401,6 +4018,15 @@ def _attn_gemm_batched_metal[
     # callers place the one required drain (attention_fwd_gemm's trailing fence /
     # attention_bwd_gemm's final synchronize). Dropping the per-call brackets
     # removed ~11 full-GPU drains per backward layer.
+    #
+    # linalg.matmul has no transpose_a. This function used to ignore the flag and
+    # silently return the NON-transposed product; it now refuses (pinned by
+    # tests/test_attention_gemm.mojo).
+    if transpose_a:
+        raise Error(
+            "_attn_gemm_batched_metal: transpose_a is not supported (linalg"
+            " matmul has no transpose_a); use the fused transA kernel"
+        )
     if transpose_b:
         for bh in range(BH):
             var a = TileTensor(
@@ -4446,6 +4072,192 @@ def _attn_gemm_batched_metal[
 
 
 @always_inline
+def _attn_gemm_batched_hal_cfg[
+    dt: DType,
+    BM: Int,
+    BN: Int,
+    BK: Int,
+    NUM_M: Int,
+    NUM_N: Int,
+    stages: Int,
+](
+    a_ptr: ImmutKernelPtr[dt],
+    b_ptr: ImmutKernelPtr[dt],
+    c_ptr: MutKernelPtr[dt],
+    M: Int,
+    N: Int,
+    K: Int,
+    a_stride: Int,
+    b_stride: Int,
+    c_stride: Int,
+    transpose_b: Bool,
+    BH: Int,
+    ctx: DeviceContext,
+    transpose_a: Bool = False,
+) raises:
+    # hal.gemm batched GEMM with an explicit tile config (one launch over all BH
+    # heads; same operand conventions as `_attn_gemm_batched`): C[M,N] =
+    # op_a(A) . op_b(B), A stored [M,K] ([K,M] when transpose_a), B stored
+    # [K,N] ([N,K] when transpose_b). Any M, N, K (ragged tiles zero-filled);
+    # NVIDIA runs the cp.async ring when the shape is full-tile, Metal and
+    # ragged shapes the element-load path. Handles transpose_a natively, which
+    # linalg.matmul cannot.
+    var ap = rebind[Pointer[Scalar[dt], MutAnyOrigin]](a_ptr)
+    var bp = rebind[Pointer[Scalar[dt], MutAnyOrigin]](b_ptr)
+    if transpose_a:
+        if transpose_b:
+            gemm_batched[
+                dt,
+                dt,
+                transpose_a=True,
+                transpose_b=True,
+                BM=BM,
+                BN=BN,
+                BK=BK,
+                NUM_M=NUM_M,
+                NUM_N=NUM_N,
+                STAGES=stages,
+            ](ctx, ap, bp, c_ptr, M, N, K, BH, a_stride, b_stride, c_stride)
+        else:
+            gemm_batched[
+                dt,
+                dt,
+                transpose_a=True,
+                transpose_b=False,
+                BM=BM,
+                BN=BN,
+                BK=BK,
+                NUM_M=NUM_M,
+                NUM_N=NUM_N,
+                STAGES=stages,
+            ](ctx, ap, bp, c_ptr, M, N, K, BH, a_stride, b_stride, c_stride)
+    else:
+        if transpose_b:
+            gemm_batched[
+                dt,
+                dt,
+                transpose_a=False,
+                transpose_b=True,
+                BM=BM,
+                BN=BN,
+                BK=BK,
+                NUM_M=NUM_M,
+                NUM_N=NUM_N,
+                STAGES=stages,
+            ](ctx, ap, bp, c_ptr, M, N, K, BH, a_stride, b_stride, c_stride)
+        else:
+            gemm_batched[
+                dt,
+                dt,
+                transpose_a=False,
+                transpose_b=False,
+                BM=BM,
+                BN=BN,
+                BK=BK,
+                NUM_M=NUM_M,
+                NUM_N=NUM_N,
+                STAGES=stages,
+            ](ctx, ap, bp, c_ptr, M, N, K, BH, a_stride, b_stride, c_stride)
+
+
+@always_inline
+def _attn_gemm_batched_hal[
+    dt: DType,
+    stages: Int = 3,
+](
+    a_ptr: ImmutKernelPtr[dt],
+    b_ptr: ImmutKernelPtr[dt],
+    c_ptr: MutKernelPtr[dt],
+    M: Int,
+    N: Int,
+    K: Int,
+    a_stride: Int,
+    b_stride: Int,
+    c_stride: Int,
+    transpose_b: Bool,
+    BH: Int,
+    ctx: DeviceContext,
+    transpose_a: Bool = False,
+) raises:
+    # Default tile config (128x64 block, 64x32 warp tiles, BK 32 bf16 / 16
+    # fp32, `stages` deep): B1's winner for QK^T on GB10. Per-shape configs for
+    # the NVIDIA bench are picked with `_attn_gemm_batched_hal_cfg`.
+    comptime BK = 32 if dt != DType.float32 else 16
+    _attn_gemm_batched_hal_cfg[dt, 128, 64, BK, 4, 2, stages](
+        a_ptr,
+        b_ptr,
+        c_ptr,
+        M,
+        N,
+        K,
+        a_stride,
+        b_stride,
+        c_stride,
+        transpose_b,
+        BH,
+        ctx,
+        transpose_a,
+    )
+
+
+@always_inline
+def _attn_gemm_batched_hal_tuned[
+    dt: DType
+](
+    a_ptr: ImmutKernelPtr[dt],
+    b_ptr: ImmutKernelPtr[dt],
+    c_ptr: MutKernelPtr[dt],
+    M: Int,
+    N: Int,
+    K: Int,
+    a_stride: Int,
+    b_stride: Int,
+    c_stride: Int,
+    transpose_b: Bool,
+    BH: Int,
+    ctx: DeviceContext,
+    transpose_a: Bool = False,
+) raises:
+    # Per-shape tile configs, the best of the 5-way sweep in bench_attn_gemm.mojo
+    # on GB10 (docs/ai/structured_kernels_attention_gemm.md):
+    #   NT (QK^T, dO.V^T)         128x64 block, 64x32 warps, BK 32/16, 3 stages
+    #   NN / TN (P.V, dS.K, dK/dV) 64x64 block, 32x32 warps, BK 64/32, 2 stages
+    comptime bk = 32 if dt != DType.float32 else 16
+    if transpose_b:
+        _attn_gemm_batched_hal_cfg[dt, 128, 64, bk, 4, 2, 3](
+            a_ptr,
+            b_ptr,
+            c_ptr,
+            M,
+            N,
+            K,
+            a_stride,
+            b_stride,
+            c_stride,
+            transpose_b,
+            BH,
+            ctx,
+            transpose_a,
+        )
+    else:
+        _attn_gemm_batched_hal_cfg[dt, 64, 64, 2 * bk, 2, 2, 2](
+            a_ptr,
+            b_ptr,
+            c_ptr,
+            M,
+            N,
+            K,
+            a_stride,
+            b_stride,
+            c_stride,
+            transpose_b,
+            BH,
+            ctx,
+            transpose_a,
+        )
+
+
+@always_inline
 def _attn_gemm_batched[
     a_dt: DType,
     b_dt: DType,
@@ -4465,10 +4277,28 @@ def _attn_gemm_batched[
     ctx: DeviceContext,
     transpose_a: Bool = False,
 ) raises:
+    comptime if HAL_ATTN_GEMM:
+        # All three operands share a dtype on every GEMM-attention path.
+        _attn_gemm_batched_hal_tuned[a_dt](
+            a_ptr,
+            rebind[ImmutKernelPtr[a_dt]](b_ptr),
+            rebind[MutKernelPtr[a_dt]](c_ptr),
+            M,
+            N,
+            K,
+            a_stride,
+            b_stride,
+            c_stride,
+            transpose_b,
+            BH,
+            ctx,
+            transpose_a,
+        )
+        return
     comptime if HAS_METAL:
         # All three operands share a dtype on the Metal attention path (fp32/bf16),
-        # so the rebinds are identity. transpose_a is never True here — the caller
-        # pre-transposes for dK/dV (linalg.matmul has no transpose_a).
+        # so the rebinds are identity. transpose_a is forwarded so the callee can
+        # refuse it (the Metal dK/dV fork uses _launch_headout4_transA instead).
         _attn_gemm_batched_metal[a_dt](
             a_ptr,
             rebind[ImmutKernelPtr[a_dt]](b_ptr),
@@ -4482,6 +4312,7 @@ def _attn_gemm_batched[
             transpose_b,
             BH,
             ctx,
+            transpose_a,
         )
         return
     # All BH heads of a per-head GEMM C[M,N] = op(A) · op(B) in ONE
@@ -4493,94 +4324,6 @@ def _attn_gemm_batched[
     # (col-major) with the A/B operands swapped, computing the N×M col-major
     # result that equals the M×N row-major one.
     #
-    # When all three operands share a dtype, route through cuBLASLt's strided-
-    # batched path (llm.c's actual attention API) instead of the legacy
-    # cublasGemmStridedBatchedEx — its heuristic can pick a faster kernel for the
-    # head_dim=64 shapes. The col-major swap maps to _matmul_cublaslt directly:
-    # A_lt=b, B_lt=a, m=N, n=M, k=K, transA=transpose_b, transB=transpose_a.
-    comptime if USE_LT_ATTN and a_dt == b_dt and a_dt == c_dt:
-        var d = rebind[MutKernelPtr[a_dt]](c_ptr)
-        var bb = rebind[ImmutKernelPtr[a_dt]](b_ptr)
-        var aa = rebind[ImmutKernelPtr[a_dt]](a_ptr)
-        # bias/aux are unused with epilogue=1; pass valid dummies (never read).
-        var nb = aa
-        var na = d
-        if transpose_b:
-            if transpose_a:
-                _matmul_cublaslt[a_dt, True, True](
-                    d,
-                    bb,
-                    aa,
-                    nb,
-                    na,
-                    N,
-                    M,
-                    K,
-                    Int32(1),
-                    False,
-                    ctx,
-                    BH,
-                    b_stride,
-                    a_stride,
-                    c_stride,
-                )
-            else:
-                _matmul_cublaslt[a_dt, True, False](
-                    d,
-                    bb,
-                    aa,
-                    nb,
-                    na,
-                    N,
-                    M,
-                    K,
-                    Int32(1),
-                    False,
-                    ctx,
-                    BH,
-                    b_stride,
-                    a_stride,
-                    c_stride,
-                )
-        else:
-            if transpose_a:
-                _matmul_cublaslt[a_dt, False, True](
-                    d,
-                    bb,
-                    aa,
-                    nb,
-                    na,
-                    N,
-                    M,
-                    K,
-                    Int32(1),
-                    False,
-                    ctx,
-                    BH,
-                    b_stride,
-                    a_stride,
-                    c_stride,
-                )
-            else:
-                _matmul_cublaslt[a_dt, False, False](
-                    d,
-                    bb,
-                    aa,
-                    nb,
-                    na,
-                    N,
-                    M,
-                    K,
-                    Int32(1),
-                    False,
-                    ctx,
-                    BH,
-                    b_stride,
-                    a_stride,
-                    c_stride,
-                )
-        return
-
     # cuBLAS-symbol-using tail: comptime-excluded on Metal so its FFI symbols are
     # never referenced (they don't link on a Metal build). The Metal branch above
     # returns before here.
@@ -4642,47 +4385,6 @@ def _attn_gemm_batched[
 
 
 @always_inline
-def _attention_bmm_kvgrad[
-    dtype: DType,
-    target: StaticString,
-](
-    at_ptr: ImmutKernelPtr[dtype],
-    big_ptr: ImmutKernelPtr[dtype],
-    out_ptr: MutKernelPtr[dtype],
-    BH: Int,
-    T: Int,
-    hd: Int,
-    ctx: DeviceContext,
-) raises:
-    # NOTE: No longer on the Metal backward path. dK/dV now use the fused
-    # transpose_a kernel `_launch_headout4_transA` (dK = dSᵀ·Q, dV = Pᵀ·dO in one
-    # launch each, zero transpose passes), which is ~2.4× faster than this generic
-    # 1-elem/thread kvgrad GEMM and eliminates the four rect-transposes that used
-    # to bracket it. Retained for the cuBLAS/reference path and as a fallback.
-    # C[hd,T] = A[hd,T] · B[T,T], all heads batched. With A = Qᵀ, B = dS this is
-    # dKᵀ; with A = dOᵀ, B = P this is dVᵀ — letting dK/dV skip transposing [T,T].
-    # Metal: dispatch all BH heads in a single custom tiled kernel instead of
-    # 48 serial linalg.matmul calls, saturating the GPU with enough tiles.
-    comptime if HAS_METAL:
-        _launch_batched_kvgrad[dtype](at_ptr, big_ptr, out_ptr, BH, T, hd, ctx)
-        return
-    _attn_gemm_batched[dtype, dtype, dtype](
-        at_ptr,
-        big_ptr,
-        out_ptr,
-        hd,
-        T,
-        T,
-        hd * T,
-        T * T,
-        hd * T,
-        False,
-        BH,
-        ctx,
-    )
-
-
-@always_inline
 def _attention_bmm_scoreout[
     dtype: DType,
     out_dtype: DType,
@@ -4708,7 +4410,7 @@ def _attention_bmm_scoreout[
     # (T=1024: 718 batched vs 502 fallback, M4 Max B=4 bf16), so gate the
     # batched path to T <= SCOREOUT_MAX_T. Aligned-T-only contract (no load-side
     # bounds check); odd T falls through to the per-head path below.
-    comptime if HAS_METAL and dtype == out_dtype:
+    comptime if LEGACY_METAL_GEMM and dtype == out_dtype:
         if (
             hd == SCOREOUT_HEAD_DIM
             and T % SCOREOUT_T_MULTIPLE == 0
@@ -4758,7 +4460,7 @@ def _attention_bmm_headout[
     # Metal: use the 4-rows-per-thread batched kernel. BM=64 rows per block with
     # BM×BK=BK×BN=THREADS=1024 gives 100% A/B load efficiency. 3D grid eliminates
     # integer divisions per block. All 48 heads in one launch vs 48 serial matmuls.
-    comptime if HAS_METAL:
+    comptime if LEGACY_METAL_GEMM:
         _launch_headout4[dtype](a_ptr, b_ptr, out_ptr, BH, T, hd, ctx)
         return
     _attn_gemm_batched[dtype, dtype, dtype](
@@ -5056,7 +4758,7 @@ def attention_bwd_gemm[
         var _n = global_perf_counter_ns()
         print("  C dQ=dS.K headout", Float64(_n - _tp) / 1e6, "ms")
         _tp = _n
-    comptime if HAS_METAL:
+    comptime if LEGACY_METAL_GEMM:
         # Phase C-Metal: fused transpose_a GEMMs — dK/dV are computed directly
         # from the [T,T] plane with ZERO transpose passes. The transposed-A
         # register-tiled kernel reads dS/P as the [K=query, M=key] operand and
