@@ -1260,6 +1260,22 @@ def attention_fwd_gpu[
 
 comptime USE_GEMM_ATTENTION = HAS_CUBLAS or HAS_METAL
 
+# Which batched-GEMM implementation backs the GEMM attention path:
+#   NVIDIA (HAS_CUBLAS)  cuBLAS strided-batched  -- the default. hal.gemm measured
+#                        within noise but not uniformly faster on GB10 (see
+#                        docs/ai/structured_kernels_attention_gemm.md), and sm_120
+#                        cannot be measured from here; opt in with
+#                        -D LLMM_HAL_ATTN_GEMM=1.
+#   Metal (HAS_METAL)    the existing scalar headout4 / headout4_transA kernels and
+#                        per-head linalg.matmul -- the default until a Mac run
+#                        verifies hal.gemm (it is compile-verified only); opt in
+#                        with -D LLMM_HAL_ATTN_GEMM=1.
+#   portable GPU         hal.gemm (nothing else exists there).
+comptime HAL_ATTN_GEMM = is_defined["LLMM_HAL_ATTN_GEMM"]() or not (
+    HAS_CUBLAS or HAS_METAL
+)
+comptime LEGACY_METAL_GEMM = HAS_METAL and not HAL_ATTN_GEMM
+
 # Softmax-forward vectorized-load A/B (item 3): width=1 is the original
 # scalar-per-thread-per-iteration load (bit-identical baseline); True switches
 # to simd_width_of[dtype]()-wide chunked loads (llm.c kernel5's 4-wide
@@ -4056,6 +4072,95 @@ def _attn_gemm_batched_metal[
 
 
 @always_inline
+def _attn_gemm_batched_hal_cfg[
+    dt: DType,
+    BM: Int,
+    BN: Int,
+    BK: Int,
+    NUM_M: Int,
+    NUM_N: Int,
+    stages: Int,
+](
+    a_ptr: ImmutKernelPtr[dt],
+    b_ptr: ImmutKernelPtr[dt],
+    c_ptr: MutKernelPtr[dt],
+    M: Int,
+    N: Int,
+    K: Int,
+    a_stride: Int,
+    b_stride: Int,
+    c_stride: Int,
+    transpose_b: Bool,
+    BH: Int,
+    ctx: DeviceContext,
+    transpose_a: Bool = False,
+) raises:
+    # hal.gemm batched GEMM with an explicit tile config (one launch over all BH
+    # heads; same operand conventions as `_attn_gemm_batched`): C[M,N] =
+    # op_a(A) . op_b(B), A stored [M,K] ([K,M] when transpose_a), B stored
+    # [K,N] ([N,K] when transpose_b). Any M, N, K (ragged tiles zero-filled);
+    # NVIDIA runs the cp.async ring when the shape is full-tile, Metal and
+    # ragged shapes the element-load path. Handles transpose_a natively, which
+    # linalg.matmul cannot.
+    var ap = rebind[Pointer[Scalar[dt], MutAnyOrigin]](a_ptr)
+    var bp = rebind[Pointer[Scalar[dt], MutAnyOrigin]](b_ptr)
+    if transpose_a:
+        if transpose_b:
+            gemm_batched[
+                dt,
+                dt,
+                transpose_a=True,
+                transpose_b=True,
+                BM=BM,
+                BN=BN,
+                BK=BK,
+                NUM_M=NUM_M,
+                NUM_N=NUM_N,
+                STAGES=stages,
+            ](ctx, ap, bp, c_ptr, M, N, K, BH, a_stride, b_stride, c_stride)
+        else:
+            gemm_batched[
+                dt,
+                dt,
+                transpose_a=True,
+                transpose_b=False,
+                BM=BM,
+                BN=BN,
+                BK=BK,
+                NUM_M=NUM_M,
+                NUM_N=NUM_N,
+                STAGES=stages,
+            ](ctx, ap, bp, c_ptr, M, N, K, BH, a_stride, b_stride, c_stride)
+    else:
+        if transpose_b:
+            gemm_batched[
+                dt,
+                dt,
+                transpose_a=False,
+                transpose_b=True,
+                BM=BM,
+                BN=BN,
+                BK=BK,
+                NUM_M=NUM_M,
+                NUM_N=NUM_N,
+                STAGES=stages,
+            ](ctx, ap, bp, c_ptr, M, N, K, BH, a_stride, b_stride, c_stride)
+        else:
+            gemm_batched[
+                dt,
+                dt,
+                transpose_a=False,
+                transpose_b=False,
+                BM=BM,
+                BN=BN,
+                BK=BK,
+                NUM_M=NUM_M,
+                NUM_N=NUM_N,
+                STAGES=stages,
+            ](ctx, ap, bp, c_ptr, M, N, K, BH, a_stride, b_stride, c_stride)
+
+
+@always_inline
 def _attn_gemm_batched_hal[
     dt: DType,
     stages: Int = 3,
@@ -4074,71 +4179,25 @@ def _attn_gemm_batched_hal[
     ctx: DeviceContext,
     transpose_a: Bool = False,
 ) raises:
-    # hal.gemm batched GEMM (one launch over all BH heads; same operand
-    # conventions as `_attn_gemm_batched`): C[M,N] = op_a(A) . op_b(B) with A
-    # stored [M,K] ([K,M] when transpose_a) and B stored [K,N] ([N,K] when
-    # transpose_b). Any M, N, K (ragged tiles zero-filled); NVIDIA runs the
-    # cp.async ring when the shape is full-tile, Metal/ragged the element-load
-    # path. Handles transpose_a natively, which linalg.matmul cannot.
-    comptime BM = 128
-    comptime BN = 64
+    # Default tile config (128x64 block, 64x32 warp tiles, BK 32 bf16 / 16
+    # fp32, `stages` deep): B1's winner for QK^T on GB10. Per-shape configs for
+    # the NVIDIA bench are picked with `_attn_gemm_batched_hal_cfg`.
     comptime BK = 32 if dt != DType.float32 else 16
-    var ap = rebind[Pointer[Scalar[dt], MutAnyOrigin]](a_ptr)
-    var bp = rebind[Pointer[Scalar[dt], MutAnyOrigin]](b_ptr)
-    if transpose_a:
-        if transpose_b:
-            gemm_batched[
-                dt,
-                dt,
-                transpose_a=True,
-                transpose_b=True,
-                BM=BM,
-                BN=BN,
-                BK=BK,
-                NUM_M=4,
-                NUM_N=2,
-                STAGES=stages,
-            ](ctx, ap, bp, c_ptr, M, N, K, BH, a_stride, b_stride, c_stride)
-        else:
-            gemm_batched[
-                dt,
-                dt,
-                transpose_a=True,
-                transpose_b=False,
-                BM=BM,
-                BN=BN,
-                BK=BK,
-                NUM_M=4,
-                NUM_N=2,
-                STAGES=stages,
-            ](ctx, ap, bp, c_ptr, M, N, K, BH, a_stride, b_stride, c_stride)
-    else:
-        if transpose_b:
-            gemm_batched[
-                dt,
-                dt,
-                transpose_a=False,
-                transpose_b=True,
-                BM=BM,
-                BN=BN,
-                BK=BK,
-                NUM_M=4,
-                NUM_N=2,
-                STAGES=stages,
-            ](ctx, ap, bp, c_ptr, M, N, K, BH, a_stride, b_stride, c_stride)
-        else:
-            gemm_batched[
-                dt,
-                dt,
-                transpose_a=False,
-                transpose_b=False,
-                BM=BM,
-                BN=BN,
-                BK=BK,
-                NUM_M=4,
-                NUM_N=2,
-                STAGES=stages,
-            ](ctx, ap, bp, c_ptr, M, N, K, BH, a_stride, b_stride, c_stride)
+    _attn_gemm_batched_hal_cfg[dt, 128, 64, BK, 4, 2, stages](
+        a_ptr,
+        b_ptr,
+        c_ptr,
+        M,
+        N,
+        K,
+        a_stride,
+        b_stride,
+        c_stride,
+        transpose_b,
+        BH,
+        ctx,
+        transpose_a,
+    )
 
 
 @always_inline
@@ -4161,6 +4220,24 @@ def _attn_gemm_batched[
     ctx: DeviceContext,
     transpose_a: Bool = False,
 ) raises:
+    comptime if HAL_ATTN_GEMM:
+        # All three operands share a dtype on every GEMM-attention path.
+        _attn_gemm_batched_hal[a_dt](
+            a_ptr,
+            rebind[ImmutKernelPtr[a_dt]](b_ptr),
+            rebind[MutKernelPtr[a_dt]](c_ptr),
+            M,
+            N,
+            K,
+            a_stride,
+            b_stride,
+            c_stride,
+            transpose_b,
+            BH,
+            ctx,
+            transpose_a,
+        )
+        return
     comptime if HAS_METAL:
         # All three operands share a dtype on the Metal attention path (fp32/bf16),
         # so the rebinds are identity. transpose_a is forwarded so the callee can
@@ -4276,7 +4353,7 @@ def _attention_bmm_scoreout[
     # (T=1024: 718 batched vs 502 fallback, M4 Max B=4 bf16), so gate the
     # batched path to T <= SCOREOUT_MAX_T. Aligned-T-only contract (no load-side
     # bounds check); odd T falls through to the per-head path below.
-    comptime if HAS_METAL and dtype == out_dtype:
+    comptime if LEGACY_METAL_GEMM and dtype == out_dtype:
         if (
             hd == SCOREOUT_HEAD_DIM
             and T % SCOREOUT_T_MULTIPLE == 0
@@ -4326,7 +4403,7 @@ def _attention_bmm_headout[
     # Metal: use the 4-rows-per-thread batched kernel. BM=64 rows per block with
     # BM×BK=BK×BN=THREADS=1024 gives 100% A/B load efficiency. 3D grid eliminates
     # integer divisions per block. All 48 heads in one launch vs 48 serial matmuls.
-    comptime if HAS_METAL:
+    comptime if LEGACY_METAL_GEMM:
         _launch_headout4[dtype](a_ptr, b_ptr, out_ptr, BH, T, hd, ctx)
         return
     _attn_gemm_batched[dtype, dtype, dtype](
@@ -4624,7 +4701,7 @@ def attention_bwd_gemm[
         var _n = global_perf_counter_ns()
         print("  C dQ=dS.K headout", Float64(_n - _tp) / 1e6, "ms")
         _tp = _n
-    comptime if HAS_METAL:
+    comptime if LEGACY_METAL_GEMM:
         # Phase C-Metal: fused transpose_a GEMMs — dK/dV are computed directly
         # from the [T,T] plane with ZERO transpose passes. The transposed-A
         # register-tiled kernel reads dS/P as the [K=query, M=key] operand and

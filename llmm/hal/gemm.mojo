@@ -39,6 +39,8 @@ from std.math import ceildiv
 from std.memory import stack_allocation
 from std.sys import size_of
 from std.sys.info import is_apple_gpu, is_nvidia_gpu
+from std.utils.coord import Coord, Idx
+from layout.layout import Layout
 
 from .mma import Mma
 from .tile_io import TileIO
@@ -57,11 +59,47 @@ def gemm_threads[BM: Int, BN: Int, NUM_M: Int, NUM_N: Int]() -> Int:
 
 
 @always_inline
+def _pad[in_type: DType]() -> Int:
+    """Row padding (elements) of every stage tile: 16 bytes, which spreads the
+    fragment reads of the 8 lane-groups over distinct banks."""
+    return 16 // size_of[in_type]()
+
+
+@always_inline
+def _pad_a[in_type: DType, transpose_a: Bool]() -> Int:
+    """A tile padding: on for the row-major [BM, BK] form, off for the
+    transposed form (B1/C2 measurements: padding the transposed A or the
+    non-transposed B slowed P.V and dK/dV 7-17% on GB10)."""
+    return 0 if transpose_a else _pad[in_type]()
+
+
+@always_inline
+def _pad_b[in_type: DType, transpose_b: Bool]() -> Int:
+    return _pad[in_type]() if transpose_b else 0
+
+
+@always_inline
+def _a_slot[in_type: DType, BM: Int, BK: Int]() -> Int:
+    """Elements of one A stage (the larger of the [BM, BK] and [BK, BM] forms).
+    """
+    return max(BM * (BK + _pad[in_type]()), BK * (BM + _pad[in_type]()))
+
+
+@always_inline
+def _b_slot[in_type: DType, BN: Int, BK: Int]() -> Int:
+    return max(BK * (BN + _pad[in_type]()), BN * (BK + _pad[in_type]()))
+
+
+@always_inline
 def gemm_ring_bytes[
     in_type: DType, BM: Int, BN: Int, BK: Int, STAGES: Int
 ]() -> Int:
     """Shared-memory bytes of the A/B stage ring (STAGES < 1 counts as 1)."""
-    return max(STAGES, 1) * (BM * BK + BK * BN) * size_of[in_type]()
+    return (
+        max(STAGES, 1)
+        * (_a_slot[in_type, BM, BK]() + _b_slot[in_type, BN, BK]())
+        * size_of[in_type]()
+    )
 
 
 @always_inline
@@ -165,12 +203,17 @@ def _issue[
     comptime BC = BK if transpose_b else BN
     var tid = Int(thread_idx.x)
     var k0 = kb * BK
+    comptime PADA = _pad_a[in_type, transpose_a]()
+    comptime PADB = _pad_b[in_type, transpose_b]()
+    comptime ASLOT = _a_slot[in_type, BM, BK]()
+    comptime BSLOT = _b_slot[in_type, BN, BK]()
     var a_s = TileTensor(
-        base.unsafe_offset(stage * (BM * BK)), row_major[AR, AC]()
+        base.unsafe_offset(stage * ASLOT),
+        Layout(Coord(Idx[AR], Idx[AC]), Coord(Idx[AC + PADA], Idx[1])),
     )
     var b_s = TileTensor(
-        base.unsafe_offset(RING * (BM * BK) + stage * (BK * BN)),
-        row_major[BR, BC](),
+        base.unsafe_offset(RING * ASLOT + stage * BSLOT),
+        Layout(Coord(Idx[BR], Idx[BC]), Coord(Idx[BC + PADB], Idx[1])),
     )
     comptime if is_nvidia_gpu():
         if full:
@@ -250,26 +293,48 @@ def _warp_mma[
 ):
     comptime WM = 16 * NUM_M
     comptime WN = 16 * NUM_N
-    var a_ptr = base.unsafe_offset(stage * (BM * BK))
-    var b_ptr = base.unsafe_offset(RING * (BM * BK) + stage * (BK * BN))
+    comptime PADA = _pad_a[in_type, transpose_a]()
+    comptime PADB = _pad_b[in_type, transpose_b]()
+    comptime ASLOT = _a_slot[in_type, BM, BK]()
+    comptime BSLOT = _b_slot[in_type, BN, BK]()
+    var a_ptr = base.unsafe_offset(stage * ASLOT)
+    var b_ptr = base.unsafe_offset(RING * ASLOT + stage * BSLOT)
     comptime if transpose_a:
-        # stored [BK, BM] row-major == [BM, BK] column-major
-        var a_s = TileTensor(a_ptr, col_major[BM, BK]())
+        # stored [BK, BM] row-major == [BM, BK] with strides (1, BM)
+        var a_s = TileTensor(
+            a_ptr,
+            Layout(Coord(Idx[BM], Idx[BK]), Coord(Idx[1], Idx[BM + PADA])),
+        )
         var av = a_s.tile[WM, BK](wm, 0)
         comptime if transpose_b:
-            var b_s = TileTensor(b_ptr, row_major[BN, BK]())
+            var b_s = TileTensor(
+                b_ptr,
+                Layout(Coord(Idx[BN], Idx[BK]), Coord(Idx[BK + PADB], Idx[1])),
+            )
             mm.mma(acc, av, b_s.tile[WN, BK](wn, 0))
         else:
-            var b_s = TileTensor(b_ptr, row_major[BK, BN]())
+            var b_s = TileTensor(
+                b_ptr,
+                Layout(Coord(Idx[BK], Idx[BN]), Coord(Idx[BN + PADB], Idx[1])),
+            )
             mm.mma(acc, av, b_s.tile[BK, WN](0, wn))
     else:
-        var a_s = TileTensor(a_ptr, row_major[BM, BK]())
+        var a_s = TileTensor(
+            a_ptr,
+            Layout(Coord(Idx[BM], Idx[BK]), Coord(Idx[BK + PADA], Idx[1])),
+        )
         var av = a_s.tile[WM, BK](wm, 0)
         comptime if transpose_b:
-            var b_s = TileTensor(b_ptr, row_major[BN, BK]())
+            var b_s = TileTensor(
+                b_ptr,
+                Layout(Coord(Idx[BN], Idx[BK]), Coord(Idx[BK + PADB], Idx[1])),
+            )
             mm.mma(acc, av, b_s.tile[WN, BK](wn, 0))
         else:
-            var b_s = TileTensor(b_ptr, row_major[BK, BN]())
+            var b_s = TileTensor(
+                b_ptr,
+                Layout(Coord(Idx[BK], Idx[BN]), Coord(Idx[BN + PADB], Idx[1])),
+            )
             mm.mma(acc, av, b_s.tile[BK, WN](0, wn))
 
 

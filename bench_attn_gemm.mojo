@@ -9,7 +9,7 @@ each in bf16 and fp32 (TF32 tensor cores on NVIDIA).
 ARMS (all in ONE process so a shared tenant's load cancels in the ratios):
   0  the production route `_attn_gemm_batched` (cuBLAS strided-batched on NVIDIA)
   1  the same call again          -> A/A noise floor (arm 0 vs arm 1)
-  2  hal.gemm batched route       -> only when built with -D BENCH_HAL=1
+  2.. hal.gemm batched route, one arm per tile config in NCFG (-D BENCH_HAL=1)
 
 Each round runs arm0, arm1 (and arm2) back to back, ITERS launches each, timed
 by wall clock around a synchronize. The paired ratio is arm_k / arm_0 per round;
@@ -25,7 +25,7 @@ from std.sys import is_defined
 from std.time import global_perf_counter_ns
 from max.gpu.host import DeviceContext, DeviceBuffer
 
-from llmm.attention import _attn_gemm_batched, _attn_gemm_batched_hal
+from llmm.attention import _attn_gemm_batched, _attn_gemm_batched_hal_cfg
 from llmm.memory import MutKernelPtr, ImmutKernelPtr
 
 comptime BH = 48
@@ -34,6 +34,7 @@ comptime HD = 64
 comptime ITERS = 20
 comptime ROUNDS = 11
 comptime USE_HAL = is_defined["BENCH_HAL"]()
+comptime NCFG = 5  # hal tile configs, see _run_arm
 
 
 def _mk[dt: DType](b: DeviceBuffer[dt]) -> MutKernelPtr[dt]:
@@ -60,23 +61,90 @@ def _run_arm[
     b_stride: Int,
     c_stride: Int,
 ) raises:
-    comptime if arm == 2:
+    comptime bk = 32 if dt != DType.float32 else 16
+    comptime if arm >= 2:
         comptime if USE_HAL:
-            _attn_gemm_batched_hal[dt](
-                _ik(a),
-                _ik(b),
-                _mk(c),
-                M,
-                N,
-                K,
-                a_stride,
-                b_stride,
-                c_stride,
-                tb,
-                BH,
-                ctx,
-                ta,
-            )
+            # (BM, BN, BK, NUM_M, NUM_N, stages); warp tile = 16*NUM_M x 16*NUM_N
+            comptime if arm == 2:
+                _attn_gemm_batched_hal_cfg[dt, 128, 64, bk, 4, 2, 3](
+                    _ik(a),
+                    _ik(b),
+                    _mk(c),
+                    M,
+                    N,
+                    K,
+                    a_stride,
+                    b_stride,
+                    c_stride,
+                    tb,
+                    BH,
+                    ctx,
+                    ta,
+                )
+            elif arm == 3:
+                _attn_gemm_batched_hal_cfg[dt, 64, 64, bk, 2, 2, 3](
+                    _ik(a),
+                    _ik(b),
+                    _mk(c),
+                    M,
+                    N,
+                    K,
+                    a_stride,
+                    b_stride,
+                    c_stride,
+                    tb,
+                    BH,
+                    ctx,
+                    ta,
+                )
+            elif arm == 4:
+                _attn_gemm_batched_hal_cfg[dt, 64, 64, 2 * bk, 2, 2, 2](
+                    _ik(a),
+                    _ik(b),
+                    _mk(c),
+                    M,
+                    N,
+                    K,
+                    a_stride,
+                    b_stride,
+                    c_stride,
+                    tb,
+                    BH,
+                    ctx,
+                    ta,
+                )
+            elif arm == 5:
+                _attn_gemm_batched_hal_cfg[dt, 64, 64, bk, 2, 2, 4](
+                    _ik(a),
+                    _ik(b),
+                    _mk(c),
+                    M,
+                    N,
+                    K,
+                    a_stride,
+                    b_stride,
+                    c_stride,
+                    tb,
+                    BH,
+                    ctx,
+                    ta,
+                )
+            else:
+                _attn_gemm_batched_hal_cfg[dt, 128, 64, bk, 2, 2, 3](
+                    _ik(a),
+                    _ik(b),
+                    _mk(c),
+                    M,
+                    N,
+                    K,
+                    a_stride,
+                    b_stride,
+                    c_stride,
+                    tb,
+                    BH,
+                    ctx,
+                    ta,
+                )
     else:
         _attn_gemm_batched[dt, dt, dt](
             _ik(a),
@@ -147,18 +215,20 @@ def _bench_shape[
     ctx.enqueue_memset(b, Scalar[dt](0.25))
     ctx.enqueue_memset(c, Scalar[dt](0))
     var t0s = List[Float64]()
-    var t1s = List[Float64]()
-    var t2s = List[Float64]()
     var r1 = List[Float64]()
-    var r2 = List[Float64]()
-    # warmup
+    var rh = List[List[Float64]]()
+    var th = List[List[Float64]]()
+    for _ in range(NCFG):
+        rh.append(List[Float64]())
+        th.append(List[Float64]())
     _ = _time_arm[dt, 0](
         ctx, a, b, c, M, N, K, ta, tb, a_stride, b_stride, c_stride
     )
     comptime if USE_HAL:
-        _ = _time_arm[dt, 2](
-            ctx, a, b, c, M, N, K, ta, tb, a_stride, b_stride, c_stride
-        )
+        comptime for k in range(NCFG):
+            _ = _time_arm[dt, 2 + k](
+                ctx, a, b, c, M, N, K, ta, tb, a_stride, b_stride, c_stride
+            )
     for _ in range(ROUNDS):
         var t0 = _time_arm[dt, 0](
             ctx, a, b, c, M, N, K, ta, tb, a_stride, b_stride, c_stride
@@ -167,17 +237,17 @@ def _bench_shape[
             ctx, a, b, c, M, N, K, ta, tb, a_stride, b_stride, c_stride
         )
         t0s.append(t0)
-        t1s.append(t1)
         r1.append(t1 / t0)
         comptime if USE_HAL:
-            var t2 = _time_arm[dt, 2](
-                ctx, a, b, c, M, N, K, ta, tb, a_stride, b_stride, c_stride
-            )
-            t2s.append(t2)
-            r2.append(t2 / t0)
+            comptime for k in range(NCFG):
+                var tk = _time_arm[dt, 2 + k](
+                    ctx, a, b, c, M, N, K, ta, tb, a_stride, b_stride, c_stride
+                )
+                th[k].append(tk)
+                rh[k].append(tk / t0)
     var flops = 2.0 * Float64(M) * Float64(N) * Float64(K) * Float64(BH)
     var m0 = _median(t0s)
-    var line = String(
+    print(
         "gemm shape=",
         name,
         " dtype=",
@@ -188,18 +258,19 @@ def _bench_shape[
         flops / (m0 * 1e-3) / 1e12,
         " aa_ratio=",
         _median(r1),
+        sep="",
     )
     comptime if USE_HAL:
-        var m2 = _median(t2s)
-        line += String(
-            " hal_ms=",
-            m2,
-            " hal_tflops=",
-            flops / (m2 * 1e-3) / 1e12,
-            " hal_ratio=",
-            _median(r2),
-        )
-    print(line)
+        for k in range(NCFG):
+            print(
+                "  cfg=",
+                k,
+                " hal_ms=",
+                _median(th[k]),
+                " hal_ratio=",
+                _median(rh[k]),
+                sep="",
+            )
 
 
 def _bench_dtype[dt: DType](ctx: DeviceContext) raises:
