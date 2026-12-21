@@ -4201,6 +4201,63 @@ def _attn_gemm_batched_hal[
 
 
 @always_inline
+def _attn_gemm_batched_hal_tuned[
+    dt: DType
+](
+    a_ptr: ImmutKernelPtr[dt],
+    b_ptr: ImmutKernelPtr[dt],
+    c_ptr: MutKernelPtr[dt],
+    M: Int,
+    N: Int,
+    K: Int,
+    a_stride: Int,
+    b_stride: Int,
+    c_stride: Int,
+    transpose_b: Bool,
+    BH: Int,
+    ctx: DeviceContext,
+    transpose_a: Bool = False,
+) raises:
+    # Per-shape tile configs, the best of the 5-way sweep in bench_attn_gemm.mojo
+    # on GB10 (docs/ai/structured_kernels_attention_gemm.md):
+    #   NT (QK^T, dO.V^T)         128x64 block, 64x32 warps, BK 32/16, 3 stages
+    #   NN / TN (P.V, dS.K, dK/dV) 64x64 block, 32x32 warps, BK 64/32, 2 stages
+    comptime bk = 32 if dt != DType.float32 else 16
+    if transpose_b:
+        _attn_gemm_batched_hal_cfg[dt, 128, 64, bk, 4, 2, 3](
+            a_ptr,
+            b_ptr,
+            c_ptr,
+            M,
+            N,
+            K,
+            a_stride,
+            b_stride,
+            c_stride,
+            transpose_b,
+            BH,
+            ctx,
+            transpose_a,
+        )
+    else:
+        _attn_gemm_batched_hal_cfg[dt, 64, 64, 2 * bk, 2, 2, 2](
+            a_ptr,
+            b_ptr,
+            c_ptr,
+            M,
+            N,
+            K,
+            a_stride,
+            b_stride,
+            c_stride,
+            transpose_b,
+            BH,
+            ctx,
+            transpose_a,
+        )
+
+
+@always_inline
 def _attn_gemm_batched[
     a_dt: DType,
     b_dt: DType,
@@ -4222,7 +4279,7 @@ def _attn_gemm_batched[
 ) raises:
     comptime if HAL_ATTN_GEMM:
         # All three operands share a dtype on every GEMM-attention path.
-        _attn_gemm_batched_hal[a_dt](
+        _attn_gemm_batched_hal_tuned[a_dt](
             a_ptr,
             rebind[ImmutKernelPtr[a_dt]](b_ptr),
             rebind[MutKernelPtr[a_dt]](c_ptr),
