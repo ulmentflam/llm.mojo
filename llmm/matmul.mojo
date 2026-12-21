@@ -11,7 +11,7 @@ from std.utils.index import IndexList
 from extensibility import InputTensor
 from linalg.transpose import transpose
 from layout.layout import row_major
-from layout.tile_tensor import stack_allocation as tile_stack_allocation
+from llmm.hal.tile_io import TransposeTile
 from max.gpu.host.info import is_cpu, is_gpu
 from extensibility.managed_tensor_slice import (
     _MutableInputTensor as MutableInputTensor,
@@ -2920,10 +2920,7 @@ def _rht_transpose_tiled_kernel[
     var rows = Int(rows_arg)
     var cols = Int(cols_arg)
     comptime TILE = 32
-    comptime STRIDE = TILE + 1  # 33 — avoids shared-memory bank conflicts
-    var tile = tile_stack_allocation[dtype, address_space=AddressSpace.SHARED](
-        row_major[TILE, STRIDE]()
-    )
+    var tile = TransposeTile[dtype, TILE].alloc()
 
     var tiles_r = ceildiv(rows, TILE)  # tiles along src's row dimension
     var tiles_c = ceildiv(cols, TILE)  # tiles along src's col dimension
@@ -2951,7 +2948,7 @@ def _rht_transpose_tiled_kernel[
                 lv = src[unsafe_offset=gr * cols + gc]
             else:
                 lv = Scalar[dtype](0)
-            tile.ptr[unsafe_offset=r * STRIDE + tx] = lv
+            tile.put(r, tx, lv)
             r += ROW_STEP
         barrier()
 
@@ -2964,9 +2961,9 @@ def _rht_transpose_tiled_kernel[
         while r < TILE:
             var gc = tile_c + r  # dst row index (src col)
             var gr = tile_r + tx  # dst col index (src row)
-            var v = tile.ptr[unsafe_offset=tx * STRIDE + r].cast[
-                DType.float32
-            ]() * hadamard_sign(tx & 15)
+            var v = tile.get(tx, r).cast[DType.float32]() * hadamard_sign(
+                tx & 15
+            )
             var p = shuffle_xor(v, UInt32(1))
             v = (p - v) if (tx & 1) != 0 else (v + p)
             p = shuffle_xor(v, UInt32(2))
@@ -3018,8 +3015,8 @@ def _gpu_transpose_add_into_kernel[
     Metal safety: no early-returns before barrier() — all threads in the
     threadgroup reach each barrier() call. Out-of-bounds guards are placed
     inside the load/store loops so inactive threads still hit the barrier.
-    Metal fix: tile.ptr[i] is used directly to preserve AddressSpace.SHARED;
-    GENERIC address-space casts corrupt threadgroup pointers on Metal AIR.
+    Metal: hal.TransposeTile keeps the tile pointer in AddressSpace.SHARED
+    (GENERIC casts corrupt threadgroup pointers on Metal AIR).
 
     accumulate=False: dst[oc*C+c]  = src[c*OC+oc]           (overwrite)
     accumulate=True:  dst[oc*C+c] += src[c*OC+oc]  (fp32 accumulation)
@@ -3027,10 +3024,7 @@ def _gpu_transpose_add_into_kernel[
     var C_ = Int(C_arg)
     var OC_ = Int(OC_arg)
     comptime TILE = 32
-    comptime STRIDE = TILE + 1  # 33 — avoids shared-memory bank conflicts
-    var tile = tile_stack_allocation[dtype, address_space=AddressSpace.SHARED](
-        row_major[TILE, STRIDE]()
-    )
+    var tile = TransposeTile[dtype, TILE].alloc()
 
     var tiles_c = ceildiv(C_, TILE)  # tiles along C  dimension (src rows)
     var tiles_oc = ceildiv(OC_, TILE)  # tiles along OC dimension (src cols)
@@ -3055,9 +3049,7 @@ def _gpu_transpose_add_into_kernel[
             var gr = tile_c + r  # global C  index (src row)
             var goc = tile_oc + tx  # global OC index (src col)
             if gr < C_ and goc < OC_:
-                tile.ptr[unsafe_offset=r * STRIDE + tx] = src[
-                    unsafe_offset=gr * OC_ + goc
-                ]
+                tile.put(r, tx, src[unsafe_offset=gr * OC_ + goc])
             r += ROW_STEP
         barrier()
 
@@ -3069,9 +3061,7 @@ def _gpu_transpose_add_into_kernel[
             var goc = tile_oc + r  # global OC index (dst row)
             var gc = tile_c + tx  # global C  index (dst col)
             if goc < OC_ and gc < C_:
-                var v = tile.ptr[unsafe_offset=tx * STRIDE + r].cast[
-                    DType.float32
-                ]()
+                var v = tile.get(tx, r).cast[DType.float32]()
                 comptime if accumulate:
                     dst[unsafe_offset=goc * C_ + gc] = (
                         dst[unsafe_offset=goc * C_ + gc].cast[DType.float32]()
