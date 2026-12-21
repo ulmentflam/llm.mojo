@@ -8,11 +8,10 @@
 #   dK/dV  transA    C[T,hd]  = dS[T,T]^T . Q[T,hd]     (ta)
 # plus padded strides and a T that is not a multiple of any tile.
 #
-# `_attn_gemm_batched_metal` ignores `transpose_a` (latent bug: safe only
-# because the Metal dK/dV fork never passes it). It is directly callable on a
-# CPU context, so the CPU test below pins both its transpose_a=False numerics
-# and that transpose_a=True is rejected instead of silently producing the
-# non-transposed product.
+# `_attn_gemm_batched_metal` has no transpose_a form (the Metal dK/dV fork uses
+# _launch_headout4_transA instead), so it raises on transpose_a=True instead of
+# silently returning the non-transposed product. It is directly callable on a CPU
+# context, and the CPU test below pins that rejection.
 # ===----------------------------------------------------------------------=== #
 
 from std.math import nan

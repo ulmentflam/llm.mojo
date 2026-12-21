@@ -1284,10 +1284,12 @@ comptime USE_GEMM_ATTENTION = HAS_CUBLAS or HAS_METAL
 #                        per-head linalg.matmul -- the default until a Mac run
 #                        verifies hal.gemm (it is compile-verified only); opt in
 #                        with -D LLMM_HAL_ATTN_GEMM=1.
-#   portable GPU         hal.gemm (nothing else exists there).
+#   portable GPU         not reachable: USE_GEMM_ATTENTION is false there, so the
+#                        flash/naive kernels run and no batched GEMM is issued.
+#   (fp32 under -D LLMM_NO_TF32 on NVIDIA stays on cuBLAS even with the opt-in.)
 comptime HAL_ATTN_GEMM = is_defined["LLMM_HAL_ATTN_GEMM"]() or not (
     HAS_CUBLAS or HAS_METAL
-)
+)  # the `or not` arm is dead (USE_GEMM_ATTENTION is false there)
 comptime LEGACY_METAL_GEMM = HAS_METAL and not HAL_ATTN_GEMM
 
 

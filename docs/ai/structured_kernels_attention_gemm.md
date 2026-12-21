@@ -25,9 +25,13 @@ fell out.
   `_launch_rect_transpose`, `_attn_batched_gemm_gpu`, `_launch_batched_headout`,
   `_launch_batched_kvgrad`, `_attention_bmm_kvgrad`, `TRANSPOSE_TILE`, the
   `USE_LT_ATTN` flag and its cuBLASLt branch (~435 lines plus the branch).
-- Tests: `tests/test_attention_gemm.mojo` (13) against a float64 host reference,
-  padded strides, ragged T=37 and aligned T=128, all transpose combinations,
-  STAGES 1..3, inter-batch padding left untouched. Bench:
+- Tests: `tests/test_attention_gemm.mojo` (15) against a float64 host reference,
+  padded strides, ragged T=37, K tails and aligned T=128, all transpose
+  combinations, STAGES 1..3; every device buffer is NaN-filled with NaN guard
+  bands, C is not pre-zeroed, and padding/guards must stay NaN.
+  `tests/test_hal_gemm.mojo` (13) covers transpose_a, STAGES 2/3 and the tuned
+  configs with the same NaN/sentinel harness (mutants that drop the A K-mask on
+  the transpose_a cp.async and slow paths fail it). Bench:
   `bench_attn_gemm.mojo` (B=4, NH=12, T=1024, hd=64; interleaved rounds, A/A arm).
 
 ## Routing decision (binding rule: no regression on NVIDIA)
@@ -62,15 +66,13 @@ Per kernel route:
 
 | | NVIDIA | Metal | CPU | portable GPU |
 |---|---|---|---|---|
-| attention batched GEMMs | cuBLAS (hal opt-in) | legacy headout4/scoreout kernels (hal opt-in) | n/a (GEMM path off) | hal.gemm |
+| attention batched GEMMs | cuBLAS (hal opt-in; fp32 under `LLMM_NO_TF32` stays on cuBLAS) | legacy headout4/scoreout kernels (hal opt-in) | n/a (GEMM path off) | n/a: `USE_GEMM_ATTENTION = HAS_CUBLAS or HAS_METAL` is false, so the trainer runs the flash/naive kernels and never reaches `_attn_gemm_batched` |
 
 Metal is compile-verified only: hal.gemm emits AIR for all four transpose
 variants under `--target-accelerator apple-m4-metal4`, but nothing has run on a
 Mac. The old Metal kernels (`_attn_headout4_gpu`, `_attn_headout4_transA_gpu`,
 `_attn_batched_scoreout_gpu` and launchers) stay until a Mac run shows hal.gemm
-is correct and not slower; the checks are in `requests/c6.md`. Under
-`apple-mN-metal4` cross-builds `HAS_METAL` is false until vendor.mojo is fixed,
-so cross-compiling llmm code is partly vacuous.
+is correct and not slower; the checks are in `requests/c6.md`. (`HAS_METAL` is true under `apple-mN-metal4` since hal-v1.1's vendor.mojo fix.)
 
 ## Debugging notes worth keeping
 
@@ -87,11 +89,15 @@ so cross-compiling llmm code is partly vacuous.
 
 ## Open risks
 
-- Not yet verified end-to-end: `make verify-gpu*`, `make test-mojo`, training
-  builds on the hal route (only unit tests and the bench have run).
+- `-D LLMM_HAL_ATTN_GEMM=1` fp32 follows `LLMM_NO_TF32`: with the flag off
+  hal.gemm's TF32 path would otherwise run (it has no strict-fp32 mode), so
+  fp32 goes to cuBLAS COMPUTE_32F there (guarded by
+  `test_notf32_default_route_is_strict_fp32`). cuBLAS itself may still pick a
+  TF32 kernel for 16-aligned shapes under COMPUTE_32F on this handle.
+- The portable-GPU row of the older table ("hal.gemm") described a route that
+  cannot run: `_attn_gemm_batched` is only reached when USE_GEMM_ATTENTION.
 - The wider train_gpt2 Metal cross-compile fails in `attention_bwd` (portable
   dkv launch passes bare `Int` kernel args, C1's section; request filed).
-- hal-v1.1 (Apple 8x8 fragments, cvt.rna TF32 rounding) is not merged here yet.
 - ldmatrix `.trans` in hal `Mma` would likely close the remaining dK/dV gap.
 
 Written with AI assistance (Claude Code, Sonnet 5.5 agent in a coordinated swarm), directed by Evan Owen.
