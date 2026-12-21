@@ -172,3 +172,11 @@ def cublasGemmStridedBatchedEx(
         compute_type,
         algo,
     )
+
+
+@always_inline
+def _convert_to_cublas_transpose(transpose: Bool) -> cublasOperation_t:
+    """True -> CUBLAS_OP_T, False -> CUBLAS_OP_N."""
+    return (
+        cublasOperation_t.CUBLAS_OP_T if transpose else cublasOperation_t.CUBLAS_OP_N
+    )
