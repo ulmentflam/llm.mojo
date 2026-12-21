@@ -134,7 +134,7 @@ def run_zero_equivalence_test[N: Int](stage: Int) raises:
     var baseline_params = heap_alloc[Float32](NUM_PARAMS)
 
     try:
-        var baseline_model = GPT2["cpu", 1](
+        var baseline_model = GPT2["cpu", CPU_CTX_TARGET, 1](
             "gpt2_tiny.bin",
             rank=0,
             zero_stage=0,
@@ -192,7 +192,7 @@ def run_zero_equivalence_test[N: Int](stage: Int) raises:
     # vector is the concatenation of the N shards, so per-shard equivalence to
     # the baseline is exactly whole-vector equivalence after an all-gather.
     for r in range(N):
-        var model = GPT2["cpu", N](
+        var model = GPT2["cpu", CPU_CTX_TARGET, N](
             "gpt2_tiny.bin",
             rank=r,
             zero_stage=stage,

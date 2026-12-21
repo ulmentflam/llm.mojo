@@ -170,7 +170,7 @@ def _train[
     def _run_rank(rank: Int) {imm}:
         try:
             var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
-            var model = GPT2["cpu", W](
+            var model = GPT2["cpu", CPU_CTX_TARGET, W](
                 path,
                 rank,
                 stage,
@@ -701,7 +701,7 @@ def _ownership[W: Int](L: Int, NH: Int, C: Int) raises:
     def _run_rank(rank: Int) {imm}:
         try:
             var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
-            var model = GPT2["cpu", W](
+            var model = GPT2["cpu", CPU_CTX_TARGET, W](
                 path,
                 rank,
                 1,
