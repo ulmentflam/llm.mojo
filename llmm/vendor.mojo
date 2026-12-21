@@ -1,3 +1,5 @@
+from max.gpu.host import DeviceContext
+from std.sys import CompilationTarget
 from std.sys import is_defined
 from std.sys.info import _accelerator_arch
 
@@ -59,3 +61,14 @@ comptime HAS_METAL = has_apple_gpu_accelerator() and not _DISABLE_METAL
 #
 comptime _DISABLE_TF32 = is_defined["LLMM_NO_TF32"]()
 comptime USE_TF32 = not _DISABLE_TF32
+
+
+# MAX 26.8 made DeviceContext parametric on its CompilationTarget, and each
+# target is a distinct type: DeviceContext[] is the accelerator (on this host,
+# nvptx), so a CPU context (`api="cpu"`) cannot be stored in a `DeviceContext[]`
+# ("DeviceContext with target nvptx64-nvidia-cuda cannot be created with api
+# 'cpu'"). Anything that STORES a context (struct field, List, Optional,
+# return type) is parametric on `CT: CompilationTarget` and instantiated with
+# one of these; a plain `ctx: DeviceContext` argument stays generic as before.
+comptime CPU_CTX_TARGET = CompilationTarget()
+comptime GPU_CTX_TARGET = DeviceContext[].target
