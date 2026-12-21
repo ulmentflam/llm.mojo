@@ -10,7 +10,7 @@ from linalg.matmul.vendor import blas
 from std.utils.index import IndexList
 from extensibility import InputTensor
 from linalg.transpose import transpose
-from layout.tile_layout import row_major
+from layout.layout import row_major
 from layout.tile_tensor import stack_allocation as tile_stack_allocation
 from max.gpu.host.info import is_cpu, is_gpu
 from extensibility.managed_tensor_slice import (
@@ -115,7 +115,8 @@ def fp8_mutex_preseed():
 
 
 from std.sys import size_of
-from max.gpu.host._nvidia_cuda import CUDA
+from max.gpu.host import CUDA
+from llmm.cublas_ext import cublasLtMatrixLayoutSetAttribute, LayoutAttribute
 from _cublas.dtype import DataType
 from _cublas.cublas import cublasOperation_t, ComputeType, check_cublas_error
 from _cublas.cublaslt import (
@@ -129,8 +130,6 @@ from _cublas.cublaslt import (
     cublasLtMatrixLayout_t,
     cublasLtMatrixLayoutCreate,
     cublasLtMatrixLayoutDestroy,
-    cublasLtMatrixLayoutSetAttribute,
-    LayoutAttribute,
     cublasLtMatmulPreference_t,
     cublasLtMatmulPreferenceCreate,
     cublasLtMatmulPreferenceDestroy,
@@ -1589,11 +1588,10 @@ def matmul_fwd[
         row_major(out_channels, in_channels),
     )
 
-    @__parameter
     @always_inline
     def epilogue_with_bias[
         dtype: DType, width: SIMDLength, *, alignment: Int = 1
-    ](idx: Coord, val: SIMD[dtype, width]) -> None:
+    ](idx: Coord, val: SIMD[dtype, width]) {imm} -> None:
         var offset = Int(idx[0].value()) * out_channels + Int(idx[1].value())
         var v = (
             val.cast[DType.float32]()
@@ -1611,11 +1609,10 @@ def matmul_fwd[
         else:
             (out_ptr.unsafe_offset(offset)).unsafe_store(v.cast[elem_dtype]())
 
-    @__parameter
     @always_inline
     def epilogue_no_bias[
         dtype: DType, width: SIMDLength, *, alignment: Int = 1
-    ](idx: Coord, val: SIMD[dtype, width]) -> None:
+    ](idx: Coord, val: SIMD[dtype, width]) {imm} -> None:
         var offset = Int(idx[0].value()) * out_channels + Int(idx[1].value())
         var v = val.cast[DType.float32]()
         comptime if use_gelu:
@@ -1642,19 +1639,11 @@ def matmul_fwd[
     def _portable_matmul() raises {imm}:
         ctx.synchronize()
         comptime if has_bias:
-            matmul[
-                transpose_b=True,
-                elementwise_lambda_fn=epilogue_with_bias,
-                target=target,
-            ](c, a, b, ctx=ctx)
+            matmul[transpose_b=True](c, a, b, epilogue_with_bias, ctx=ctx)
         elif use_gelu:
-            matmul[
-                transpose_b=True,
-                elementwise_lambda_fn=epilogue_no_bias,
-                target=target,
-            ](c, a, b, ctx=ctx)
+            matmul[transpose_b=True](c, a, b, epilogue_no_bias, ctx=ctx)
         else:
-            matmul[transpose_b=True, target=target](c, a, b, ctx=ctx)
+            matmul[transpose_b=True](c, a, b, ctx=ctx)
         ctx.synchronize()
 
     # Fused epilogue on cuBLASLt; split GEMM+bias_gelu elsewhere — Metal's
@@ -1723,7 +1712,7 @@ def matmul_fwd[
             # See docs/ai/metal_port_gotchas_and_optimizations.md P13.
             comptime if not HAS_METAL:
                 ctx.synchronize()
-            matmul[transpose_b=True, target=target](c, a, b, ctx=ctx)
+            matmul[transpose_b=True](c, a, b, ctx=ctx)
             comptime if not HAS_METAL:
                 ctx.synchronize()
             comptime if has_bias or use_gelu:
@@ -2858,11 +2847,10 @@ def matmul_d_input_bwd[
     def _portable_matmul_d_input() raises {imm}:
         ctx.synchronize()
 
-        @__parameter
         @always_inline
         def d_input_epilogue[
             dtype: DType, width: SIMDLength, *, alignment: Int = 1
-        ](idx: Coord, val: SIMD[dtype, width]) -> None:
+        ](idx: Coord, val: SIMD[dtype, width]) {imm} -> None:
             var offset = Int(idx[0].value()) * in_channels + Int(idx[1].value())
             var v = val.cast[DType.float32]()
             var pre_gelu = (
@@ -2876,15 +2864,11 @@ def matmul_d_input_bwd[
             )
 
         comptime if use_gelu:
-            matmul[
-                transpose_b=False,
-                elementwise_lambda_fn=d_input_epilogue,
-                target=target,
-            ](c_d_input, a_d_output, b_weight, ctx=ctx)
-        else:
-            matmul[transpose_b=False, target=target](
-                c_d_input, a_d_output, b_weight, ctx=ctx
+            matmul[transpose_b=False](
+                c_d_input, a_d_output, b_weight, d_input_epilogue, ctx=ctx
             )
+        else:
+            matmul[transpose_b=False](c_d_input, a_d_output, b_weight, ctx=ctx)
         ctx.synchronize()
 
     comptime if is_gpu[target]():
@@ -2942,7 +2926,7 @@ def matmul_d_input_bwd[
                 # kernel. Mirrors the USE_GELU_FUSION=False cuBLAS path above.
                 # Metal: linalg.matmul is stream-ordered; no host fence needed
                 # (same stream-ordering guarantee as _attn_gemm_batched_metal).
-                matmul[transpose_b=False, target=target](
+                matmul[transpose_b=False](
                     c_d_input, a_d_output, b_weight, ctx=ctx
                 )
                 comptime if use_gelu:
@@ -3370,7 +3354,7 @@ def matmul_d_weight_bwd[
                         ),
                         row_major(in_channels, out_channels),
                     )
-                    matmul[transpose_b=False, target=target](
+                    matmul[transpose_b=False](
                         c_dw_t, a_input_T, a_d_output, ctx=ctx
                     )
                     # Fold d_weight_T[C,OC] into d_weight[OC,C] with a tiled
@@ -3441,7 +3425,7 @@ def matmul_d_weight_bwd[
                             ),
                             row_major(out_channels, in_channels),
                         )
-                        matmul[transpose_b=False, target=target](
+                        matmul[transpose_b=False](
                             c_temp, scratch_t_gpu, b_input, ctx=ctx
                         )
                         comptime _ADD_BLOCK = 256
@@ -3459,7 +3443,7 @@ def matmul_d_weight_bwd[
                         # temp_buf / transpose_buf destruct here; stream keeps
                         # allocations alive until GPU completion.
                     else:
-                        matmul[transpose_b=False, target=target](
+                        matmul[transpose_b=False](
                             c_d_weight, scratch_t_gpu, b_input, ctx=ctx
                         )
                     # transpose_buf destructs here.
@@ -3505,9 +3489,7 @@ def matmul_d_weight_bwd[
                 ),
                 row_major(out_channels, in_channels),
             )
-            matmul[transpose_b=False, target=target](
-                c_temp, scratch_t, b_input, ctx=ctx
-            )
+            matmul[transpose_b=False](c_temp, scratch_t, b_input, ctx=ctx)
             comptime simd_width = simd_width_of[DType.float32]()
             _add_into[dtype, simd_width](
                 d_weight_ptr,
@@ -3516,9 +3498,7 @@ def matmul_d_weight_bwd[
             )
             temp.unsafe_free()
         else:
-            matmul[transpose_b=False, target=target](
-                c_d_weight, scratch_t, b_input, ctx=ctx
-            )
+            matmul[transpose_b=False](c_d_weight, scratch_t, b_input, ctx=ctx)
         ctx.synchronize()
 
 
