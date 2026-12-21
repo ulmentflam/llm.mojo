@@ -119,7 +119,8 @@ struct Timer(Movable):
         var dt = Int(perf_counter_ns()) - self.t0
         if self.res.byte_length() > 0:
             self.res += ","
-        self.res += String(Float64(dt) / Float64(REPS) / 1000.0)[byte=:7]
+        var ts = String(Float64(dt) / Float64(REPS) / 1000.0)
+        self.res += String(ts[byte = : min(7, ts.byte_length())])
 
 
 def report(name: String, dt: String, t: Timer, h: String, det: Int = 1):

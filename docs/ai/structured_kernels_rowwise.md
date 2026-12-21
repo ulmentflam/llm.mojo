@@ -43,11 +43,25 @@ Primary evidence is PTX: every kernel's PTX (`mojo build --emit asm
 bench_rowwise.mojo`, old tree vs new, `.loc`/comments stripped) is identical
 for LN fwd/fused-fwd/bwd/fused-bwd/finalize/dparam, encoder, adamw,
 crossentropy and softmax bwd, so ptxas produces the same SASS and there is no
-performance change by construction. Only softmax fwd (-5 lines) and
-fused_classifier (-5 lines) PTX differ (scheduling of the tail fold into the
-shared `OnlineSoftmax`, and `ex2.approx` in phase 1 instead of the accurate
-`exp`). Interleaved A/B (old, new, old per round; `new/old` median vs `A/A`
-= old2/old median):
+performance change by construction. Differing PTX: softmax fwd and
+fused_classifier (phase 1 now runs through the shared `OnlineSoftmax`), and
+two kernels whose SASS differs in address setup only: `muon_momentum_gpu`
+(216 -> 224 / 224 -> 232 instructions: address arithmetic moved to the uniform
+datapath, a few more NOPs; same loads, same FFMA/FMUL, same single atomic per
+block) and `global_norm_aggregate` (same instruction count, index arithmetic
+only, same summation order).
+
+F2 (V5 verifier, fixed): hal `fast_exp` first emitted `ex2.approx.f32`, but
+std `exp` on NVIDIA already lowers to `ex2.approx.ftz.f32`. The non-ftz form
+costs a denormal fix-up (1 FSETP + 2 FMUL per exp, +72..112 SASS instructions
+over the four phase-1 kernels) and measured softmax_fwd bf16 about 0.5 %
+slower (pooled median 1.0050, 95 % CI [1.0002, 1.0125]). `fast_exp` now emits
+`ex2.approx.ftz.f32` (llmm/hal/reduce.mojo); results differ only for
+exp(x) < 2^-126, which never changes a row sum >= 1, and the trainer output is
+bit-identical to the non-ftz version. See "F2 re-measurement" below.
+
+Interleaved A/B before the ftz fix (old, new, old per round; `new/old` median
+vs `A/A` = old2/old median; tenant at ~95 % util, noisy):
 
 | case | old us | new us | new/old | A/A |
 |---|---|---|---|---|
@@ -63,20 +77,55 @@ shared `OnlineSoftmax`, and `ex2.approx` in phase 1 instead of the accurate
 | global_norm bf16 / fp32 | 2194 / 4459 | 2098 / 4357 | 1.002 / 0.981 | 1.022 / 1.007 |
 | muon_momentum bf16 / fp32 | 4693 / 4822 | 4861 / 4867 | 1.033 / 1.033 | 0.966 / 1.093 |
 
-(6 rounds; LN 8 rounds.) The fp32 rows and muon have A/A scatter of 5-10 %
-from the tenant, larger than any new/old gap. muon's PTX is the same
-instruction sequence (block sum, lane 0 atomic add); the +3 % is inside its
-own A/A (0.966..1.093) and is not a regression we can resolve here. Where a
-new/old above 1.00 + A/A appears (softmax_fwd bf16 +0.7 % over A/A, LN bwd
-bf16) the PTX is identical (LN bwd) or the kernel is bandwidth-bound with
-fewer instructions (softmax fwd). No NVIDIA fallback was added.
+(6 rounds; LN 8 rounds.) V5's longer runs (15 rounds): muon_momentum 1.0027
+(bf16) / 1.0066 (fp32) vs A/A 1.0090 / 1.0050, global_norm 0.977 vs A/A 0.976:
+not slower. These early muon numbers are inside their own A/A; the earlier
+sentence that muon's PTX is "the same instruction sequence" was imprecise (see
+above: address setup only).
 
-Numerics: softmax and fused_classifier fp32 outputs are not bit-identical to
-mojo-1.3 (hash DIFF) because phase 1 now uses hal's `fast_exp` on NVIDIA
-(about 1 ULP), as the fused_classifier second pass already did. bf16 outputs
-hash identically. The softmax_bwd/crossentropy fp32 hash DIFFs in the A/B are
-downstream of the changed softmax probs (the bench feeds them on), not of
-changed kernels (their PTX is identical).
+F2_REMEASURE_PLACEHOLDER
+
+## Numerics
+
+softmax and fused_classifier outputs are no longer bit-identical to mojo-1.3
+on fp32 GPU (hash DIFF) and the bf16/fp8/fp4 trainer trajectories fork from
+mojo-1.3 early. The cause is summation order, NOT approximate exp: std `exp`
+was already `ex2.approx.ftz` on NVIDIA, and an X2 isolation build with std
+`exp` inside `OnlineSoftmax` is bit-identical to this branch over all 74
+trainer steps. `OnlineSoftmax` folds the ragged tail into stream 0 via
+`update_scalar`, where mojo-1.3 kept a separate tail accumulator
+(m_tail, s_tail) merged after the SIMD lanes, which changes the rounding order
+of the row sum. An X1 build with the old phase 1 restored is bit-identical to
+mojo-1.3 through step 42.
+
+- Accuracy against fp64 is unchanged (V5, GPT-2 124M logits, 4096 rows at 8
+  scales): softmax max abs 5.297e-07, max rel 1.470e-06, fused_classifier loss
+  max abs 6.041e-05, for old and new alike. 512 real rows and 4096
+  adversarial rows (tail max, all-equal, N(0,30), +1e4 offset, peaked,
+  tail-only mass) are bit-identical old vs new; 1 of 4096 scaled rows differs
+  on fp32 GPU (max 2 ULP).
+- New trajectories are deterministic run to run but not bit-identical to
+  mojo-1.3 (74 steps, val@74; "first diff" = first step whose loss differs):
+
+  | config | mojo-1.3 | this branch | first diff |
+  |---|---|---|---|
+  | bf16 | 3.5068514, 3.5049071 (self-fork at 43) | 3.502808 x2 (bit-identical) | 10 |
+  | fp8 | 3.5360622 x2 | 3.5204735 x2 | 8 |
+  | fp4 | 3.5234268 | 3.5208604 | 7 |
+  | fp32 | 3.5033252, 3.5021486 | 3.502703, 3.5029428 | 2 (fp32 is nondeterministic anyway) |
+
+- Restoring a separate tail stream in `softmax_phase_1_and_2_gpu` (X1) would
+  restore bit-reproducibility against mojo-1.3. It is not done: it is not
+  free (OnlineSoftmax would need its own tail state), and the new numerics are
+  as accurate and land lower in bf16/fp8/fp4.
+
+The softmax_bwd/crossentropy fp32 hash DIFFs in the A/B are downstream of the
+changed softmax probs (the bench feeds them on), not of changed kernels.
+
+## Commit subjects
+
+The subjects of f111648, c2c2e4b and fe02940 say "WIP: perf A/B pending".
+They cannot be rewritten; the numbers in this document supersede them.
 
 ## Gates
 
