@@ -20,6 +20,7 @@ from max.gpu.host import DeviceContext, DeviceBuffer
 
 from llmm.attention import (
     _attn_gemm_batched,
+    _attn_gemm_batched_hal,
     _attn_gemm_batched_metal,
     _attention_bmm_scoreout,
     _attention_bmm_headout,
@@ -44,6 +45,8 @@ def _ik[dt: DType](b: DeviceBuffer[dt]) -> ImmutKernelPtr[dt]:
 def _check[
     dt: DType,
     use_metal_fn: Bool = False,
+    use_hal: Bool = False,
+    stages: Int = 3,
 ](
     ctx: DeviceContext,
     M: Int,
@@ -75,7 +78,23 @@ def _check[
     ctx.enqueue_memset(dc, Scalar[dt](0))
     ctx.synchronize()
 
-    comptime if use_metal_fn:
+    comptime if use_hal:
+        _attn_gemm_batched_hal[dt, stages](
+            _ik(da),
+            _ik(db),
+            _mk(dc),
+            M,
+            N,
+            K,
+            a_stride,
+            b_stride,
+            c_stride,
+            tb,
+            BH,
+            ctx,
+            ta,
+        )
+    elif use_metal_fn:
         _attn_gemm_batched_metal[dt](
             _ik(da),
             _ik(db),
@@ -314,6 +333,59 @@ def test_metal_fn_ta_false_f32() raises:
     _check[DType.float32, True](
         ctx, T_ODD, T_ODD, HD, False, True, 2, 3, TOL_F32
     )
+
+
+def test_hal_all_shapes_f32() raises:
+    var c = shared_gpu_ctx()
+    # ragged (T=37), padded strides, then aligned T=128; all transpose combos
+    comptime for st in range(1, 4):
+        _check[DType.float32, False, True, st](
+            c, T_ODD, T_ODD, HD, False, True, 3, 5, TOL_F32
+        )
+        _check[DType.float32, False, True, st](
+            c, T_ODD, HD, T_ODD, False, False, 3, 5, TOL_F32
+        )
+        _check[DType.float32, False, True, st](
+            c, T_ODD, HD, T_ODD, True, False, 3, 5, TOL_F32
+        )
+        _check[DType.float32, False, True, st](
+            c, 128, 128, HD, False, True, 2, 0, TOL_F32
+        )
+        _check[DType.float32, False, True, st](
+            c, 128, HD, 128, False, False, 2, 0, TOL_F32
+        )
+        _check[DType.float32, False, True, st](
+            c, 128, HD, 128, True, False, 2, 0, TOL_F32
+        )
+        _check[DType.float32, False, True, st](
+            c, 128, 96, 64, True, True, 2, 0, TOL_F32
+        )
+
+
+def test_hal_all_shapes_bf16() raises:
+    var c = shared_gpu_ctx()
+    comptime for st in range(1, 4):
+        _check[DType.bfloat16, False, True, st](
+            c, T_ODD, T_ODD, HD, False, True, 3, 5, TOL_BF16
+        )
+        _check[DType.bfloat16, False, True, st](
+            c, T_ODD, HD, T_ODD, False, False, 3, 5, TOL_BF16
+        )
+        _check[DType.bfloat16, False, True, st](
+            c, T_ODD, HD, T_ODD, True, False, 3, 5, TOL_BF16
+        )
+        _check[DType.bfloat16, False, True, st](
+            c, 128, 128, HD, False, True, 2, 0, TOL_BF16
+        )
+        _check[DType.bfloat16, False, True, st](
+            c, 128, HD, 128, False, False, 2, 0, TOL_BF16
+        )
+        _check[DType.bfloat16, False, True, st](
+            c, 128, HD, 128, True, False, 2, 0, TOL_BF16
+        )
+        _check[DType.bfloat16, False, True, st](
+            c, 256, 128, 192, True, True, 2, 0, TOL_BF16
+        )
 
 
 def test_cpu_metal_fn_rejects_transpose_a() raises:
