@@ -124,10 +124,10 @@ def _runs_on_tf32_accelerator(case: "Case") -> bool:
     accelerator when it is not forced to CPU and either sets prefer_accelerator
     or the shared pick_device() default was flipped to the accelerator via
     MAX_USE_ACCELERATOR=1 — provided one is actually present. The final
-    torch.cuda check distinguishes an NVIDIA accelerator (cuBLAS/TF32) from a
+    api check distinguishes an NVIDIA accelerator (cuBLAS/TF32) from a
     Metal one (linalg.matmul, no TF32), so only the NVIDIA path is loosened.
     """
-    from max.driver import accelerator_count
+    from max.driver import Accelerator, accelerator_count
 
     if case.dtype != "float32":
         return False
@@ -140,7 +140,9 @@ def _runs_on_tf32_accelerator(case: "Case") -> bool:
     )
     if not on_accelerator:
         return False
-    return torch.cuda.is_available()
+    # Ask MAX, not torch: the default pixi env ships CPU-only torch, so
+    # torch.cuda.is_available() is False even on an NVIDIA box.
+    return Accelerator().api == "cuda"
 
 
 CASES: tuple[Case, ...] = (
