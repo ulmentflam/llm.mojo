@@ -99,11 +99,11 @@ def linalg_gemm[
         row_major(M, N),
     )
     var a = TileTensor(
-        Span[Scalar[dtype], ImmutAnyOrigin](unsafe_ptr=a_ptr, length=M * K),
+        Span[Scalar[dtype], ImmAnyOrigin](unsafe_ptr=a_ptr, length=M * K),
         row_major(M, K),
     )
     var b = TileTensor(
-        Span[Scalar[dtype], ImmutAnyOrigin](unsafe_ptr=b_ptr, length=N * K),
+        Span[Scalar[dtype], ImmAnyOrigin](unsafe_ptr=b_ptr, length=N * K),
         row_major(N, K),
     )
     matmul[transpose_b=True](c, a, b, ctx=ctx)

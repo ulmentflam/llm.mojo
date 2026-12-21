@@ -13,7 +13,7 @@ cross-compile targets.
 | --- | --- |
 | NVIDIA sm_121 (GB10) | Run-verified: `tests/test_hal_{mma,pipeline,reduce,tile_io,gemm,launch,trace}.mojo` all pass (mma 9, pipeline 4, reduce 10, tile_io 3, gemm 7, launch 5, trace 2). |
 | NVIDIA sm_120a | Compile-verified (PTX emitted for every hal kernel). |
-| Apple Metal 4 | **Compile-verified only** (`--target-accelerator apple-m4-metal4`, AIR emitted, `MmaOpApple` and release/acquire atomics included). Nothing has run on a Mac. The hal tests are in `EXTRA_PROBES` of `scripts/mac_probes.sh` for the first Mac batch. |
+| Apple Metal 4 | Probes run once on an M4 Max (see "First Mac run"): release/acquire pipeline, reduce and tile I/O pass; the 16x16 MMA failed and was replaced by 8x8 (hal-v1.1, compile-verified, awaiting the second Mac run). The hal test files themselves have not yet run on the Mac. |
 | CPU | Run-verified for Mma, gemm_tile, reduce, tile copy, launch. |
 
 The Metal gate is `apple-m4-metal4`, not `metal:4`: `metal:N` is the Apple GPU
@@ -41,7 +41,7 @@ release/acquire atomics are rejected there (found by C6, confirmed here).
   is_nvidia_gpu() else B` stays unfolded in a generic body, and calling a method
   on it fails ("value has no attribute"). It only works for values (`Device.NAME`).
   So `Mma` is one struct whose bodies branch, with an opaque `MmaAcc` holding both
-  the GPU register array (exactly the type `MmaOpApple` takes) and the CPU tile;
+  the GPU register array (SIMD[out, 8] per 16x16 tile) and the CPU tile;
   and `Pipeline` is two aliases plus the idiom `comptime if USE_MBAR:`.
 - **Host code cannot ask `is_nvidia_gpu()`.** It is False on the host. A first
   version of `gemm_threads` used it and launched a 1-thread block; every GPU
@@ -62,6 +62,41 @@ release/acquire atomics are rejected there (found by C6, confirmed here).
   deployment target, so the counter pipeline uses them everywhere. Metal recipes
   still default to one stage and `barrier()` (no async copy to overlap, no
   forward-progress guarantee between simdgroups).
+
+## First Mac run (M4 Max, macOS 27.2.1, Metal 4, GPU family 9)
+
+| Probe | Result |
+| --- | --- |
+| pc_reduce | pass |
+| pd_tileio | pass |
+| pd_tileio_masked | pass |
+| pb_pipe_own, release/acquire (`apple-mN-metal4`) | pass |
+| pb_pipe_own, relaxed | **fail** (32/32 lanes): relaxed ordering is unsafe on Apple, so the hal keeps acquire/release on every target, no relaxed fallback |
+| pa_mma_apple (MmaOpApple 16x16x16) | **fail**: `Failed to create compute pipeline state ... simdgroup_matrix<T,16,16x16> operations are supported by GPUFamily10 and later`. M4 is family 9; 16x16 needs M5+. A Linux cross-compile cannot see this. |
+
+hal-v1.1 response: `Mma` on Apple uses `simdgroup_matrix` 8x8x8
+(`max.gpu.compute.arch.mma_apple._mma_apple_8x8`, four per 16x16 tile step) on
+every Apple target; no family switch, because 8x8 runs on family 7-10 and there
+is no way to test the 16x16 form here. Fragments are element reads using the
+simdgroup_matrix lane map (`row = (qid & 4) + (lane/2) % 4`, `col = (qid & 2)*2 +
+(lane % 2)*2`, `qid = lane/4`); `pa_mma_apple` now checks that map on the device
+and then runs `hal.Mma` full, bounded and bounded+transpose_b against a CPU
+reference. Not yet run on a Mac. Perf note: element-read fragments are the
+reference implementation; `apple_mma_load_8x8` is the faster load once the map
+is confirmed.
+
+Metal builds that use `CounterPipeline` must target `apple-mN-metal4` (plain
+`metal:N` rejects release atomics). `llmm/vendor.mojo` now treats an arch string
+starting with `apple-` as Apple, so `HAS_METAL` and the tests' GPU gates are true
+under that target (before, they were silently false and the GPU tests compiled to
+nothing). The Makefile passes no `--target-accelerator`; the proposed change is
+in `requests/coordinator.md` of the swarm scratchpad.
+
+### Mac setup gotcha
+
+Xcode 27.3 removed the Metal toolchain. Every probe build then fails with
+"missing Metal Toolchain" until you run `xcodebuild -downloadComponent
+MetalToolchain`. If a Mac run fails to build everything, check this first.
 
 ## Mojo 1.3 facts found on the way
 

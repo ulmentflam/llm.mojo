@@ -7,7 +7,8 @@
 # blocking the run. Output is LLM-mode key=value lines (see AGENTS.md).
 #
 # Environment (all optional):
-#   PIXI                    pixi binary (default: pixi)
+#   PIXI                    pixi command, may carry flags (default: pixi; the Makefile
+#                           passes "pixi -q")
 #   MAC_PROBES_ONLY         space-separated probe names to run (default: all)
 #   MAC_PROBES_BUILD_TIMEOUT / MAC_PROBES_RUN_TIMEOUT   seconds (default 900 / 60)
 #   MAC_PROBES_ALLOW_NONMAC=1   run on a non-Darwin host (script-logic testing only)
@@ -25,6 +26,9 @@ set -u
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$ROOT" || exit 2
 PIXI=${PIXI:-pixi}
+# The Makefile hands us PIXI="pixi -q": split it into words once, so every call runs
+# `pixi -q ...` and not a program literally named "pixi -q".
+read -ra PIXI_CMD <<<"$PIXI"
 BUILD_TIMEOUT=${MAC_PROBES_BUILD_TIMEOUT:-900}
 RUN_TIMEOUT=${MAC_PROBES_RUN_TIMEOUT:-60}
 RUN_PREFIX=${MAC_PROBES_RUN_PREFIX:-}   # e.g. a lock wrapper on shared machines
@@ -35,12 +39,15 @@ mkdir -p "$LOGDIR"
 export LLMM_LOG=llm
 
 # name | source | extra mojo build flags
+# @XFAIL in the flags: failure is the documented outcome on Apple (relaxed atomics are
+# wrong on all lanes there); it is reported as status=xfail and does not fail the pack.
+# An unexpected pass is reported as status=xpass, also without failing.
 PROBES=(
-  "pa_mma_apple|tests/mac/pa_mma_apple.mojo|"
+  "pa_mma_apple|tests/mac/pa_mma_apple.mojo|-I ."
   "pc_reduce|tests/mac/pc_reduce.mojo|"
   "pd_tileio|tests/mac/pd_tileio.mojo|"
   "pd_tileio_masked|tests/mac/pd_tileio_masked.mojo|"
-  "pb_pipe_own_relaxed|tests/mac/pb_pipe_own.mojo|"
+  "pb_pipe_own_relaxed|tests/mac/pb_pipe_own.mojo|@XFAIL"
   "pb_pipe_own_acqrel|tests/mac/pb_pipe_own.mojo|-D ACQREL=1 @METAL4"
 )
 # Extra entries (hal tests, kernel checks) are appended below by later versions:
@@ -53,6 +60,13 @@ EXTRA_PROBES=(
   "t:test_hal_pipeline|tests/test_hal_pipeline.mojo|-I tests @METAL4"
   "t:test_hal_launch|tests/test_hal_launch.mojo|-I tests"
 )
+
+# CROSS mode also builds every hal kernel for real through tests/mac/hal_xc.mojo (a
+# host program that instantiates each kernel via ctx.compile_function, so cross builds of
+# it contain GPU code), once for the Metal 4 target and once for sm_120a.
+if [ "$CROSS" = 1 ]; then
+  EXTRA_PROBES+=("t:hal_xc|tests/mac/hal_xc.mojo|-I tests")
+fi
 
 # ---- helpers --------------------------------------------------------------
 
@@ -92,12 +106,14 @@ oneline() { tr '\n\r' '  ' | sed -e 's/  */ /g' -e 's/^ //' -e 's/ $//' | cut -c
 passed=0
 failed=0
 hung=0
+xfail=0
 FAIL_LOGS=()
 
 record() { # record <name> <status> <detail> <logfile>
   echo "probe=$1 status=$2 detail=$3"
   case "$2" in
     pass) passed=$((passed + 1)) ;;
+    xfail | xpass) xfail=$((xfail + 1)) ;;
     hang) hung=$((hung + 1)); FAIL_LOGS+=("$1|$4") ;;
     *) failed=$((failed + 1)); FAIL_LOGS+=("$1|$4") ;;
   esac
@@ -105,8 +121,12 @@ record() { # record <name> <status> <detail> <logfile>
 
 run_probe() { # run_probe <name> <src> <flags>
   local name=$1 src=$2 flags=$3 bin="$LOGDIR/$1.bin" blog="$LOGDIR/$1.build.log" rlog="$LOGDIR/$1.run.log"
-  local kind=probe
-  case "$name" in t:*) kind=test; name=${name#t:}; bin="$LOGDIR/$name.bin"; blog="$LOGDIR/$name.build.log"; rlog="$LOGDIR/$name.run.log" ;; esac
+  local kind=probe xf=0
+  if [[ "$flags" == *@XFAIL* ]]; then
+    xf=1
+    flags=${flags//@XFAIL/}
+  fi
+  case "$name" in t:*) kind='test'; name=${name#t:}; bin="$LOGDIR/$name.bin"; blog="$LOGDIR/$name.build.log"; rlog="$LOGDIR/$name.run.log" ;; esac
   if [[ "$flags" == *@METAL4* ]]; then
     flags=${flags//@METAL4/--target-accelerator $METAL4_TARGET}
   fi
@@ -119,7 +139,7 @@ run_probe() { # run_probe <name> <src> <flags>
   fi
   if [ "$CROSS" = 1 ]; then
     # shellcheck disable=SC2086
-    if run_timed "$BUILD_TIMEOUT" "$blog" "$PIXI" run -q mojo build --target-accelerator $CROSS_TARGET --emit asm $inc $flags -o "$LOGDIR/$name.s" "$src"; then
+    if run_timed "$BUILD_TIMEOUT" "$blog" "${PIXI_CMD[@]}" run -q mojo build --target-accelerator $CROSS_TARGET --emit asm $inc $flags -o "$LOGDIR/$name.s" "$src"; then
       record "$name" pass "cross_compile_only=$CROSS_TARGET (not run)" "$blog"
     else
       record "$name" fail "cross_compile_failed: $(tail -n 3 "$blog" | oneline)" "$blog"
@@ -127,20 +147,29 @@ run_probe() { # run_probe <name> <src> <flags>
     return
   fi
   # shellcheck disable=SC2086
-  run_timed "$BUILD_TIMEOUT" "$blog" "$PIXI" run -q mojo build $inc $flags -o "$bin" "$src"
+  run_timed "$BUILD_TIMEOUT" "$blog" "${PIXI_CMD[@]}" run -q mojo build $inc $flags -o "$bin" "$src"
   local brc=$? note=""
   if [ "$brc" -ne 0 ] && [[ "$flags" == *--target-accelerator* ]]; then
     # The explicit Metal 4 target may not be accepted for a host executable build:
     # retry with the default target and say so.
     cp "$blog" "$blog.first_try"
-    run_timed "$BUILD_TIMEOUT" "$blog" "$PIXI" run -q mojo build $inc ${flags/--target-accelerator $METAL4_TARGET/} -o "$bin" "$src"
+    # shellcheck disable=SC2086
+    run_timed "$BUILD_TIMEOUT" "$blog" "${PIXI_CMD[@]}" run -q mojo build $inc ${flags/--target-accelerator $METAL4_TARGET/} -o "$bin" "$src"
     brc=$?
     note="[retried_without_target_flag] "
+    if [ "$brc" -ne 0 ]; then
+      # Both attempts failed. The retry drops the target the probe needs, so its error
+      # (e.g. "release ordering only with a Metal 4 deployment target") is a symptom of
+      # the retry, not the cause: report the first attempt and keep the retry's log aside.
+      mv "$blog" "$blog.retry"
+      mv "$blog.first_try" "$blog"
+      note="[first_try_error; retry_without_target_also_failed, see $(basename "$blog").retry] "
+    fi
   fi
   if [ "$brc" -ne 0 ] || [ ! -x "$bin" ]; then
     local why=build_failed
     [ "$brc" = 124 ] && why=build_timeout
-    record "$name" fail "$why rc=$brc: $(grep -iE 'error' "$blog" | head -n 2 | oneline)" "$blog"
+    record "$name" fail "$note$why rc=$brc: $(grep -iE 'error' "$blog" | head -n 2 | oneline)" "$blog"
     return
   fi
   # shellcheck disable=SC2086
@@ -162,6 +191,12 @@ run_probe() { # run_probe <name> <src> <flags>
     st=$(echo "$line" | sed -n 's/.*status=\([a-z]*\).*/\1/p')
     detail=$(echo "$line" | sed -n 's/.*detail=//p')
     [ "$rrc" -ne 0 ] && st=fail && detail="rc=$rrc $detail"
+    if [ "$xf" = 1 ]; then
+      case "${st:-fail}" in
+        fail) st=xfail; detail="expected_on_apple(informational) $detail" ;;
+        pass) st=xpass; detail="unexpected_pass(informational) $detail" ;;
+      esac
+    fi
     record "$name" "${st:-fail}" "$note$detail" "$rlog"
   else
     record "$name" fail "no_probe_line rc=$rrc: $(tail -n 3 "$rlog" | oneline)" "$rlog"
@@ -172,7 +207,7 @@ run_probe() { # run_probe <name> <src> <flags>
 
 os=$(uname -s)
 if [ "$os" != Darwin ] && [ "${MAC_PROBES_ALLOW_NONMAC:-0}" != 1 ] && [ "$CROSS" != 1 ]; then
-  echo "mac_probes result=fail passed=0 failed=0 hung=0 detail=not_macos(uname=$os); this pack must run on the Apple-Silicon Mac"
+  echo "mac_probes result=fail passed=0 failed=0 xfail=0 hung=0 detail=not_macos(uname=$os); this pack must run on the Apple-Silicon Mac"
   exit 2
 fi
 
@@ -197,7 +232,7 @@ METAL4_TARGET=${MAC_PROBES_METAL4_TARGET:-apple-m${chipgen:-4}-metal4}
 echo "host os=$os macos=$macos arch=$arch chip=\"$chip\" metal4=$metal4 metal_compiler=$metal_cc metal4_target=$METAL4_TARGET"
 echo "host gpu=\"$gpu\""
 echo "repo commit=$(git rev-parse --short HEAD 2>/dev/null) branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null) dirty=$(git status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
-echo "toolchain pixi=\"$($PIXI --version 2>&1 | head -n 1)\" mojo=\"$($PIXI run -q mojo --version 2>&1 | tail -n 1)\" max=\"$($PIXI list -q max 2>/dev/null | grep -E '^max ' | head -n 1 | awk '{print $2}')\""
+echo "toolchain pixi=\"$("${PIXI_CMD[@]}" --version 2>&1 | head -n 1)\" mojo=\"$("${PIXI_CMD[@]}" run -q mojo --version 2>&1 | tail -n 1)\" max=\"$("${PIXI_CMD[@]}" list -q max 2>/dev/null | grep -E '^max ' | head -n 1 | awk '{print $2}')\""
 echo "settings build_timeout=${BUILD_TIMEOUT}s run_timeout=${RUN_TIMEOUT}s cross_only=$CROSS logdir=$LOGDIR"
 
 # ---- run ------------------------------------------------------------------
@@ -210,6 +245,11 @@ for entry in "${PROBES[@]}" ${EXTRA_PROBES[@]+"${EXTRA_PROBES[@]}"}; do
   run_probe "$name" "$src" "$flags"
 done
 
+if [ "$CROSS" = 1 ]; then
+  CROSS_TARGET=sm_120a
+  run_probe "t:hal_xc_sm120a" "tests/mac/hal_xc.mojo" "-I tests"
+fi
+
 # ---- summary --------------------------------------------------------------
 
 if [ "$failed" -eq 0 ] && [ "$hung" -eq 0 ] && [ "$passed" -gt 0 ]; then result=pass; else result=fail; fi
@@ -218,6 +258,6 @@ for fl in ${FAIL_LOGS[@]+"${FAIL_LOGS[@]}"}; do
   echo "--- log tail: $n ($f) ---"
   tail -n 15 "$f" 2>/dev/null
 done
-echo "mac_probes result=$result passed=$passed failed=$failed hung=$hung"
+echo "mac_probes result=$result passed=$passed failed=$failed xfail=$xfail hung=$hung"
 echo "=== END mac_probes ==="
 [ "$result" = pass ]

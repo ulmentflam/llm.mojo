@@ -7,8 +7,14 @@
 #       Fragment loads are element reads through the TileTensor (any layout,
 #       SMEM or DRAM), so the reference is slow-but-correct; hal-v2 swaps in
 #       ldmatrix/swizzled loads behind the same signatures.
-#   Apple (Metal 4): linalg.arch.apple.mma.MmaOpApple (simdgroup 16x16x16).
-#       COMPILE-VERIFIED ONLY until a Mac run passes (probe pa_mma_apple).
+#   Apple (Metal 4): simdgroup_matrix 8x8x8 (`_mma_apple_8x8`), four per 16x16
+#       tile step. NOT the 16x16x16 MmaOpApple: that needs GPUFamily10 (M5+)
+#       and fails pipeline creation on M4 (family 9), found on the first Mac
+#       run. Fragments are element reads with the simdgroup_matrix lane map
+#       (see `_apple_rc`); probe pa_mma_apple checks that map on the device.
+#       The accumulator keeps the SIMD[out, 8] per 16x16 tile shape: lanes
+#       [2s, 2s+1] are the 8x8 sub-tile s = (s // 2, s % 2) (row block, col block).
+#       Compile-verified for apple-m4-metal4; Mac run-verification pending.
 #   CPU: one worker owns the whole tile; scalar fp32-accumulating loops.
 #
 # `Acc` is opaque. Epilogues go through `store_apply`, which is portable. The
@@ -20,13 +26,33 @@
 
 from layout import TileTensor
 from layout.layout import row_major
-from linalg.arch.apple.mma import MmaOpApple
 from max.gpu import lane_id
+from max.gpu.compute.arch.mma_apple import _mma_apple_8x8
 from max.gpu.compute.mma import mma as _hw_mma
 from std.collections import Array
+from std.sys import inlined_assembly
 from std.sys.info import is_apple_gpu, is_nvidia_gpu
 
 from .target import Device
+
+
+@always_inline
+def _tf32_rna[dt: DType, w: Int](x: SIMD[dt, w]) -> SIMD[dt, w]:
+    """Round each fp32 to the nearest TF32 value, ties away from zero
+    (`cvt.rna.tf32.f32`, what cuBLAS's TF32 path does). Feeding fp32 bits
+    straight to `mma ... .tf32` would truncate the low 13 mantissa bits."""
+    comptime assert dt == DType.float32, "TF32 rounding is for fp32 inputs"
+    var r = SIMD[dt, w](0)
+    comptime for i in range(Int(w)):
+        r[i] = rebind[Scalar[dt]](
+            inlined_assembly[
+                "cvt.rna.tf32.f32 $0, $1;",
+                Float32,
+                constraints="=f,f",
+                has_side_effect=False,
+            ](rebind[Float32](x[i]))
+        )
+    return r
 
 
 struct MmaAcc[out_type: DType, n16: Int, ncpu: Int](Copyable):
@@ -66,13 +92,6 @@ struct Mma[
     comptime N16 = Self.NUM_M * Self.NUM_N
     # NVIDIA K step per hardware instruction: 16 for half types, 8 for TF32.
     comptime KS = 8 if Self.in_type == DType.float32 else 16
-    comptime AppleOp = MmaOpApple[
-        Self.out_type,
-        Self.in_type,
-        Self.NUM_M,
-        Self.NUM_N,
-        transpose_b=Self.transpose_b,
-    ]
     comptime CPU_LEN = 0 if (
         is_nvidia_gpu() or is_apple_gpu()
     ) else Self.TM * Self.TN
@@ -114,7 +133,7 @@ struct Mma[
     ):
         """acc += a @ b over the whole K extent of `a` (K % 16 == 0)."""
         comptime if is_apple_gpu():
-            Self.AppleOp().mma(acc.g, a, b)
+            self._mma_apple[False](acc, a, b)
         elif is_nvidia_gpu():
             self._mma_nvidia(acc, a, b)
         else:
@@ -133,14 +152,7 @@ struct Mma[
         """Like `mma`, but rows of `a` >= valid_rows, columns of `b` >=
         valid_cols and K >= valid_k contribute zero (no out-of-tile reads)."""
         comptime if is_apple_gpu():
-            Self.AppleOp().mma[bounded=True](
-                acc.g,
-                a,
-                b,
-                valid_rows,
-                valid_cols,
-                valid_k,
-            )
+            self._mma_apple[True](acc, a, b, valid_rows, valid_cols, valid_k)
         elif is_nvidia_gpu():
             self._mma_nvidia[True](acc, a, b, valid_rows, valid_cols, valid_k)
         else:
@@ -244,12 +256,119 @@ struct Mma[
                                     b1[q] = Self._b(b, kidx, n1)
                             var d0 = c0
                             var d1 = c1
+                            comptime if Self.in_type == DType.float32:
+                                af = _tf32_rna[Self.in_type, 4](af)
+                                b0 = _tf32_rna[Self.in_type, 2](b0)
+                                b1 = _tf32_rna[Self.in_type, 2](b1)
                             _hw_mma(d0, af, b0, c0)
                             _hw_mma(d1, af, b1, c1)
                             c0 = d0
                             c1 = d1
                         k0 += Self.KS
                     acc.g[idx] = c0.join(c1)
+
+    # --- Apple: simdgroup_matrix 8x8x8 ---------------------------------------
+
+    @always_inline
+    @staticmethod
+    def _apple_rc() -> Tuple[Int, Int]:
+        """(row, col) of this lane's element 0 inside an 8x8 simdgroup_matrix
+        fragment; element 1 is (row, col + 1). The documented lane map of Apple
+        GPU simdgroup_matrix (the same one MLX uses)."""
+        var lane = Int(lane_id())
+        var qid = lane // 4
+        return ((qid & 4) + ((lane // 2) % 4), (qid & 2) * 2 + (lane % 2) * 2)
+
+    @always_inline
+    def _mma_apple[
+        bounded: Bool
+    ](
+        self,
+        mut acc: Self.Acc,
+        a: TileTensor[Self.in_type, ...],
+        b: TileTensor[Self.in_type, ...],
+        valid_rows: Int = 1 << 30,
+        valid_cols: Int = 1 << 30,
+        valid_k: Int = 1 << 30,
+    ):
+        comptime if is_apple_gpu():
+            var rc = Self._apple_rc()
+            var fm = rc[0]
+            var fcol = rc[1]
+            var K = Int(a.dim[1]())
+            comptime zero = Scalar[Self.in_type](0)
+            comptime for mi in range(Self.NUM_M):
+                comptime for ni in range(Self.NUM_N):
+                    comptime idx = mi * Self.NUM_N + ni
+                    var cur = acc.g[idx]
+                    var k0 = 0
+                    while k0 < K:
+                        # A fragments: rows (mi*16 + 8i + fm), k = k0 + fcol + e
+                        var fa0 = SIMD[Self.in_type, 2](0)
+                        var fa1 = SIMD[Self.in_type, 2](0)
+                        var fb0 = SIMD[Self.in_type, 2](0)
+                        var fb1 = SIMD[Self.in_type, 2](0)
+                        comptime for e in range(2):
+                            var kk = k0 + fcol + e  # A col / B row (k)
+                            var ra0 = mi * 16 + fm
+                            var ra1 = ra0 + 8
+                            var kb = k0 + fm  # B fragment: row = k, col = n
+                            var nb0 = ni * 16 + fcol + e
+                            var nb1 = nb0 + 8
+                            comptime if bounded:
+                                if ra0 < valid_rows and kk < valid_k:
+                                    fa0[e] = Self._a(a, ra0, kk)
+                                if ra1 < valid_rows and kk < valid_k:
+                                    fa1[e] = Self._a(a, ra1, kk)
+                                if nb0 < valid_cols and kb < valid_k:
+                                    fb0[e] = Self._b(b, kb, nb0)
+                                if nb1 < valid_cols and kb < valid_k:
+                                    fb1[e] = Self._b(b, kb, nb1)
+                            else:
+                                fa0[e] = Self._a(a, ra0, kk)
+                                fa1[e] = Self._a(a, ra1, kk)
+                                fb0[e] = Self._b(b, kb, nb0)
+                                fb1[e] = Self._b(b, kb, nb1)
+                        # sub-tile s = (i, j): lanes [2s, 2s+1] of cur
+                        var c00 = cur.slice[2, offset=0]()
+                        var c01 = cur.slice[2, offset=2]()
+                        var c10 = cur.slice[2, offset=4]()
+                        var c11 = cur.slice[2, offset=6]()
+                        var d00 = c00
+                        var d01 = c01
+                        var d10 = c10
+                        var d11 = c11
+                        _mma_apple_8x8(d00, fa0, fb0, c00)
+                        _mma_apple_8x8(d01, fa0, fb1, c01)
+                        _mma_apple_8x8(d10, fa1, fb0, c10)
+                        _mma_apple_8x8(d11, fa1, fb1, c11)
+                        cur = d00.join(d01).join(d10.join(d11))
+                        k0 += 8
+                    acc.g[idx] = cur
+
+    @always_inline
+    def _store_apple(
+        self,
+        acc: Self.Acc,
+        d: TileTensor[mut=True, Self.out_type, ...],
+        valid_rows: Int,
+        valid_cols: Int,
+    ):
+        comptime if is_apple_gpu():
+            var rc = Self._apple_rc()
+            comptime for mi in range(Self.NUM_M):
+                comptime for ni in range(Self.NUM_N):
+                    comptime idx = mi * Self.NUM_N + ni
+                    comptime for s in range(4):
+                        comptime for e in range(2):
+                            var r = mi * 16 + (s // 2) * 8 + rc[0]
+                            var c = ni * 16 + (s % 2) * 8 + rc[1] + e
+                            if r < valid_rows and c < valid_cols:
+                                d[r, c] = rebind[d.ElementType](
+                                    SIMD[Self.out_type, 1](
+                                        acc.g[idx][2 * s + e]
+                                    )
+                                )
 
     # --- element access to the accumulator ---------------------------------
 
@@ -286,7 +405,7 @@ struct Mma[
     def store(self, acc: Self.Acc, d: TileTensor[mut=True, Self.out_type, ...]):
         """d[0:TM, 0:TN] = acc (all in bounds)."""
         comptime if is_apple_gpu():
-            Self.AppleOp().store(acc.g, d)
+            self._store_apple(acc, d, Self.TM, Self.TN)
         else:
             self.store_bounded(acc, d, Self.TM, Self.TN)
 
@@ -299,7 +418,7 @@ struct Mma[
         valid_cols: Int,
     ):
         comptime if is_apple_gpu():
-            Self.AppleOp().store_bounded(acc.g, d, valid_rows, valid_cols)
+            self._store_apple(acc, d, valid_rows, valid_cols)
         elif is_nvidia_gpu():
             var lane = Int(lane_id())
             comptime for mi in range(Self.NUM_M):
@@ -336,12 +455,19 @@ struct Mma[
         """d[r, c] = f(r, c, acc[r, c]) within the bounds: the portable fused
         epilogue. On Metal it stores, then every lane rewrites a strided slice
         of d after a barrier, so all lanes of the block must call it together
-        and `d` must be readable (SMEM or DRAM). NVIDIA/CPU apply f in registers.
+        and `d` must be readable (SMEM or DRAM; a device-scope fence precedes each
+        barrier so DRAM is safe too, see the comment below). NVIDIA/CPU apply f in registers.
         """
         comptime if is_apple_gpu():
             from max.gpu import barrier
+            from std.atomic import fence, Ordering
 
             self.store_bounded(acc, d, valid_rows, valid_cols)
+            # `barrier()` lowers to air.wg.barrier with the threadgroup-memory
+            # flag only; when `d` lives in device memory the stores above would
+            # not be ordered for the other lanes' reads below. A fence first (AIR
+            # flags 3 = device|threadgroup memory) covers both address spaces.
+            fence[Ordering.sequential]()
             barrier()
             var lane = Int(lane_id())
             var n = Self.TM * Self.TN
@@ -356,6 +482,7 @@ struct Mma[
                         )
                     )
                 i += Device.WARP
+            fence[Ordering.sequential]()
             barrier()
         else:
             var tmp = acc.copy()
