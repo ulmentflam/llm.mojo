@@ -1778,7 +1778,7 @@ struct GPT2[
     var kv_cache: KVCache
 
     # Sharding and parallelism
-    var zero_ctx: ZeroContext[Self.target, Self.WORLD_SIZE]
+    var zero_ctx: ZeroContext[Self.target, Self.WORLD_SIZE, Self.CT]
     var optimizer_num_parameters: Int
     var padded_num_parameters: Int
 
@@ -1826,7 +1826,7 @@ struct GPT2[
         self.has_allocated_optimizer_moments = False
         self.debug_stall_cpu_queue = False
         self.kv_cache = KVCache()
-        self.zero_ctx = ZeroContext[Self.target, Self.WORLD_SIZE](
+        self.zero_ctx = ZeroContext[Self.target, Self.WORLD_SIZE, Self.CT](
             rank, zero_stage, ctx, cpu_coordinator_ptr
         )
         self.optimizer_num_parameters = 0

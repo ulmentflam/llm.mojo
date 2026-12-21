@@ -11,7 +11,7 @@ from std.sys import has_accelerator
 from std.testing import assert_equal, assert_true, TestSuite
 
 from max.algorithm import sync_parallelize
-from llmm.vendor import CPU_CTX_TARGET
+from llmm.vendor import CPU_CTX_TARGET, GPU_CTX_TARGET
 from max.gpu.host import DeviceContext
 
 from llmm.vendor import (
@@ -424,7 +424,9 @@ def test_gpt2_qk_clip_end_to_end() raises:
         _fill_batch(xa, ya, 0)
         _fill_batch(xb, yb, 1)
         var ctx = shared_gpu_ctx()
-        var model = GPT2["gpu", 1](CKPT, rank=0, zero_stage=0, ctx=ctx)
+        var model = GPT2["gpu", GPU_CTX_TARGET, 1](
+            CKPT, rank=0, zero_stage=0, ctx=ctx
+        )
         _remove_tiny_checkpoint()
         assert_equal(model.num_parameters, MODEL_PARAMS)
         model.enable_qk_clip(TAU)
@@ -635,7 +637,7 @@ def _mclip_train[
     def _run_rank(rank: Int) {imm}:
         try:
             var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
-            var model = GPT2["cpu", W](
+            var model = GPT2["cpu", CPU_CTX_TARGET, W](
                 path,
                 rank,
                 stage,
