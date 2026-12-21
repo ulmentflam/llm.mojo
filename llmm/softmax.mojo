@@ -65,7 +65,7 @@ def softmax_phase_1_and_2_cpu[
     """Phase 1 (fused online max/sum over V) and phase 2 (lane merge) of
     the row softmax. Returns (m_row, s_row), ready for any epilogue:
     normalize, loss, or the fused classifier gradient."""
-    var m = SIMD[DType.float32, width](Scalar[DType.float32].MIN_FINITE)
+    var m = SIMD[DType.float32, width](Scalar[DType.float32].min_finite)
     var s = SIMD[DType.float32, width](0.0)
 
     # Fused Max with Sum over V. The while form keeps a single `v` (a `for`
@@ -185,9 +185,9 @@ def softmax_phase_1_and_2_gpu[
     block, so every thread must call this the same number of times."""
     comptime BLOCK_SPAN = BLOCK_SIZE * width
 
-    var m = SIMD[DType.float32, width](Scalar[DType.float32].MIN_FINITE)
+    var m = SIMD[DType.float32, width](Scalar[DType.float32].min_finite)
     var s = SIMD[DType.float32, width](0.0)
-    var m_tail = Scalar[DType.float32].MIN_FINITE
+    var m_tail = Scalar[DType.float32].min_finite
     var s_tail = Scalar[DType.float32](0.0)
 
     for tile_base in range(0, vocab_size, BLOCK_SPAN):

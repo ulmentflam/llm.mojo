@@ -19,7 +19,7 @@ from max.gpu import block_dim, block_idx, grid_dim, thread_idx
 from max.gpu import barrier
 from max.gpu.memory import AddressSpace
 from std.atomic import Atomic
-from layout.tile_layout import row_major
+from layout.layout import row_major
 from layout.tile_tensor import stack_allocation
 
 from llmm.profiler import traced_parallelize
@@ -674,7 +674,7 @@ def _layernorm_fused_residual_fwd_gpu[
     # a block handles ≤ CAP channels per row.
     comptime LN_CAP = 2048
     var s_res = stack_allocation[
-        DType.float32, address_space=AddressSpace.SHARED
+        DType.float32, address_space=AddressSpace.shared
     ](row_major[LN_CAP]())
 
     # `aligned` (comptime): True keeps the vectorized fast path with explicit
@@ -855,13 +855,13 @@ def _ln_fused_residual_warp_gpu[
     # or switch to the production _layernorm_fused_residual_fwd_gpu path
     # (uses only s_res[LN_CAP=2048] = 8 192 bytes → safely within limit).
     comptime CAP = 1024
-    var s_weight = stack_allocation[dtype, address_space=AddressSpace.SHARED](
+    var s_weight = stack_allocation[dtype, address_space=AddressSpace.shared](
         row_major[CAP]()
     )
-    var s_bias = stack_allocation[dtype, address_space=AddressSpace.SHARED](
+    var s_bias = stack_allocation[dtype, address_space=AddressSpace.shared](
         row_major[CAP]()
     )
-    var s_res = stack_allocation[dtype, address_space=AddressSpace.SHARED](
+    var s_res = stack_allocation[dtype, address_space=AddressSpace.shared](
         row_major[WARPS * CAP]()
     )
 
