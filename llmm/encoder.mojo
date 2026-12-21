@@ -2,6 +2,7 @@ from extensibility import register
 from layout.layout import row_major
 from layout.tile_tensor import stack_allocation
 from std.math import ceildiv
+from llmm.hal.launch import grid_elems, is_aligned
 from extensibility import InputTensor
 from max.gpu.host import DeviceContext
 from max.gpu.memory import AddressSpace
@@ -261,8 +262,8 @@ def encoder_fwd[
 
         # Dispatch aligned vs. scalar-fallback kernels at the host; see
         # encoder_fwd_gpu_kernel's docstring.
-        if channels % width == 0:
-            var grid_y = ceildiv(channels, BLOCK_SIZE * width)
+        if is_aligned[dtype, width](channels):
+            var grid_y = grid_elems(channels, BLOCK_SIZE, width)
             comptime gpu_kernel = encoder_fwd_gpu[
                 dtype, BLOCK_SIZE, width, aligned=True, use_wpe=use_wpe
             ]
@@ -279,7 +280,7 @@ def encoder_fwd[
                 block_dim=(BLOCK_SIZE,),
             )
         else:
-            var grid_y_u = ceildiv(channels, BLOCK_SIZE)
+            var grid_y_u = grid_elems(channels, BLOCK_SIZE)
             comptime gpu_kernel_u = encoder_fwd_gpu[
                 dtype, BLOCK_SIZE, width, aligned=False, use_wpe=use_wpe
             ]
@@ -1097,7 +1098,7 @@ def encoder_bwd[
         var device_ctx = ctx
         # Dispatch aligned vs. scalar-fallback kernels at the host; see
         # wte_backward_gpu_kernel/wpe_backward_gpu_kernel's docstrings.
-        var aligned = channels % width == 0
+        var aligned = is_aligned[dtype, width](channels)
 
         if num_buckets > 0:
             if aligned:
