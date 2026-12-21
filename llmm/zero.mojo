@@ -113,7 +113,7 @@ struct CpuBarrier:
         else:
             self.lock.unlock()
             var spins = 0
-            var pump_ctx = Optional[DeviceContext]()
+            var pump_ctx = Optional[DeviceContext[]]()
             var start_ns = perf_counter_ns() if self.timeout_ns > 0 else 0
             while self.generation.load() == gen:
                 if self.aborted.load() != 0:
@@ -166,7 +166,7 @@ comptime _BARRIER_PUMP_PERIOD = 32
 comptime _BARRIER_PUMP_MAX_TRIES = 8
 
 
-def _pump_asyncrt_worker(pump_ctx: DeviceContext) raises:
+def _pump_asyncrt_worker(pump_ctx: DeviceContext[]) raises:
     """Run this AsyncRT worker's parked tasks before spinning on.
 
     WHY A BARRIER HAS TO DO THIS. Ranks are AsyncRT tasks, not OS threads:
@@ -479,14 +479,14 @@ struct ZeroContext[target: StaticString, N: Int = 1]:
 
     var rank: Int
     var zero_stage: Int
-    var ctx: DeviceContext
+    var ctx: DeviceContext[]
     var signal_buffer: DeviceBuffer[DType.uint8]
     var cpu_coordinator_ptr: Optional[
         Pointer[CpuCoordinator, MutUntrackedOrigin]
     ]
     # Multi-GPU staged-copy state (empty / 1-byte until ensure_comm_setup runs
     # on an NVIDIA GPU target with N >= 2).
-    var peer_ctxs: List[DeviceContext]
+    var peer_ctxs: List[DeviceContext[]]
     var comm_scratch: DeviceBuffer[DType.uint8]
     # Second scratch region: `reducescatter_buckets` stages peer pulls into
     # comm_scratch2 while accumulating in comm_scratch. Same size as
@@ -498,7 +498,7 @@ struct ZeroContext[target: StaticString, N: Int = 1]:
         out self,
         rank: Int,
         zero_stage: Int,
-        ctx: DeviceContext,
+        ctx: DeviceContext[],
         cpu_coord: Optional[
             Pointer[CpuCoordinator, MutUntrackedOrigin]
         ] = Optional[Pointer[CpuCoordinator, MutUntrackedOrigin]](),
@@ -507,7 +507,7 @@ struct ZeroContext[target: StaticString, N: Int = 1]:
         self.zero_stage = zero_stage
         self.ctx = ctx
         self.cpu_coordinator_ptr = cpu_coord
-        self.peer_ctxs = List[DeviceContext]()
+        self.peer_ctxs = List[DeviceContext[]]()
         self.comm_scratch_bytes = 0
         # 1-byte placeholders. ensure_comm_setup sizes comm_scratch for real
         # multi-GPU use; signal_buffer is a dummy on every path now (see the
@@ -1609,7 +1609,7 @@ struct ShardedParameter[
     var size: Int
     var sharded_size: Int
 
-    def __init__(out self, size: Int, ctx: DeviceContext) raises:
+    def __init__(out self, size: Int, ctx: DeviceContext[]) raises:
         self.size = size
         self.sharded_size = size // Self.N_GPUS
 
@@ -1634,13 +1634,13 @@ struct ShardedParameter[
                 ](1)
 
     @always_inline
-    def load_to_gpu(self, ctx: DeviceContext) raises -> None:
+    def load_to_gpu(self, ctx: DeviceContext[]) raises -> None:
         comptime if Self.offload and not is_cpu[Self.target]():
             self.sharded_buffer.enqueue_copy_from(self.host_sharded_buffer)
             ctx.synchronize()
 
     @always_inline
-    def offload_to_cpu(self, ctx: DeviceContext) raises -> None:
+    def offload_to_cpu(self, ctx: DeviceContext[]) raises -> None:
         comptime if Self.offload and not is_cpu[Self.target]():
             self.sharded_buffer.enqueue_copy_to(self.host_sharded_buffer)
             ctx.synchronize()

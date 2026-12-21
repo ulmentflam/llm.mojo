@@ -110,14 +110,14 @@ def run_zero_equivalence_test[N: Int](stage: Int) raises:
     var state_header = heap_alloc[Int32](256)
     read_to_dtype_pointer[DType.int32](state_header, state_file, 256)
     if state_header[unsafe_offset=0] != 20240520:
-        state_file.close()
+        state_file^.close()
         state_header.unsafe_free()
         raise Error("Bad magic model file")
 
     var file_B: Int = Int(state_header[unsafe_offset=2])
     var file_T: Int = Int(state_header[unsafe_offset=3])
     if file_B != B or file_T != T:
-        state_file.close()
+        state_file^.close()
         state_header.unsafe_free()
         raise Error("Dimension mismatch in state file")
 
@@ -125,7 +125,7 @@ def run_zero_equivalence_test[N: Int](stage: Int) raises:
     var y = heap_alloc[SIMD[DType.int32, 1]](B * T)
     read_to_dtype_pointer[DType.int32](x, state_file, B * T)
     read_to_dtype_pointer[DType.int32](y, state_file, B * T)
-    state_file.close()
+    state_file^.close()
     state_header.unsafe_free()
 
     # 2. Run baseline (zero_stage = 0, WORLD_SIZE = 1)
