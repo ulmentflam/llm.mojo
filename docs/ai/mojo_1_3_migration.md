@@ -288,7 +288,7 @@ Baseline = `main` `c1f83d3` on Mojo 1.2 (logs captured before the swarm). 1.3 =
 | `test-python` (full, `make test-python`) | 424 passed, 5 failed (valid run, 448 collected; the 5 are the attention TF32-helper tolerance failures, below) | 429 passed, 16 skipped, 3 xfailed of 448 collected (gate fix merged, `69b8427`) | 1.3 fixes a test bug present on both |
 | infer_gpt2 generation | fp32/bf16 token ids | identical token ids, smoke 6/6 | same |
 | Performance (GPU B=4 T=1024, fp32/bf16/fp8/fp4) | 653.4 / 326.2 / 361.3 / 374.8 ms | 652.8 / 325.8 / 362.3 / 371.1 ms | within 2% each (shared GPU, ratios only; section 5) |
-| Performance (CPU) | 1 rank 977 ms; 2-rank ZeRO 877 ms | 1 rank 979 ms; 2-rank ZeRO 964 ms | 1 rank equal; **2-rank 6-10% slower, open** |
+| Performance (CPU) | 1 rank 977 ms; 2-rank ZeRO 877 ms | 1 rank 979 ms; 2-rank ZeRO 964 ms | 1 rank equal; **multi-rank ZeRO +2.5% step time (95% CI +1.7..+3.3%), upstream runtime cause, accepted (section 5.2)** |
 
 Notes on the table:
 
@@ -303,7 +303,7 @@ Notes on the table:
 - `test_zero` skips 1 case at 1 GPU ("requires >=3 GPUs, found 1") on both.
 - A ZeRO CPU run of 5 steps once printed 33-56 tok/s on 1.2 and 325-366 on 1.3.
   Those runs were not interleaved and are an ordering/load artifact, **not** a
-  performance claim; section 5.2 has the interleaved result (1.3 is 6-10% slower).
+  performance claim; section 5.2 has the paired result (multi-rank 1.3 is +2.5% slower).
 
 ---
 
@@ -314,7 +314,7 @@ No source edits were made for it. Raw logs and drivers are in the session
 scratchpad (`g1p/`), not committed.
 
 **Verdict: no GPU regression (all four precisions within 2%); CPU single-rank
-equal; CPU ZeRO with 2 ranks is 6-10% slower on 1.3 (open, section 7);
+equal; CPU multi-rank ZeRO is +2.5% slower on 1.3 (paired, 95% CI +1.7..+3.3%; upstream runtime cause, section 5.2);
 `-D WORLD_SIZE=16` compiles.**
 
 **Caveat: the GPU was shared.** A stratum tenant (pid 3961456, about 33 GB,
@@ -361,17 +361,87 @@ made because no GPU configuration moved by more than 2%.
 | Config | 1.2 median ms (range) | 1.3 median ms (range) | Delta | Verdict |
 | --- | --- | --- | --- | --- |
 | 1 rank (`build/train_gpt2`) | 977 (930-1020) | 979 (948-1057) | +0.2% | equal, within noise |
-| 2-rank ZeRO z1 (`-z 1 -pn 2`) | 877 (823-989) | 964 (881-1002) | +9.9% | 1.3 slower |
+| 2-rank ZeRO z1 (`-z 1 -pn 2`) | 877 (823-989) | 964 (881-1002) | +9.9% | superseded by the paired X11 result below (+2.5%) |
 
 A second 2-rank batch (4 pairs, under `/usr/bin/time`) gave 917 vs 973 ms (+6%).
 In that batch user+sys CPU time was equal (about 73 s on both) while voluntary
 context switches were about 51k on 1.3 vs 46k on 1.2 (+12%); whole-process wall
 was equal (9.2 vs 9.3 s) because start-up differs.
 
-**This is an open regression under investigation; no root cause is claimed.**
-Facts only: single-rank is equal, only the 2-rank path is slower, and the 1.3 run
-does more voluntary context switches for the same CPU time. No thread trace has
-been taken yet (section 7, item 10).
+The +6-10% above is **superseded**: it was a ratio of medians-of-medians taken
+at high box load. Agent X11 re-measured it paired and found the real gap is
+small and has an upstream cause.
+
+**X11 paired measurement.** Interleaved pairs with the order flipped each pair,
+`uptime` logged per run, same args plus `-x 12`; statistic is the per-run mean of
+steps 4-12 and the paired log-ratio with a t-CI. Box load 2.5-11 on both sides.
+1.2 = `baseline/build/train_gpt2_w2` (`c1f83d3`), 1.3 = `g1-perf/build/train_gpt2_w2`
+(`1e32014`; zero/profiler/train_gpt2 sources identical to `mojo-1.3` @ `69b8427`).
+
+| Config | Pairs | 1.2 ms | 1.3 ms | 1.3 / 1.2 (95% CI) | Voluntary ctx switches 1.2 -> 1.3 |
+| --- | --- | --- | --- | --- | --- |
+| WS=1 | 6 | 972 | 976 | 0.989 [0.965, 1.013] | 190.3k -> 191.0k (equal) |
+| `-z 1 -pn 2` | 12 | 929 | 951 | 1.018 [1.002, 1.034] | 78.8k -> 86.3k (+9.5%) |
+| `-z 2 -pn 2` | 8 | 981 | 985 | 1.013 [1.000, 1.025] | 128.6k -> 139.1k (+8%) |
+| `-z 3 -pn 2` | 8 | 1053 | 1074 | 1.029 [1.003, 1.056] | 135.7k -> 144.4k (+6%) |
+| `-z 1 -pn 4` (`-b 1`, same tokens/step) | 8 | 1047 | 1073 | 1.028 [0.987, 1.071] | 66.3k -> 80.5k (+21%) |
+| **all multi-rank pooled** | 54 | | | **1.025 [1.017, 1.033]** | |
+| all WS=1 pooled | 12 | | | 0.994 [0.976, 1.014] | |
+
+Result: **multi-rank CPU ZeRO is +2.5% step time (95% CI +1.7% to +3.3%, 54
+interleaved pairs)** across z1/z2/z3 and 2 and 4 ranks; the gap does not grow
+with ZeRO stage; WS=1 is equal. Multi-rank configs also use 1-3% *less* user+sys
+CPU while taking longer wall time. G1P's own data analysed paired (mean of steps
+3-7) gives 1.028 [1.011, 1.045] for 2 ranks and 1.011 [0.999, 1.024] for 1 rank,
+so the +9.9% was noise from the ratio-of-medians under load (per-step spread is
+about +/-10%).
+
+**Root cause (upstream runtime).** In MAX 26.8 a rank thread (an AsyncRT worker)
+waiting in CPU `DeviceContext.synchronize()` goes through the new `libMDriver.so`
+and parks on `AsyncRT::Semaphore::wait` (futex); on 26.7 the same wait stayed
+active in `libKGENCompilerRTShared`. gdb stack sampling of the real trainer
+(`-z 1 -pn 2`, 3 interleaved runs per version, 40 samples x 21 threads, after
+step 3), rank-thread stacks only:
+
+| State | 1.2 (146 stacks) | 1.3 (177 stacks) |
+| --- | --- | --- |
+| computing | 56.8% | 52.0% |
+| in `synchronize`, active | 39.0% (+1.4% in barrier pump) | 14.7% (+1.1%) |
+| in `synchronize`, parked on semaphore/futex | **0.0%** | **31.6%** |
+
+This explains the aggregates: each park is a voluntary context switch, active
+waiting is gone (less CPU time), and each park adds wake-up latency (about 470
+extra switches per step for 2 ranks, tens of us each, on a box at load 8-11, which
+is the same order as the roughly 25 ms/step gap). WS=1 is unaffected because there
+the trainer runs on the main thread, which is not a runtime worker and parks on
+both versions. The callers are the `ctx.synchronize()` brackets in
+`llmm/matmul.mojo` `_portable_matmul` and the ones inside linalg's CPU matmul
+dispatch.
+
+**Our code is not the cause** (all measured on both toolchains):
+
+- `CpuBarrier` and its pump (instrumented copy of `zero.mojo`, medians of 10
+  runs, both ranks summed): barrier wait 36.9 ms/step on 1.2 vs 32.1 on 1.3,
+  pumps 992 vs 831 per step, pump time 28.0 vs 25.2 ms/step, 16 waits/step on
+  both. Balanced 2-rank barrier round trip 21-25 us vs 14-19 us.
+- CPU collectives at 124M fp32, WS=2: reducescatter 41.7 vs 38.5 ms, allgather
+  37.2 vs 37.2 ms.
+- `traced_parallelize` and every traced CPU kernel: equal within noise
+  (about +/-1-4 ms per label, mixed signs); nested parallelize from a rank worker
+  equal; CPU matmul under 2 concurrent ranks 0.997 [0.974, 1.021].
+- Liveness: the pump assumes a worker waiting in `synchronize` re-enters the run
+  loop; `tests/test_zero.mojo` built on 1.3 passes 21 / 0 failed / 1 skipped in
+  3 of 3 runs, `test_barrier_does_not_strand_parked_asyncrt_work` 3/3.
+
+**Disposition.** Owner is the upstream Mojo/MAX runtime (26.8 CPU
+`DeviceContext.synchronize` wait strategy); no fix in `llmm/zero.mojo` or
+`llmm/profiler.mojo`. Severity is low (the multi-rank CPU path is a dev/test
+path), so the +2.5% is accepted. A report to Modular should carry X11's repro: R
+ranks via `sync_parallelize`, each owning a `DeviceContext(api="cpu")` looping
+`enqueue_cpu_function(work); synchronize()`. The microprobe shows the same
+direction (R=2: vcsw +8.6%, R=4: +12%) but no significant latency difference; the
+evidence for the report is the trainer stack sampling above. An untested
+mitigation is in section 7, item 10.
 
 **Earlier "1.3 is ~10x faster on CPU ZeRO" claim (X4) is refuted.** That number
 (33-56 tok/s on 1.2 vs 325-366 on 1.3) came from non-interleaved runs: the file
@@ -461,16 +531,34 @@ the one built.
    in section 5 is filled).
 9. **`infer_gpt2_max_graph.py` scaffold review**, and removal of any remaining
    dependence on `max.nn.legacy` before MAX 27.1.
-10. **CPU ZeRO 2-rank slowdown on 1.3** (6-10%, section 5.2). Not root-caused.
-    Next step: `make profile-threads-cpu` on both toolchains to compare the
-    barrier/park-wake behaviour behind the +12% voluntary context switches. Also
-    check why the `WORLD_SIZE=2` build is the same size as the default build
-    (section 5.3).
+10. **CPU ZeRO multi-rank +2.5% on 1.3: root-caused, accepted** (section 5.2).
+    Upstream: file the MAX 26.8 CPU `DeviceContext.synchronize()` parking
+    behaviour with Modular, with X11's repro (probe_sync) and the stack-sampling
+    method. Optional, **untested** mitigation (owner `llmm/matmul.mojo` and
+    `train_gpt2.mojo`): on the CPU target skip the `ctx.synchronize()` brackets
+    around `linalg.matmul` in `_portable_matmul` (our CPU kernels run
+    synchronously under `traced_parallelize`, and the stacks show linalg
+    synchronizes internally). Gate it with `make verify-cpu` plus a WS=2
+    loss-identity run against the unpatched binary before measuring.
+11. **Barrier pump competes for worker threads.** In a probe where rank 0 does
+    nested-parallel work (about 600 us per iteration) and rank 1 only waits at
+    the barrier, rank 0 slows from about 560-620 us (alone) to 690-770 us (1.3) /
+    790-1280 us (1.2), because the waiter's pump (8 no-op enqueue+synchronize
+    round trips every 32 yields) competes for the pool. In training the barrier
+    waits are short (about 2% of rank time), so the effect there is small.
+12. **CPU multi-rank training under-subscribes the machine.** About 12 of 20
+    runtime workers are parked at any instant in WS=2 training, on both
+    toolchains, and CPU-s/wall-s is about 7.7. Possible perf work later.
+13. **`WORLD_SIZE=2` binary is the same size as the default** (answered, no action):
+    `-pn` dispatches at runtime to WS 1/2/4/8 instantiations compiled into every
+    binary (`_dispatch_world_size`); the binaries differ only through
+    `WORLD_SIZE_DEF` (section 5.3).
 
 ## AI use statement
 
 Written with AI assistance (Claude Code, Sonnet agent D1), directed by Evan
-Owen. The migration itself was done by a coordinator session (Opus) directing
+Owen. The section 5.2 CPU ZeRO result and follow-ups 10-13 come from agent X11
+(Opus), written up by agent D3 (Sonnet). The migration itself was done by a coordinator session (Opus) directing
 Sonnet implementation agents, Opus verifier agents (V1, V2, X7) and Opus/Sonnet
 integration agents, each in its own git worktree. The facts in this document
 come from those agents' handoffs and from the session's baseline and gate logs,
