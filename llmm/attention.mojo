@@ -1412,188 +1412,24 @@ def _attention_softmax_causal_gpu[
                     att_ptr[unsafe_offset=idx] = p.cast[dtype]()
 
 
-# Integrated, validated, but DISABLED: the fused flash forward below is correct
-# (bf16 loss matches the GEMM forward within noise) but, at BR=16/BC=16 with one
-# warp per query-tile, it runs the forward at ~0.16 s vs the GEMM forward's
-# ~0.075 s — poor MMA occupancy outweighs the saved [B·nh,T,T] bandwidth passes.
-# Beating the tuned GEMM needs bigger tiles (BR/BC=64) + multi-warp + occupancy
-# tuning. Kept wired behind the flag for that future work; off so the faster GEMM
-# forward ships.
-comptime USE_FLASH_FWD = False
+# hal flash attention routing (see docs/ai/structured_kernels_flash_attention.md).
+#   HAL_FLASH_FWD / HAL_FLASH_BWD  use the hal flash kernels (head_dim 64; bf16,
+#     or fp32 when TF32 is on). Default ON where nothing but the old scalar
+#     portable kernels exist (not USE_GEMM_ATTENTION); opt in elsewhere with
+#     -D LLMM_HAL_FLASH_FWD=1 / -D LLMM_HAL_FLASH_BWD=1.
+comptime HAL_FLASH_FWD = is_defined["LLMM_HAL_FLASH_FWD"]() or (
+    not USE_GEMM_ATTENTION
+)
+comptime HAL_FLASH_BWD = is_defined["LLMM_HAL_FLASH_BWD"]() or (
+    not USE_GEMM_ATTENTION
+)
 
 
 @always_inline
-def _flash_sh[
-    dt: DType, R: Int, C: Int
-]() -> TileTensor[
-    dt,
-    type_of(row_major[R, C]()),
-    MutAnyOrigin,
-    address_space=AddressSpace.SHARED,
-]:
-    return tile_stack_allocation[dt, address_space=AddressSpace.SHARED](
-        row_major[R, C]()
-    )
-
-
-@always_inline
-def _attention_flash_fwd_gpu[
-    dtype: DType,
-    BR: Int,
-    BC: Int,
-    HEAD_DIM: Int,
-](
-    num_tiles_arg: Int64,
-    num_query_tiles_arg: Int64,
-    seq_len_arg: Int64,
-    attention_scale: Scalar[DType.float32],
-    q_ptr: ImmutKernelPtr[dtype],
-    k_ptr: ImmutKernelPtr[dtype],
-    v_ptr: ImmutKernelPtr[dtype],
-    o_ptr: MutKernelPtr[dtype],
-    lse_ptr: MutKernelPtr[DType.float32],
-) -> None:
-    var num_tiles = Int(num_tiles_arg)
-    var num_query_tiles = Int(num_query_tiles_arg)
-    var seq_len = Int(seq_len_arg)
-    # One warp per (head, query-tile of BR rows). Streams causal KV tiles of BC
-    # with online-softmax rescale; QKᵀ and P·V on tensor cores (P·V over Vᵀ),
-    # softmax in shared. Produces per-head attn + lse (the GEMM backward consumes
-    # these unchanged). Validated bit-accurately in scratch/test_flash.mojo.
-    var q_sh = _flash_sh[dtype, BR, HEAD_DIM]()
-    var k_sh = _flash_sh[dtype, BC, HEAD_DIM]()
-    var v_sh = _flash_sh[dtype, BC, HEAD_DIM]()
-    var vt_sh = _flash_sh[dtype, HEAD_DIM, BC]()
-    var s_sh = _flash_sh[DType.float32, BR, BC]()
-    var p_sh = _flash_sh[dtype, BR, BC]()
-    var o_sh = _flash_sh[DType.float32, BR, HEAD_DIM]()
-    var pv_sh = _flash_sh[DType.float32, BR, HEAD_DIM]()
-    var m_sh = _flash_sh[DType.float32, 1, BR]()
-    var l_sh = _flash_sh[DType.float32, 1, BR]()
-
-    var qk = TensorCore[DType.float32, dtype, shape_16x8x16, transpose_b=True]()
-    var pv = TensorCore[DType.float32, dtype, shape_16x8x16, transpose_b=True]()
-    comptime NWARPS = BR // 16
-    comptime NTHREADS = NWARPS * WARP_SIZE
-    var t = Int(thread_idx.x)
-    var warp_id = t // WARP_SIZE  # each warp owns rows [warp_id*16, +16]
-
-    for tile in range(Int(block_idx.x), num_tiles, Int(grid_dim.x)):
-        var bh = tile // num_query_tiles
-        var query_start = (tile % num_query_tiles) * BR
-        var head_off = bh * seq_len * HEAD_DIM
-        var qoff = head_off + query_start * HEAD_DIM
-
-        var e = t
-        while e < BR * HEAD_DIM:
-            var r = e // HEAD_DIM
-            q_sh.ptr[unsafe_offset=e] = q_ptr[
-                unsafe_offset=qoff + e
-            ] if query_start + r < seq_len else Scalar[dtype](0)
-            o_sh.ptr[unsafe_offset=e] = 0.0
-            e += NTHREADS
-        if t < BR:
-            m_sh.ptr[unsafe_offset=t] = Scalar[DType.float32].MIN_FINITE
-            l_sh.ptr[unsafe_offset=t] = 0.0
-        barrier()
-
-        var last_key = min(query_start + BR, seq_len)
-        for kt in range(0, last_key, BC):
-            var e2 = t
-            while e2 < BC * HEAD_DIM:
-                var kr = e2 // HEAD_DIM
-                var ok = kt + kr < seq_len
-                k_sh.ptr[unsafe_offset=e2] = k_ptr[
-                    unsafe_offset=head_off + kt * HEAD_DIM + e2
-                ] if ok else Scalar[dtype](0)
-                v_sh.ptr[unsafe_offset=e2] = v_ptr[
-                    unsafe_offset=head_off + kt * HEAD_DIM + e2
-                ] if ok else Scalar[dtype](0)
-                e2 += NTHREADS
-            barrier()
-            e2 = t
-            while e2 < BC * HEAD_DIM:
-                vt_sh.ptr[
-                    unsafe_offset=(e2 % HEAD_DIM) * BC + (e2 // HEAD_DIM)
-                ] = v_sh.ptr[unsafe_offset=e2]
-                e2 += NTHREADS
-            barrier()
-
-            comptime for n in range(BC // 8):
-                var c0 = tile_stack_allocation[
-                    DType.float32, address_space=AddressSpace.local
-                ](type_of(qk).c_fragment_layout).fill(0.0)
-                comptime for kk in range(HEAD_DIM // 16):
-                    var qa = qk.load_a(q_sh.tile[16, 16](warp_id, kk))
-                    var kb = qk.load_b(k_sh.tile[8, 16](n, kk))
-                    c0 = qk.mma_op(qa, kb, c0)
-                qk.store_d(s_sh.tile[16, 8](warp_id, n), c0)
-            barrier()
-
-            if t < BR:
-                var qi = query_start + t
-                var srow = s_sh.ptr.unsafe_offset(t * BC)
-                var prow = p_sh.ptr.unsafe_offset(t * BC)
-                var tile_max = Scalar[DType.float32].MIN_FINITE
-                for j in range(BC):
-                    var kj = kt + j
-                    if kj > qi or kj >= seq_len:
-                        srow[unsafe_offset=j] = Scalar[DType.float32].MIN_FINITE
-                    else:
-                        srow[unsafe_offset=j] = (
-                            srow[unsafe_offset=j] * attention_scale
-                        )
-                    tile_max = max(tile_max, srow[unsafe_offset=j])
-                var m_old = m_sh.ptr[unsafe_offset=t]
-                var m_new = max(m_old, tile_max)
-                var rescale = software_emulated_exp[True](m_old - m_new)
-                var tile_sum = Scalar[DType.float32](0.0)
-                for j in range(BC):
-                    var p = software_emulated_exp[True](
-                        srow[unsafe_offset=j] - m_new
-                    )
-                    tile_sum += p
-                    prow[unsafe_offset=j] = p.cast[dtype]()
-                l_sh.ptr[unsafe_offset=t] = (
-                    l_sh.ptr[unsafe_offset=t] * rescale + tile_sum
-                )
-                m_sh.ptr[unsafe_offset=t] = m_new
-                var orow = o_sh.ptr.unsafe_offset(t * HEAD_DIM)
-                for d in range(HEAD_DIM):
-                    orow[unsafe_offset=d] = orow[unsafe_offset=d] * rescale
-            barrier()
-
-            # O += P·V over Vᵀ. P is [BR,BC], so loop the BC dimension in 16-wide
-            # k-tiles (BC//16 dense MMAs per n) — this is what makes the big-tile
-            # version keep the tensor cores busy vs one MMA per n at BC=16.
-            comptime for n in range(HEAD_DIM // 8):
-                var oc = tile_stack_allocation[
-                    DType.float32, address_space=AddressSpace.local
-                ](type_of(pv).c_fragment_layout).fill(0.0)
-                comptime for kk in range(BC // 16):
-                    var pa = pv.load_a(p_sh.tile[16, 16](warp_id, kk))
-                    var vb = pv.load_b(vt_sh.tile[8, 16](n, kk))
-                    oc = pv.mma_op(pa, vb, oc)
-                pv.store_d(pv_sh.tile[16, 8](warp_id, n), oc)
-            barrier()
-            if t < BR:
-                var orow = o_sh.ptr.unsafe_offset(t * HEAD_DIM)
-                var pvrow = pv_sh.ptr.unsafe_offset(t * HEAD_DIM)
-                for d in range(HEAD_DIM):
-                    orow[unsafe_offset=d] += pvrow[unsafe_offset=d]
-            barrier()
-
-        if t < BR and query_start + t < seq_len:
-            var inv = Scalar[DType.float32](1.0) / l_sh.ptr[unsafe_offset=t]
-            var orow = o_sh.ptr.unsafe_offset(t * HEAD_DIM)
-            for d in range(HEAD_DIM):
-                o_ptr[unsafe_offset=qoff + t * HEAD_DIM + d] = (
-                    orow[unsafe_offset=d] * inv
-                ).cast[dtype]()
-            lse_ptr[unsafe_offset=bh * seq_len + query_start + t] = m_sh.ptr[
-                unsafe_offset=t
-            ] + log(l_sh.ptr[unsafe_offset=t])
-        barrier()
+def _hal_flash_dtype_ok[dtype: DType]() -> Bool:
+    """fp32 runs the tensor cores in TF32, so only when the build allows TF32.
+    """
+    return dtype == DType.bfloat16 or (dtype == DType.float32 and USE_TF32)
 
 
 # ===----------------------------------------------------------------------=== #
@@ -1917,6 +1753,484 @@ def _launch_flash_fwd_hal[
     )
 
 
+@always_inline
+def _flash_smem_bytes_ok[nbytes: Int]():
+    comptime assert nbytes <= (
+        32768 if is_apple_gpu() else 49152
+    ), "flash tile configuration exceeds the static shared-memory limit"
+
+
+@always_inline
+def _attention_flash_bwd_dq_hal[
+    dtype: DType,
+    BR: Int,
+    BC: Int,
+    HD: Int,
+](
+    num_query_tiles_arg: Int64,
+    seq_len_arg: Int64,
+    attention_scale: Scalar[DType.float32],
+    q_ptr: ImmutKernelPtr[dtype],
+    k_ptr: ImmutKernelPtr[dtype],
+    v_ptr: ImmutKernelPtr[dtype],
+    o_ptr: ImmutKernelPtr[dtype],
+    do_ptr: ImmutKernelPtr[dtype],
+    lse_ptr: ImmutKernelPtr[DType.float32],
+    dq_ptr: MutKernelPtr[dtype],
+) -> None:
+    """dQ = scale * dS . K with P recomputed from the saved lse, dS = P (dP - D),
+    dP = dO . V^T, D = rowsum(dO * O). Block = BR query rows (BR/16 warps, a warp
+    owns 16 rows); streams the causal KV tiles of BC rows."""
+    comptime WARPS = BR // 16
+    comptime NT = WARPS * 32
+    comptime PAD = 16 // size_of[dtype]()
+    comptime NB = BC // 16
+    comptime NH = HD // 16
+    comptime Q_E = BR * (HD + PAD)
+    comptime K_E = BC * (HD + PAD)
+    comptime S_E = WARPS * 16 * (BC + PAD)
+    comptime BYTES = (2 * Q_E + 2 * K_E + S_E) * size_of[dtype]() + 2 * BR * 4
+    _flash_smem_bytes_ok[BYTES]()
+    var T = Int(seq_len_arg)
+    var nq = Int(num_query_tiles_arg)
+    var bid = Int(block_idx.x)
+    var bh = bid // nq
+    var qt = nq - 1 - (bid % nq)
+    var q0 = qt * BR
+    var tid = Int(thread_idx.x)
+    var warp = tid // 32
+    var head_off = bh * T * HD
+
+    var smem = stack_allocation[
+        BYTES, UInt8, alignment=128, address_space=AddressSpace.shared
+    ]()
+    var base = smem.unsafe_bitcast[Scalar[dtype]]()
+    var q_s = TileTensor(
+        base, Layout(Coord(Idx[BR], Idx[HD]), Coord(Idx[HD + PAD], Idx[1]))
+    )
+    var do_s = TileTensor(
+        base.unsafe_offset(Q_E),
+        Layout(Coord(Idx[BR], Idx[HD]), Coord(Idx[HD + PAD], Idx[1])),
+    )
+    var k_s = TileTensor(
+        base.unsafe_offset(2 * Q_E),
+        Layout(Coord(Idx[BC], Idx[HD]), Coord(Idx[HD + PAD], Idx[1])),
+    )
+    var v_s = TileTensor(
+        base.unsafe_offset(2 * Q_E + K_E),
+        Layout(Coord(Idx[BC], Idx[HD]), Coord(Idx[HD + PAD], Idx[1])),
+    )
+    var ds_w = TileTensor(
+        base.unsafe_offset(2 * Q_E + 2 * K_E + warp * 16 * (BC + PAD)),
+        Layout(Coord(Idx[16], Idx[BC]), Coord(Idx[BC + PAD], Idx[1])),
+    )
+    var stat = (
+        smem.unsafe_offset((2 * Q_E + 2 * K_E + S_E) * size_of[dtype]())
+    ).unsafe_bitcast[Scalar[DType.float32]]()
+    var qg = TileTensor(q_ptr.unsafe_offset(head_off), row_major(T, HD))
+    var dog = TileTensor(do_ptr.unsafe_offset(head_off), row_major(T, HD))
+    var kg = TileTensor(k_ptr.unsafe_offset(head_off), row_major(T, HD))
+    var vg = TileTensor(v_ptr.unsafe_offset(head_off), row_major(T, HD))
+
+    _flash_load_tile[dtype, BR, HD, NT](q_s, qg, qt, T - q0, tid)
+    _flash_load_tile[dtype, BR, HD, NT](do_s, dog, qt, T - q0, tid)
+    TileIO.commit()
+    TileIO.wait_all()
+    # stat[0:BR] = lse (log2 domain), stat[BR:2BR] = D = rowsum(dO * O)
+    var t = tid
+    while t < BR:
+        var lse2 = Scalar[DType.float32](0)
+        var dsum = Scalar[DType.float32](0)
+        if q0 + t < T:
+            lse2 = lse_ptr[unsafe_offset=bh * T + q0 + t] * _LOG2E
+            for d in range(HD):
+                dsum += (
+                    do_s[t, d][0].cast[DType.float32]()
+                    * o_ptr[unsafe_offset=head_off + (q0 + t) * HD + d].cast[
+                        DType.float32
+                    ]()
+                )
+        stat[t] = lse2
+        stat[BR + t] = dsum
+        t += NT
+    barrier()
+
+    var mm_s = Mma[dtype, DType.float32, 1, NB, transpose_b=True]()
+    var mm_dq = Mma[dtype, DType.float32, 1, NH]()
+    var dq = mm_dq.zero()
+    var lane_rc = _frag_lane()
+    var row0 = lane_rc[0]
+    var colb = lane_rc[1]
+    var wrow = warp * 16 + row0
+    var qrow0 = q0 + wrow
+    var lse_0 = stat[wrow]
+    var lse_1 = stat[wrow + 8]
+    var d_0 = stat[BR + wrow]
+    var d_1 = stat[BR + wrow + 8]
+    var sc = attention_scale * _LOG2E
+    var q_w = q_s.tile[16, HD](warp, 0)
+    var do_w = do_s.tile[16, HD](warp, 0)
+
+    var last_key = min(q0 + BR, T)
+    var ntiles = ceildiv(last_key, BC)
+    for j in range(ntiles):
+        var kt = j * BC
+        _flash_load_tile[dtype, BC, HD, NT](k_s, kg, j, T - kt, tid)
+        _flash_load_tile[dtype, BC, HD, NT](v_s, vg, j, T - kt, tid)
+        TileIO.commit()
+        TileIO.wait_all()
+
+        var s = mm_s.zero()
+        mm_s.mma(s, q_w, k_s)
+        var dp = mm_s.zero()
+        mm_s.mma(dp, do_w, v_s)
+        comptime for idx in range(NB):
+            comptime for e in range(8):
+                comptime slot = _frag_slot(e)
+                var kj = kt + idx * 16 + _frag_coff(e) + colb
+                var qi = qrow0 + 8 * slot
+                var p = Scalar[DType.float32](0)
+                if kj <= qi and kj < T:
+                    comptime if slot == 0:
+                        p = exp2(s.g[idx][e] * sc - lse_0)
+                    else:
+                        p = exp2(s.g[idx][e] * sc - lse_1)
+                comptime if slot == 0:
+                    p = p * (dp.g[idx][e] - d_0)
+                else:
+                    p = p * (dp.g[idx][e] - d_1)
+                ds_w[row0 + 8 * slot, idx * 16 + _frag_coff(e) + colb] = rebind[
+                    ds_w.ElementType
+                ](SIMD[dtype, 1](p.cast[dtype]()))
+        barrier()
+        mm_dq.mma(dq, ds_w, k_s)
+        barrier()
+
+    var orow = dq_ptr.unsafe_offset(head_off)
+    comptime for idx in range(NH):
+        comptime for e in range(8):
+            comptime slot = _frag_slot(e)
+            var qi = qrow0 + 8 * slot
+            if qi < T:
+                orow[
+                    unsafe_offset=qi * HD + idx * 16 + _frag_coff(e) + colb
+                ] = (dq.g[idx][e] * attention_scale).cast[dtype]()
+
+
+@always_inline
+def _attention_flash_bwd_dkv_hal[
+    dtype: DType,
+    BKV: Int,
+    BQ: Int,
+    HD: Int,
+](
+    num_kv_tiles_arg: Int64,
+    seq_len_arg: Int64,
+    attention_scale: Scalar[DType.float32],
+    q_ptr: ImmutKernelPtr[dtype],
+    k_ptr: ImmutKernelPtr[dtype],
+    v_ptr: ImmutKernelPtr[dtype],
+    o_ptr: ImmutKernelPtr[dtype],
+    do_ptr: ImmutKernelPtr[dtype],
+    lse_ptr: ImmutKernelPtr[DType.float32],
+    dk_ptr: MutKernelPtr[dtype],
+    dv_ptr: MutKernelPtr[dtype],
+) -> None:
+    """dV = P^T dO, dK = scale * dS^T Q, accumulated in registers over the causal
+    query tiles. Block = BKV key rows (BKV/16 warps, a warp owns 16 key rows);
+    streams query tiles of BQ rows. S^T = K Q^T and dP^T = V dO^T keep the key
+    rows as the accumulator rows, so P^T and dS^T are already the A operands of
+    dV += P^T dO and dK += dS^T Q (staged per warp through shared memory)."""
+    comptime WARPS = BKV // 16
+    comptime NT = WARPS * 32
+    comptime PAD = 16 // size_of[dtype]()
+    comptime NB = BQ // 16
+    comptime NH = HD // 16
+    comptime KV_E = BKV * (HD + PAD)
+    comptime Q_E = BQ * (HD + PAD)
+    comptime S_E = WARPS * 16 * (BQ + PAD)
+    comptime BYTES = (2 * KV_E + 2 * Q_E + 2 * S_E) * size_of[
+        dtype
+    ]() + 2 * BQ * 4
+    _flash_smem_bytes_ok[BYTES]()
+    var T = Int(seq_len_arg)
+    var nkv = Int(num_kv_tiles_arg)
+    var nq = ceildiv(T, BQ)
+    var bid = Int(block_idx.x)
+    var bh = bid // nkv
+    var kvt = bid % nkv  # light tiles (more query tiles) first
+    var kv0 = kvt * BKV
+    var tid = Int(thread_idx.x)
+    var warp = tid // 32
+    var head_off = bh * T * HD
+
+    var smem = stack_allocation[
+        BYTES, UInt8, alignment=128, address_space=AddressSpace.shared
+    ]()
+    var base = smem.unsafe_bitcast[Scalar[dtype]]()
+    var k_s = TileTensor(
+        base, Layout(Coord(Idx[BKV], Idx[HD]), Coord(Idx[HD + PAD], Idx[1]))
+    )
+    var v_s = TileTensor(
+        base.unsafe_offset(KV_E),
+        Layout(Coord(Idx[BKV], Idx[HD]), Coord(Idx[HD + PAD], Idx[1])),
+    )
+    var q_s = TileTensor(
+        base.unsafe_offset(2 * KV_E),
+        Layout(Coord(Idx[BQ], Idx[HD]), Coord(Idx[HD + PAD], Idx[1])),
+    )
+    var do_s = TileTensor(
+        base.unsafe_offset(2 * KV_E + Q_E),
+        Layout(Coord(Idx[BQ], Idx[HD]), Coord(Idx[HD + PAD], Idx[1])),
+    )
+    var pt_w = TileTensor(
+        base.unsafe_offset(2 * KV_E + 2 * Q_E + warp * 16 * (BQ + PAD)),
+        Layout(Coord(Idx[16], Idx[BQ]), Coord(Idx[BQ + PAD], Idx[1])),
+    )
+    var dst_w = TileTensor(
+        base.unsafe_offset(2 * KV_E + 2 * Q_E + S_E + warp * 16 * (BQ + PAD)),
+        Layout(Coord(Idx[16], Idx[BQ]), Coord(Idx[BQ + PAD], Idx[1])),
+    )
+    var stat = (
+        smem.unsafe_offset((2 * KV_E + 2 * Q_E + 2 * S_E) * size_of[dtype]())
+    ).unsafe_bitcast[Scalar[DType.float32]]()
+    var qg = TileTensor(q_ptr.unsafe_offset(head_off), row_major(T, HD))
+    var dog = TileTensor(do_ptr.unsafe_offset(head_off), row_major(T, HD))
+    var kg = TileTensor(k_ptr.unsafe_offset(head_off), row_major(T, HD))
+    var vg = TileTensor(v_ptr.unsafe_offset(head_off), row_major(T, HD))
+
+    _flash_load_tile[dtype, BKV, HD, NT](k_s, kg, kvt, T - kv0, tid)
+    _flash_load_tile[dtype, BKV, HD, NT](v_s, vg, kvt, T - kv0, tid)
+    TileIO.commit()
+
+    var mm_s = Mma[dtype, DType.float32, 1, NB, transpose_b=True]()
+    var mm_o = Mma[dtype, DType.float32, 1, NH]()
+    var dk = mm_o.zero()
+    var dv = mm_o.zero()
+    var lane_rc = _frag_lane()
+    var row0 = lane_rc[0]
+    var colb = lane_rc[1]
+    var kvrow0 = kv0 + warp * 16 + row0
+    var sc = attention_scale * _LOG2E
+    var k_w = k_s.tile[16, HD](warp, 0)
+    var v_w = v_s.tile[16, HD](warp, 0)
+
+    for i in range(kv0 // BQ, nq):
+        var q0 = i * BQ
+        _flash_load_tile[dtype, BQ, HD, NT](q_s, qg, i, T - q0, tid)
+        _flash_load_tile[dtype, BQ, HD, NT](do_s, dog, i, T - q0, tid)
+        TileIO.commit()
+        TileIO.wait_all()
+        var t = tid
+        while t < BQ:
+            var lse2 = Scalar[DType.float32](0)
+            var dsum = Scalar[DType.float32](0)
+            if q0 + t < T:
+                lse2 = lse_ptr[unsafe_offset=bh * T + q0 + t] * _LOG2E
+                for d in range(HD):
+                    dsum += (
+                        do_s[t, d][0].cast[DType.float32]()
+                        * o_ptr[
+                            unsafe_offset=head_off + (q0 + t) * HD + d
+                        ].cast[DType.float32]()
+                    )
+            stat[t] = lse2
+            stat[BQ + t] = dsum
+            t += NT
+        barrier()
+
+        var st = mm_s.zero()
+        mm_s.mma(st, k_w, q_s)
+        var dpt = mm_s.zero()
+        mm_s.mma(dpt, v_w, do_s)
+        comptime for idx in range(NB):
+            comptime for e in range(8):
+                comptime slot = _frag_slot(e)
+                var cl = idx * 16 + _frag_coff(e) + colb
+                var qi = q0 + cl
+                var kj = kvrow0 + 8 * slot
+                var p = Scalar[DType.float32](0)
+                if kj <= qi and qi < T and kj < T:
+                    p = exp2(st.g[idx][e] * sc - stat[cl])
+                var ds = p * (dpt.g[idx][e] - stat[BQ + cl])
+                pt_w[row0 + 8 * slot, cl] = rebind[pt_w.ElementType](
+                    SIMD[dtype, 1](p.cast[dtype]())
+                )
+                dst_w[row0 + 8 * slot, cl] = rebind[dst_w.ElementType](
+                    SIMD[dtype, 1](ds.cast[dtype]())
+                )
+        barrier()
+        mm_o.mma(dv, pt_w, do_s)
+        mm_o.mma(dk, dst_w, q_s)
+        barrier()
+
+    var dkrow = dk_ptr.unsafe_offset(head_off)
+    var dvrow = dv_ptr.unsafe_offset(head_off)
+    comptime for idx in range(NH):
+        comptime for e in range(8):
+            comptime slot = _frag_slot(e)
+            var kj = kvrow0 + 8 * slot
+            if kj < T:
+                var col = idx * 16 + _frag_coff(e) + colb
+                dkrow[unsafe_offset=kj * HD + col] = (
+                    dk.g[idx][e] * attention_scale
+                ).cast[dtype]()
+                dvrow[unsafe_offset=kj * HD + col] = dv.g[idx][e].cast[dtype]()
+
+
+def _launch_flash_bwd_hal[
+    dtype: DType, BR: Int, BC: Int, HD: Int
+](
+    d_query_ptr: MutKernelPtr[dtype],
+    d_key_ptr: MutKernelPtr[dtype],
+    d_value_ptr: MutKernelPtr[dtype],
+    d_output_ptr: ImmutKernelPtr[dtype],
+    query_ptr: ImmutKernelPtr[dtype],
+    key_ptr: ImmutKernelPtr[dtype],
+    value_ptr: ImmutKernelPtr[dtype],
+    output_ptr: ImmutKernelPtr[dtype],
+    log_sum_exp_ptr: ImmutKernelPtr[DType.float32],
+    bh: Int,
+    seq_len: Int,
+    attention_scale: Scalar[DType.float32],
+    ctx: DeviceContext,
+    cache: Optional[KVCachePtr] = None,
+) raises:
+    """Launch the hal flash backward: dQ (query tiles of BR, KV tiles of BC)
+    then dK/dV (key tiles of BR, query tiles of BC). Compiled kernels are cached
+    in `cache.bwd_dq_addr` / `bwd_dkv_addr`."""
+    comptime k_dq = _attention_flash_bwd_dq_hal[dtype, BR, BC, HD]
+    comptime k_dkv = _attention_flash_bwd_dkv_hal[dtype, BR, BC, HD]
+    comptime CT_DQ = type_of(ctx.compile_function[k_dq]())
+    comptime CT_DKV = type_of(ctx.compile_function[k_dkv]())
+    var a_dq = 0
+    var a_dkv = 0
+    if cache:
+        a_dq = cache.value()[].bwd_dq_addr
+        a_dkv = cache.value()[].bwd_dkv_addr
+    if a_dq == 0:
+        var c = ctx.compile_function[k_dq]()
+        var p = heap_alloc[CT_DQ](1)
+        p.unsafe_write(c^)
+        a_dq = Int(p)
+        if cache:
+            cache.value()[].bwd_dq_addr = a_dq
+    if a_dkv == 0:
+        var c = ctx.compile_function[k_dkv]()
+        var p = heap_alloc[CT_DKV](1)
+        p.unsafe_write(c^)
+        a_dkv = Int(p)
+        if cache:
+            cache.value()[].bwd_dkv_addr = a_dkv
+    var f_dq = Pointer[CT_DQ, MutUntrackedOrigin](unsafe_from_address=a_dq)[]
+    var f_dkv = Pointer[CT_DKV, MutUntrackedOrigin](unsafe_from_address=a_dkv)[]
+    var nq = ceildiv(seq_len, BR)
+    ctx.enqueue_function(
+        f_dq,
+        Int64(nq),
+        Int64(seq_len),
+        attention_scale,
+        query_ptr,
+        key_ptr,
+        value_ptr,
+        output_ptr,
+        d_output_ptr,
+        log_sum_exp_ptr,
+        d_query_ptr,
+        grid_dim=(bh * nq,),
+        block_dim=(BR // 16 * 32,),
+    )
+    ctx.enqueue_function(
+        f_dkv,
+        Int64(nq),
+        Int64(seq_len),
+        attention_scale,
+        query_ptr,
+        key_ptr,
+        value_ptr,
+        output_ptr,
+        d_output_ptr,
+        log_sum_exp_ptr,
+        d_key_ptr,
+        d_value_ptr,
+        grid_dim=(bh * nq,),
+        block_dim=(BR // 16 * 32,),
+    )
+
+
+def _hal_flash_fwd[
+    dtype: DType
+](
+    output_ptr: MutKernelPtr[dtype],
+    query_ptr: ImmutKernelPtr[dtype],
+    key_ptr: ImmutKernelPtr[dtype],
+    value_ptr: ImmutKernelPtr[dtype],
+    log_sum_exp_ptr: MutKernelPtr[DType.float32],
+    bh: Int,
+    seq_len: Int,
+    attention_scale: Scalar[DType.float32],
+    ctx: DeviceContext,
+    cache: Optional[KVCachePtr],
+) raises:
+    """Tile choice per target (head_dim 64): shared-memory budgets are 48 KB
+    static on NVIDIA and 32 KB on Metal."""
+    comptime is_bf16 = dtype == DType.bfloat16
+    comptime BR = 64 if is_bf16 else 32
+    comptime BC = 32 if (HAS_METAL or not is_bf16) else 64
+    _launch_flash_fwd_hal[dtype, BR, BC, 64](
+        output_ptr,
+        query_ptr,
+        key_ptr,
+        value_ptr,
+        log_sum_exp_ptr,
+        bh,
+        seq_len,
+        attention_scale,
+        ctx,
+        cache,
+    )
+
+
+def _hal_flash_bwd[
+    dtype: DType
+](
+    d_query_ptr: MutKernelPtr[dtype],
+    d_key_ptr: MutKernelPtr[dtype],
+    d_value_ptr: MutKernelPtr[dtype],
+    d_output_ptr: ImmutKernelPtr[dtype],
+    query_ptr: ImmutKernelPtr[dtype],
+    key_ptr: ImmutKernelPtr[dtype],
+    value_ptr: ImmutKernelPtr[dtype],
+    output_ptr: ImmutKernelPtr[dtype],
+    log_sum_exp_ptr: ImmutKernelPtr[DType.float32],
+    bh: Int,
+    seq_len: Int,
+    attention_scale: Scalar[DType.float32],
+    ctx: DeviceContext,
+    cache: Optional[KVCachePtr],
+) raises:
+    comptime is_bf16 = dtype == DType.bfloat16
+    comptime BR = (32 if HAS_METAL else 64) if is_bf16 else (
+        16 if HAS_METAL else 32
+    )
+    _launch_flash_bwd_hal[dtype, BR, 32, 64](
+        d_query_ptr,
+        d_key_ptr,
+        d_value_ptr,
+        d_output_ptr,
+        query_ptr,
+        key_ptr,
+        value_ptr,
+        output_ptr,
+        log_sum_exp_ptr,
+        bh,
+        seq_len,
+        attention_scale,
+        ctx,
+        cache,
+    )
+
+
 def attention_fwd_gemm[
     dtype: DType,
     target: StaticString,
@@ -1944,39 +2258,30 @@ def attention_fwd_gemm[
     )
     var device_ctx = ctx
 
-    # Fused flash forward (bf16, head_dim=64): one warp per (head, query-tile),
-    # streams causal KV tiles with online softmax — no [B·nh,T,T] materialization.
-    # Produces the same per-head attn + lse the GEMM backward already consumes.
-    comptime if USE_FLASH_FWD and dtype == DType.bfloat16:
+    # Fused hal flash forward (opt-in, -D LLMM_HAL_FLASH_FWD=1): no [B*nh, T, T]
+    # scores/probabilities; produces the same attn + lse the GEMM backward
+    # consumes. It stores no P, so the backward recomputes it (attention_bwd_gemm
+    # ignores the att_probs store when this is on) and it cannot produce the
+    # per-head max MuonClip wants.
+    comptime if HAL_FLASH_FWD and _hal_flash_dtype_ok[dtype]():
         if hd == 64:
-            comptime BR = 64
-            comptime BC = 64
-            comptime SM_OVERPROVISION_F = 32
-            var num_query_tiles = ceildiv(T, BR)
-            var num_tiles_f = BH * num_query_tiles
-            var num_sm_f = device_ctx.get_attribute(
-                DeviceAttribute.MULTIPROCESSOR_COUNT
-            )
-            var num_blocks_f = max(
-                min(num_tiles_f, SM_OVERPROVISION_F * num_sm_f), 1
-            )
-            comptime flash_kernel = _attention_flash_fwd_gpu[dtype, BR, BC, 64]
-            var flash_compiled = device_ctx.compile_function[flash_kernel]()
-            device_ctx.enqueue_function(
-                flash_compiled,
-                Int64(num_tiles_f),
-                Int64(num_query_tiles),
-                Int64(T),
-                attention_scale,
+            if head_max:
+                raise Error(
+                    "hal flash forward does not produce head_max (MuonClip):"
+                    " build without -D LLMM_HAL_FLASH_FWD=1"
+                )
+            _hal_flash_fwd[dtype](
+                output_ptr,
                 query_ptr,
                 key_ptr,
                 value_ptr,
-                output_ptr,
                 log_sum_exp_ptr,
-                grid_dim=(num_blocks_f,),
-                block_dim=(BR // 16 * 32,),
+                BH,
+                T,
+                attention_scale,
+                device_ctx,
+                cache,
             )
-            device_ctx.synchronize()
             return
 
     # Scratch: bf16 scores and bf16 probabilities, one [T, T] plane per head.
@@ -2285,6 +2590,24 @@ def attention_fwd[
     elif is_gpu[target]():
         if Int(head_dim) > MAX_HEAD_DIM:
             raise Error("head_dim exceeds MAX_HEAD_DIM for GPU attention")
+        comptime if HAL_FLASH_FWD and not USE_GEMM_ATTENTION and (
+            _hal_flash_dtype_ok[dtype]()
+        ):
+            if Int(head_dim) == 64:
+                _hal_flash_fwd[dtype](
+                    output_ptr,
+                    query_ptr,
+                    key_ptr,
+                    value_ptr,
+                    log_sum_exp_ptr,
+                    Int(batch_size * num_heads),
+                    Int(seq_len),
+                    Scalar[DType.float32](1.0)
+                    / sqrt(Scalar[DType.float32](Int(head_dim))),
+                    ctx,
+                    cache,
+                )
+                return
         comptime if USE_GEMM_ATTENTION:
             attention_fwd_gemm[dtype, target](
                 output_ptr,
@@ -4815,6 +5138,10 @@ def attention_bwd_gemm[
     # storage: read the forward's stored probs (this layer's att_probs slice)
     # instead of recomputing QKᵀ → P. `scores_immut` then points at the stored P.
     var use_stored = cache and cache.value()[].att_probs_addr != 0
+    comptime if HAL_FLASH_FWD and _hal_flash_dtype_ok[dtype]():
+        # the hal flash forward stores no P: recompute it from the saved lse
+        if hd == 64:
+            use_stored = False
     if use_stored:
         var c = cache.value()
         var ap = Pointer[Scalar[dtype], MutUntrackedOrigin](
@@ -5110,6 +5437,26 @@ def attention_bwd[
     elif is_gpu[target]():
         if Int(head_dim) > MAX_HEAD_DIM:
             raise Error("head_dim exceeds MAX_HEAD_DIM for GPU attention")
+        comptime if HAL_FLASH_BWD and _hal_flash_dtype_ok[dtype]():
+            if Int(head_dim) == 64:
+                _hal_flash_bwd[dtype](
+                    d_query_ptr,
+                    d_key_ptr,
+                    d_value_ptr,
+                    d_output_ptr,
+                    query_ptr,
+                    key_ptr,
+                    value_ptr,
+                    output_ptr,
+                    log_sum_exp_ptr,
+                    Int(batch_size * num_heads),
+                    Int(seq_len),
+                    Scalar[DType.float32](1.0)
+                    / sqrt(Scalar[DType.float32](Int(head_dim))),
+                    ctx,
+                    cache,
+                )
+                return
         comptime if USE_GEMM_ATTENTION:
             attention_bwd_gemm[dtype, target](
                 d_query_ptr,
