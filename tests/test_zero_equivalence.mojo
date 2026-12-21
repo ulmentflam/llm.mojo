@@ -1,6 +1,7 @@
 from std.testing import assert_almost_equal, assert_equal, TestSuite
 from std.sys.info import size_of
 
+from llmm.vendor import CPU_CTX_TARGET
 from max.gpu.host import DeviceContext
 from std.python import Python
 
@@ -129,11 +130,11 @@ def run_zero_equivalence_test[N: Int](stage: Int) raises:
     state_header.unsafe_free()
 
     # 2. Run baseline (zero_stage = 0, WORLD_SIZE = 1)
-    var ctx = DeviceContext(api="cpu")
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
     var baseline_params = heap_alloc[Float32](NUM_PARAMS)
 
     try:
-        var baseline_model = GPT2["cpu", 1](
+        var baseline_model = GPT2["cpu", CPU_CTX_TARGET, 1](
             "gpt2_tiny.bin",
             rank=0,
             zero_stage=0,
@@ -191,7 +192,7 @@ def run_zero_equivalence_test[N: Int](stage: Int) raises:
     # vector is the concatenation of the N shards, so per-shard equivalence to
     # the baseline is exactly whole-vector equivalence after an all-gather.
     for r in range(N):
-        var model = GPT2["cpu", N](
+        var model = GPT2["cpu", CPU_CTX_TARGET, N](
             "gpt2_tiny.bin",
             rank=r,
             zero_stage=stage,
