@@ -165,7 +165,7 @@ $(PIXI_STAMP):
 	@rm -f .pixi/.provisioned-*
 	@touch $@
 
-.PHONY: help install install-cuda install-with-data install-cuda-with-data install-hooks data update lint lint-python lint-mojo lint-c lint-cuda lint-latex \
+.PHONY: help mac-probes install install-cuda install-with-data install-cuda-with-data install-hooks data update lint lint-python lint-mojo lint-c lint-cuda lint-latex \
         format format-python format-mojo format-c format-cuda format-latex \
         verify-untied-cpu verify-untied-gpu check-untied-idle check-untied-head check-untie-at \
         typecheck check compile-rest clean figures figure-precision figure-muon figure-adoption figure-adoption-collect figure-adoption-seeds figure-adoption-seeds-collect figure-adoption-headline build         build-mojo build-train build-bf16 build-fp8 build-fp4 train train-cpu train-metal train-bf16 train-fp8 train-fp4 train-zero \
@@ -1738,3 +1738,8 @@ clean:
 		build/profile_llmc.ncu.csv build/profile_llmc.nsys-rep build/profile_llmc.sqlite
 	rm -rf build/llmc
 	@# figures/ holds dated, hardware-stamped benchmark PNGs — kept on purpose.
+
+# Apple-Silicon probe pack (Swarm C): builds and runs tests/mac/*.mojo and prints one
+# pasteable result block. Run on the Mac; see scripts/mac_probes.sh for knobs.
+mac-probes: | $(PIXI_STAMP)
+	@PIXI="$(PIXI)" ./scripts/mac_probes.sh
