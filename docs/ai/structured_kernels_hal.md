@@ -1,0 +1,94 @@
+# `llmm/hal/`: the shared kernel layer (Swarm C, C0)
+
+What was built, how each backend implements it, what was measured, and the
+Mojo 1.3 facts that changed the design. The plan is
+[structured_kernels_hal_design.md](structured_kernels_hal_design.md); this file
+records where the code departs from it and why. Toolchain: Mojo 1.3.0 / MAX
+26.8, GB10 (sm_121) as the run target, `sm_120a` and `apple-m4-metal4` as
+cross-compile targets.
+
+## Verification status
+
+| Target | Status |
+| --- | --- |
+| NVIDIA sm_121 (GB10) | Run-verified: `tests/test_hal_{mma,pipeline,reduce,tile_io,gemm,launch,trace}.mojo` all pass (mma 9, pipeline 4, reduce 10, tile_io 3, gemm 7, launch 5, trace 2). |
+| NVIDIA sm_120a | Compile-verified (PTX emitted for every hal kernel). |
+| Apple Metal 4 | **Compile-verified only** (`--target-accelerator apple-m4-metal4`, AIR emitted, `MmaOpApple` and release/acquire atomics included). Nothing has run on a Mac. The hal tests are in `EXTRA_PROBES` of `scripts/mac_probes.sh` for the first Mac batch. |
+| CPU | Run-verified for Mma, gemm_tile, reduce, tile copy, launch. |
+
+The Metal gate is `apple-m4-metal4`, not `metal:4`: `metal:N` is the Apple GPU
+generation, and none of `metal:3..6` selects a Metal 4 deployment target, so
+release/acquire atomics are rejected there (found by C6, confirmed here).
+
+## Modules
+
+| File | Provides |
+| --- | --- |
+| `target.mojo` | `Device` (`Nvidia` / `Apple` / `Cpu`) chosen by the compilation target, with `WARP`, `MAX_SMEM_BYTES`, `HAS_ASYNC_COPY`, `HAS_MBARRIER`, `HAS_RELEASE_ACQUIRE`. |
+| `tile_io.mojo` | `TileIO.load/commit/wait_all/store` (wraps `layout.tile_io`), `TransposeTile` (32x33 padded SMEM tile), `cpu_copy_tile`. |
+| `mma.mojo` | `Mma[in, out, NUM_M, NUM_N, transpose_b]`: `zero`, `mma`, `mma_bounded`, `store`, `store_bounded`, `store_apply[f]`, `acc_apply[f]` (NVIDIA/CPU). Warp tile `16*NUM_M x 16*NUM_N`. |
+| `pipeline.mojo` | `MbarPipeline` (NVIDIA), `CounterPipeline` + `SmemCounterBackend` (portable, release/acquire), `make_mbar_pipeline`, `make_counter_pipeline`, `USE_MBAR`, `DEFAULT_STAGES`. |
+| `reduce.mojo` | `Reducer` trait with `BlockReducer`, `WarpReducer`, `LaneGroupReducer`, `CpuReducer`; `OnlineSoftmax`; `PartialsReduce` (deterministic two-launch); `atomic_add_per_block`; `fast_exp`. |
+| `launch.mojo` | `DeviceInfo`, `grid_rows`, `grid_elems`, `is_aligned`. |
+| `trace.mojo` | `KernelTrace` (`NullTrace` zero-sized unless `-D LLMM_TRACE_GPU=1`), `trace_event`, `device_time_ns`. |
+| `gemm.mojo` | Reference single-stage `gemm_tile`, `gemm_kernel`, `gemm`. Handed to C2 at hal-v1. |
+
+## Departures from the design, and why
+
+- **No `WarpMma` / `TileIO` traits.** Nothing is polymorphic over them; the
+  backend is picked by `comptime if` on the target inside concrete structs.
+- **Types cannot be aliased on a target condition.** `comptime X = A if
+  is_nvidia_gpu() else B` stays unfolded in a generic body, and calling a method
+  on it fails ("value has no attribute"). It only works for values (`Device.NAME`).
+  So `Mma` is one struct whose bodies branch, with an opaque `MmaAcc` holding both
+  the GPU register array (exactly the type `MmaOpApple` takes) and the CPU tile;
+  and `Pipeline` is two aliases plus the idiom `comptime if USE_MBAR:`.
+- **Host code cannot ask `is_nvidia_gpu()`.** It is False on the host. A first
+  version of `gemm_threads` used it and launched a 1-thread block; every GPU
+  gemm test failed. Host geometry uses `llmm.vendor` or fixed formulas.
+- **`acc_apply` is not portable.** Modular does not expose the Apple fragment
+  (row, col) map, so register-level access exists on NVIDIA and CPU only. The
+  portable epilogue is `store_apply` (Metal: store, barrier, rewrite).
+  Online-softmax recipes on Metal stage through SMEM.
+- **NVIDIA `Mma` does not use `TensorCore`.** It issues `mma.sync` m16n8k16
+  (bf16/fp16) or m16n8k8 (fp32 via TF32) through `max.gpu.compute.mma` with the
+  fragment map written out, so the accumulator `(row, col)` map is owned, not
+  inferred. Fragments are element reads (any layout, SMEM or DRAM): correct and
+  slow. `ldmatrix`/swizzle is a body change behind the same signatures (hal-v2).
+- **`launch_rows`, `for_target`, `KernelCache` dropped.** Forwarding `*args`
+  into `enqueue_function` with a kernel function parameter is not expressible
+  in 1.3; `is_cpu[target]` already is the host dispatch.
+- **Metal ordering.** `Ordering.release/acquire` compile only with a Metal 4
+  deployment target, so the counter pipeline uses them everywhere. Metal recipes
+  still default to one stage and `barrier()` (no async copy to overlap, no
+  forward-progress guarantee between simdgroups).
+
+## Mojo 1.3 facts found on the way
+
+- `Int` kernel args are not `DevicePassable` (use `Int64`). Kernels with no
+  generic parameter are type-checked on the host when referenced from a
+  host `comptime if`, and fail on `block_idx`; give test kernels a dummy
+  parameter.
+- `out` is a keyword (`out: Pointer` does not parse). `Atomic` is typed on the
+  scalar: `Atomic[Float32]`. `SIMD[dt, w]` inference needs `w: SIMDLength` and an
+  explicit `[1]` for scalars (`fast_exp[1](...)`). `Array` is not implicitly
+  copyable (`.copy()`).
+- `TileTensor[...]` with `mut=True`, `address_space=...`, dtype positional works
+  as a parameter type. `copy_dram_to_sram_async` needs a generic-address-space
+  source and a shared-address-space destination.
+- A freed heap block reads garbage at its first 16 bytes: print or assert
+  before `unsafe_free`.
+- Per-test `[seconds]` in `TestSuite` output is garbage on this toolchain.
+
+## Open items
+
+- hal-v2: `ldmatrix` + swizzled fragment loads for `Mma`, fp8 16x8x32, any
+  signature requests from C1-C6 (`requests/c0.md`).
+- First Mac batch must pass `test_hal_mma`, `test_hal_tile_io`, `test_hal_reduce`
+  and `test_hal_pipeline` (with `@METAL4`) before any Metal path relies on them.
+- `PartialsReduce`, `OnlineSoftmax` and `fast_exp` are exercised by their tests,
+  not yet by a production kernel (C3).
+
+## AI use statement
+
+Written with AI assistance (Claude Code, Sonnet 5.5 agent in a coordinated swarm), directed by Evan Owen.

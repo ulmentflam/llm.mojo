@@ -49,7 +49,14 @@ PROBES=(
 )
 # Extra entries (hal tests, kernel checks) are appended below by later versions:
 #   "t:<name>|<tests/test_hal_x.mojo>|<flags>" builds with -I . and runs as a test file.
-EXTRA_PROBES=()
+EXTRA_PROBES=(
+  "t:test_hal_mma|tests/test_hal_mma.mojo|-I tests"
+  "t:test_hal_gemm|tests/test_hal_gemm.mojo|-I tests"
+  "t:test_hal_tile_io|tests/test_hal_tile_io.mojo|-I tests"
+  "t:test_hal_reduce|tests/test_hal_reduce.mojo|-I tests"
+  "t:test_hal_pipeline|tests/test_hal_pipeline.mojo|-I tests @METAL4"
+  "t:test_hal_launch|tests/test_hal_launch.mojo|-I tests"
+)
 
 # ---- helpers --------------------------------------------------------------
 
