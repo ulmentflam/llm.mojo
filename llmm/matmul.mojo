@@ -2834,13 +2834,13 @@ def matmul_d_input_bwd[
     output_channels: Int64,
     ctx: DeviceContext,
 ) raises -> None:
-    _assert_ctx_matches_target[target](ctx)
     """Computes d_input = d_output @ weight. Overwrites d_input: llm.c overwrites
     activation grads; only weight/bias grads accumulate across micro-steps.
 
     fp8 dgrad/wgrad live in the sibling *_lowp entry points rather than a
     branch here; this function keeps exactly its pre-fp8 behavior.
     """
+    _assert_ctx_matches_target[target](ctx)
     var rows = Int(batch_size * seq_len)
     var in_channels = Int(channels)
     var out_channels = Int(output_channels)
@@ -3264,7 +3264,6 @@ def matmul_d_weight_bwd[
     output_channels: Int64,  # OC
     ctx: DeviceContext,
 ) raises -> None:
-    _assert_ctx_matches_target[target](ctx)
     """Computes d_weight = d_output^T @ input. linalg.matmul rejects transpose_a (#6626), so
     GPU goes through the vendor BLAS (transposed A is native and beta folds
     in accumulation) and CPU materializes d_output^T once into scratch
@@ -3273,6 +3272,7 @@ def matmul_d_weight_bwd[
     fp8 dgrad/wgrad live in the sibling *_lowp entry points rather than a
     branch here; this function keeps exactly its pre-fp8 behavior.
     """
+    _assert_ctx_matches_target[target](ctx)
     var rows = Int(batch_size * seq_len)
     var in_channels = Int(channels)
     var out_channels = Int(output_channels)
