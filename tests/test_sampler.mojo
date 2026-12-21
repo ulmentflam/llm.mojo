@@ -4,7 +4,10 @@
 # Run with:  make test-mojo
 #
 # The reference below is an independent transcription of Karpathy's C:
-#   expf logits, double norm accumulator, float coin/cdf, coin *= norm in f64.
+#   llm.c's draw (coin *= norm, first index with coin < cdf), but with the max
+#   logit subtracted and norm/cdf both in f64 (llm.c's raw expf underflows to 0
+#   for logits below ~-87, which made every <|endoftext|> position fall through
+#   to the n - 1 fallback).
 # ===----------------------------------------------------------------------=== #
 
 from std.math import exp
@@ -20,16 +23,22 @@ def sample_softmax_llmc_reference(
     n: Int,
     mut coin: Float32,
 ) -> Int:
+    var mx = logits_ptr[unsafe_offset=0].cast[DType.float32]()
+    for i in range(1, n):
+        mx = max(mx, logits_ptr[unsafe_offset=i].cast[DType.float32]())
     var norm: Float64 = 0.0
     for i in range(n):
-        norm += Float64(exp(logits_ptr[unsafe_offset=i].cast[DType.float32]()))
-
-    coin = Float32(Float64(coin) * norm)
-
-    var cdf: Float32 = 0.0
+        norm += Float64(
+            exp(logits_ptr[unsafe_offset=i].cast[DType.float32]() - mx)
+        )
+    var target = Float64(coin) * norm
+    coin = Float32(target)
+    var cdf: Float64 = 0.0
     for i in range(n):
-        cdf += exp(logits_ptr[unsafe_offset=i].cast[DType.float32]())
-        if coin < cdf:
+        cdf += Float64(
+            exp(logits_ptr[unsafe_offset=i].cast[DType.float32]() - mx)
+        )
+        if target < cdf:
             return i
     return n - 1
 
@@ -122,6 +131,21 @@ def test_large_vocab_like() raises:
     for k in range(50):
         var coin = Float32(Float64(k) / 50.0 * 0.9999)
         _assert_matches_reference(logits, n, coin)
+
+
+def test_very_negative_logits_do_not_hit_fallback() raises:
+    # All logits far below -87.3 (float32 exp underflow): the old sampler summed
+    # zeros and returned n - 1 for every coin. The peak at index 3 must win.
+    var n = 50257
+    var logits = _alloc_logits(n)
+    for i in range(n):
+        logits[unsafe_offset=i] = Scalar[DType.float32](-200.0 - Float32(i % 7))
+    logits[unsafe_offset=3] = Scalar[DType.float32](-100.0)
+    var logits_immut = rebind[ImmutMemPtr[DType.float32]](logits)
+    for k in range(20):
+        var coin = Float32(Float64(k) / 20.0 * 0.999)
+        assert_equal(sample_softmax(logits_immut, n, coin), 3)
+        _assert_matches_reference(logits, n, Float32(Float64(k) / 20.0 * 0.999))
 
 
 def test_extreme_logits() raises:

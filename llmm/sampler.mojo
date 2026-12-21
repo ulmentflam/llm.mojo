@@ -59,7 +59,7 @@ def random_permutation(mut arr: List[Int], mut state: UInt64):
 def sample_softmax[
     dtype: DType = DType.float32
 ](logits_ptr: ImmutMemPtr[dtype], n: Int, mut coin: Float32,) -> Int:
-    """Sample an index from softmax(logits[0:n]) with llm.c semantics.
+    """Sample an index from softmax(logits[0:n]) (llm.c draw, stabilised softmax).
 
     Generic over the logits' storage dtype: each element is widened to fp32
     on read (exact for bf16/fp16), so callers pass the model's native
@@ -67,15 +67,32 @@ def sample_softmax[
     pointer to call this: that reinterprets bytes instead of casting
     (docs/ai/attention_stale_upper_triangle_generation_bug.md).
     """
+    # Subtract the max logit before exp (llm.c does not). Raw-logit exp()
+    # underflows float32 to exactly 0 below ~-87.3, and GPT-2 logits at an
+    # <|endoftext|> position sit at -90..-222, so every exp was 0, norm = cdf =
+    # 0, `coin < cdf` never held, and the fallback returned n - 1 = 50256 =
+    # <|endoftext|>. With the shift the largest term is exactly 1, so
+    # norm >= 1. norm and cdf are accumulated in the same precision (Float64),
+    # in the same order, over the same fp32 terms, so the final cdf equals
+    # norm bit for bit and coin < 1 always lands inside [0, n).
+    var max_logit = logits_ptr[unsafe_offset=0].cast[DType.float32]()
+    for i in range(1, n):
+        var x = logits_ptr[unsafe_offset=i].cast[DType.float32]()
+        if x > max_logit:
+            max_logit = x
+
     var norm: Float64 = 0.0
     for i in range(n):
-        norm += Float64(exp(logits_ptr[unsafe_offset=i].cast[DType.float32]()))
+        var x = logits_ptr[unsafe_offset=i].cast[DType.float32]()
+        norm += Float64(exp(x - max_logit))
 
-    coin = Float32(Float64(coin) * norm)
+    var scaled_coin = Float64(coin) * norm
+    coin = Float32(scaled_coin)
 
-    var cdf: Float32 = 0.0
+    var cdf: Float64 = 0.0
     for i in range(n):
-        cdf += exp(logits_ptr[unsafe_offset=i].cast[DType.float32]())
-        if coin < cdf:
+        var x = logits_ptr[unsafe_offset=i].cast[DType.float32]()
+        cdf += Float64(exp(x - max_logit))
+        if scaled_coin < cdf:
             return i
-    return n - 1  # in case of rounding errors
+    return n - 1  # only reachable for NaN logits
