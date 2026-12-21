@@ -4387,6 +4387,7 @@ def _attn_gemm_batched_metal[
     transpose_b: Bool,
     BH: Int,
     ctx: DeviceContext,
+    transpose_a: Bool = False,
 ) raises:
     # Metal (vendor-neutral) batched GEMM: one `linalg.matmul` per head over the
     # BH contiguous [.,.] planes. Row-major C[M,N] = A[M,K] · op_b(B), where
@@ -4401,6 +4402,15 @@ def _attn_gemm_batched_metal[
     # callers place the one required drain (attention_fwd_gemm's trailing fence /
     # attention_bwd_gemm's final synchronize). Dropping the per-call brackets
     # removed ~11 full-GPU drains per backward layer.
+    #
+    # linalg.matmul has no transpose_a. This function used to ignore the flag and
+    # silently return the NON-transposed product; it now refuses (pinned by
+    # tests/test_attention_gemm.mojo).
+    if transpose_a:
+        raise Error(
+            "_attn_gemm_batched_metal: transpose_a is not supported (linalg"
+            " matmul has no transpose_a); use the fused transA kernel"
+        )
     if transpose_b:
         for bh in range(BH):
             var a = TileTensor(
@@ -4467,8 +4477,8 @@ def _attn_gemm_batched[
 ) raises:
     comptime if HAS_METAL:
         # All three operands share a dtype on the Metal attention path (fp32/bf16),
-        # so the rebinds are identity. transpose_a is never True here — the caller
-        # pre-transposes for dK/dV (linalg.matmul has no transpose_a).
+        # so the rebinds are identity. transpose_a is forwarded so the callee can
+        # refuse it (the Metal dK/dV fork uses _launch_headout4_transA instead).
         _attn_gemm_batched_metal[a_dt](
             a_ptr,
             rebind[ImmutKernelPtr[a_dt]](b_ptr),
@@ -4482,6 +4492,7 @@ def _attn_gemm_batched[
             transpose_b,
             BH,
             ctx,
+            transpose_a,
         )
         return
     # All BH heads of a per-head GEMM C[M,N] = op(A) · op(B) in ONE
