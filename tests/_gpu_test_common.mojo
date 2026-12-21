@@ -27,13 +27,13 @@ from max.gpu.host import DeviceContext
 from llmm.memory import heap_alloc
 
 
-def shared_gpu_ctx() raises -> DeviceContext:
+def shared_gpu_ctx() raises -> DeviceContext[]:
     var name = String("LLMM_TEST_SHARED_GPU_CTX")
     var cached = _get_global_or_null(name)
     if cached:
-        return cached.value().unsafe_bitcast[DeviceContext]()[]
+        return cached.value().unsafe_bitcast[DeviceContext[]]()[]
     var ctx = DeviceContext()
-    var hp = heap_alloc[DeviceContext](1)
+    var hp = heap_alloc[DeviceContext[]](1)
     hp.unsafe_write(ctx^)
     external_call["KGEN_CompilerRT_InsertGlobal", NoneType](
         StringSlice(name), hp.unsafe_bitcast[NoneType]()

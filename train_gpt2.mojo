@@ -692,7 +692,8 @@ def _ffmt(x: Float64, decimals: Int) -> String:
     if decimals > 0:
         var frac = String(frac_part)
         while frac.byte_length() < decimals:
-            frac = "0" + frac
+            var padded = "0" + frac
+            frac = padded^
         out += "." + frac
     return ("-" + out) if neg else out
 
@@ -1169,7 +1170,7 @@ struct Fp8State(Movable):
         AmaxState[FP8_SPEC]
     ]  # backward d_output operand (E5M2)
 
-    def __init__(out self, num_layer: Int, ctx: DeviceContext) raises:
+    def __init__(out self, num_layer: Int, ctx: DeviceContext[]) raises:
         self.qkv_input = List[AmaxState[FP8_SPEC]]()
         self.qkv_weight = List[AmaxState[FP8_SPEC]]()
         self.qkv_doutput = List[AmaxState[FP8_SPEC]]()
@@ -1535,7 +1536,7 @@ def master_dst_offset(
 
 
 struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
-    var ctx: DeviceContext
+    var ctx: DeviceContext[]
     var config: GPT2Config
 
     # Buffer objects managing physical memory lifetimes
@@ -1801,7 +1802,7 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
         checkpoint_path: String,
         rank: Int,
         zero_stage: Int,
-        ctx: DeviceContext,
+        ctx: DeviceContext[],
         cpu_coordinator_ptr: Optional[
             Pointer[CpuCoordinator, MutUntrackedOrigin]
         ] = None,
@@ -2044,7 +2045,7 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
             # Config lives in a sibling config.json, not in the safetensors
             # header itself.
             var safetensors_path = self.checkpoint_path
-            var slash_idx = safetensors_path.rfind("/")
+            var slash_idx = safetensors_path.rfind("/").or_else(-1)
             var config_dir = String(
                 safetensors_path[byte=0:slash_idx]
             ) if slash_idx >= 0 else String(".")
@@ -2677,7 +2678,7 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
                     ]
         else:
             read_and_copy[GPT2_DTYPE](model_file, temp_ptr, self.num_parameters)
-        model_file.close()
+        model_file^.close()
 
         self._z3_finalize_params(
             rebind[Pointer[Scalar[GPT2_DTYPE], MutAnyOrigin]](
@@ -7756,7 +7757,7 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
         # read; then the -untie_at step, before any payload.
         var arch_peek = open(state_path, "r")
         var st_head = read_state_header(arch_peek)
-        arch_peek.close()
+        arch_peek^.close()
         check_arch_flags(
             state_path, st_head.flags, True, expected=STATE_ARCH_FLAGS
         )
@@ -7883,7 +7884,7 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
         # so refuse a cross-optimizer resume before reading mis-sized blobs.
         var peek_file = open(state_path, "r")
         var peek_kind = read_state_header(peek_file).optimizer_kind
-        peek_file.close()
+        peek_file^.close()
         if peek_kind != self.optimizer_kind:
             raise Error(
                 "Cannot resume: checkpoint was written with optimizer_kind="
@@ -8501,7 +8502,7 @@ def _find_max_step(output_log_dir: String) raises -> Int:
 def _dataset_label(pattern: String) -> String:
     """`./data/.tinyshakespeare/tiny_shakespeare_train.bin` -> `tiny_shakespeare`.
     """
-    var slash = pattern.rfind("/")
+    var slash = pattern.rfind("/").or_else(-1)
     var name = String(pattern[byte = slash + 1 :]) if slash >= 0 else pattern
     for suffix in ["_train.bin", "_train_*.bin", "_*.bin", ".bin"]:
         if name.endswith(suffix):
@@ -8554,7 +8555,7 @@ def train[
         Pointer[CpuCoordinator, MutUntrackedOrigin]
     ](),
 ) raises:
-    var ctx: DeviceContext
+    var ctx: DeviceContext[]
     comptime if is_cpu[target]():
         ctx = DeviceContext(api="cpu")
     else:

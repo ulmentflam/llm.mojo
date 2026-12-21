@@ -92,7 +92,8 @@ def _fmt_fixed(x: Float64, decimals: Int) -> String:
     if decimals > 0:
         var frac = String(frac_part)
         while frac.byte_length() < decimals:
-            frac = "0" + frac
+            var padded = "0" + frac
+            frac = padded^
         out += "." + frac
     return ("-" + out) if neg else out
 

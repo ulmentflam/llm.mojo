@@ -78,7 +78,7 @@ def _ok(log: Log) -> String:
 def check_tensor[
     dtype: DType
 ](
-    ctx: DeviceContext,
+    ctx: DeviceContext[],
     device_ptr: MutMemPtr[dtype],
     expected_ptr: Pointer[Scalar[DType.float32], _],
     n: Int,
@@ -381,7 +381,7 @@ def run_test[
         # gradient tensors at full strength; the trajectory still catches a
         # dead or stalled gradient (loss falls 9.65 -> 3.88).
         LOSS_STEP_TOL = 0.04
-    var ctx: DeviceContext
+    var ctx: DeviceContext[]
     comptime if is_cpu[target]():
         ctx = DeviceContext(api="cpu")
     else:
@@ -512,7 +512,7 @@ def run_test[
         expected_grads_memory, state_file, model.num_parameters
     )
 
-    state_file.close()
+    state_file^.close()
     state_header.unsafe_free()
 
     var allok: Bool = True

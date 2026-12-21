@@ -4,7 +4,7 @@ from max.gpu.host import DeviceContext
 from std.sys.info import size_of
 from llmm.vendor import has_nvidia_gpu_accelerator
 from max.algorithm import sync_parallelize
-from layout.tile_layout import row_major
+from layout.layout import row_major
 
 
 from llmm.zero import (
