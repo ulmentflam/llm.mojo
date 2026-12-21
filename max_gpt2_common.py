@@ -280,8 +280,9 @@ def sample_softmax(logits: np.ndarray, coin: float) -> int:
     to 0 below ~-87.3, and GPT-2 logits at <|endoftext|> positions are -90..-222,
     so every term was 0 and the n-1 fallback fired every time), then norm and
     CDF are accumulated sequentially in float64 over the same float32 terms.
-    The final CDF equals norm exactly, so the fallback is only reachable for
-    NaN logits.
+    The final CDF equals norm exactly, so the n-1 fallback is unreachable for
+    finite logits; it is reached only for NaN, all -inf, or any +inf logit
+    (inf - inf = NaN).
     """
     x = np.asarray(logits, dtype=np.float32)
     e = np.exp(x - x.max())

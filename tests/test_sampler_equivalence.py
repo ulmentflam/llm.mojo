@@ -111,8 +111,22 @@ def test_matches_original_llmc_in_normal_range(seed: int) -> None:
     coins = coin_sweep(400)
     old = [sample_softmax_llmc_original(logits, float(c)) for c in coins]
     new = [sample_softmax_c(logits, float(c)) for c in coins]
-    mismatches = sum(a != b for a, b in zip(old, new, strict=True))
-    assert mismatches <= 4, mismatches
+    # Every mismatch must sit at a cdf boundary: the float64 scaled coin is
+    # within 1e-6 (relative) of the boundary cdf at the old or new pick.
+    x = logits.astype(np.float32)
+    cdf = np.cumsum(np.exp(x - x.max()).astype(np.float64))
+    mismatches = 0
+    for c, a, b in zip(coins, old, new, strict=True):
+        if a == b:
+            continue
+        mismatches += 1
+        target = np.float64(np.float32(c)) * cdf[-1]
+        gap = min(
+            abs(target - cdf[i]) / cdf[i] for i in (a, b, min(a, b) - 1) if i >= 0
+        )
+        assert gap < 1e-6, (float(c), a, b, float(gap))
+    # Deterministic: 1 mismatch in 1600 draws over seeds 0-3 (seed 3).
+    assert mismatches <= 1, mismatches
 
 
 def test_python_port_matches_reference_in_underflow_regime() -> None:

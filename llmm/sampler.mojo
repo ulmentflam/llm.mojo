@@ -95,4 +95,6 @@ def sample_softmax[
         cdf += Float64(exp(x - max_logit))
         if scaled_coin < cdf:
             return i
-    return n - 1  # only reachable for NaN logits
+    # Unreachable for finite logits (final cdf == norm > scaled_coin). NaN,
+    # all -inf, or any +inf logit (inf - inf = NaN) reach it.
+    return n - 1
