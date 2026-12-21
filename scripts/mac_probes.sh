@@ -40,7 +40,7 @@ export LLMM_LOG=llm
 
 # name | source | extra mojo build flags
 PROBES=(
-  "pa_mma_apple|tests/mac/pa_mma_apple.mojo|"
+  "pa_mma_apple|tests/mac/pa_mma_apple.mojo|-I ."
   "pc_reduce|tests/mac/pc_reduce.mojo|"
   "pd_tileio|tests/mac/pd_tileio.mojo|"
   "pd_tileio_masked|tests/mac/pd_tileio_masked.mojo|"
@@ -57,6 +57,13 @@ EXTRA_PROBES=(
   "t:test_hal_pipeline|tests/test_hal_pipeline.mojo|-I tests @METAL4"
   "t:test_hal_launch|tests/test_hal_launch.mojo|-I tests"
 )
+
+# CROSS mode also builds every hal kernel for real through tests/mac/hal_xc.mojo (a
+# host program that instantiates each kernel via ctx.compile_function, so cross builds of
+# it contain GPU code), once for the Metal 4 target and once for sm_120a.
+if [ "$CROSS" = 1 ]; then
+  EXTRA_PROBES+=("t:hal_xc|tests/mac/hal_xc.mojo|-I tests")
+fi
 
 # ---- helpers --------------------------------------------------------------
 
@@ -222,6 +229,11 @@ for entry in "${PROBES[@]}" ${EXTRA_PROBES[@]+"${EXTRA_PROBES[@]}"}; do
   if [ -n "${MAC_PROBES_ONLY:-}" ] && [[ "$only" != *" $base "* ]]; then continue; fi
   run_probe "$name" "$src" "$flags"
 done
+
+if [ "$CROSS" = 1 ]; then
+  CROSS_TARGET=sm_120a
+  run_probe "t:hal_xc_sm120a" "tests/mac/hal_xc.mojo" "-I tests"
+fi
 
 # ---- summary --------------------------------------------------------------
 

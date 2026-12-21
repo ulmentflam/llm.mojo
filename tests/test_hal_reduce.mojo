@@ -36,7 +36,8 @@ def has_gpu() -> Bool:
 
 
 comptime ROWS = 64
-comptime C = 200  # not a multiple of any block size: exercises ragged tails
+comptime C = 203  # 203 % W == 3: the vector loop stops 3 short, so the scalar tail
+# loop and OnlineSoftmax.update_scalar run (rows are only 4-byte aligned)
 comptime W = 4
 
 
@@ -61,7 +62,7 @@ def softmax_stats[
     var acc = SIMD[DType.float32, W](0)
     var i = R.lane() * W
     while i + W <= C:
-        var v = xr.unsafe_offset(i).unsafe_load[width=W]()
+        var v = xr.unsafe_offset(i).unsafe_load[width=W, alignment=4]()
         sm.update(v)
         acc += v
         i += R.lanes() * W
@@ -219,6 +220,70 @@ def test_fast_exp_accuracy() raises:
         var r = exp(Float64(x))
         worst = max(worst, abs(Float64(e) - r) / r)
     assert_true(worst < 2e-6, String("worst rel err ", worst))
+
+
+def _fast_exp_kernel[
+    w: Int
+](x: Pointer[Float32, MutAnyOrigin], y: Pointer[Float32, MutAnyOrigin]):
+    var i = Int(thread_idx.x) * w
+    var v = x.unsafe_offset(i).unsafe_load[width=w, alignment=4]()
+    y.unsafe_offset(i).unsafe_store[alignment=4](fast_exp[w](v))
+
+
+comptime FE_N = 512
+
+
+def _gpu_fast_exp[w: Int]() raises -> Tuple[Float64, Int]:
+    """Runs fast_exp on the device over x in [-20, 5]; returns (worst relative
+    error vs fp64 exp, number of lanes whose result differs from the host fp32
+    `exp`, i.e. proof that the ex2.approx path (not the polynomial) ran)."""
+    var ctx = shared_gpu_ctx()
+    var x_d = ctx.enqueue_create_buffer[DType.float32](FE_N)
+    var y_d = ctx.enqueue_create_buffer[DType.float32](FE_N)
+    var x_h = ctx.enqueue_create_host_buffer[DType.float32](FE_N)
+    var y_h = ctx.enqueue_create_host_buffer[DType.float32](FE_N)
+    ctx.synchronize()
+    for i in range(FE_N):
+        x_h[i] = -20.0 + 25.0 * Float32(i) / Float32(FE_N)
+    ctx.enqueue_copy(x_d, x_h)
+    var k = ctx.compile_function[_fast_exp_kernel[w]]()
+    ctx.enqueue_function(
+        k,
+        x_d.unsafe_ptr(),
+        y_d.unsafe_ptr(),
+        grid_dim=1,
+        block_dim=FE_N // w,
+    )
+    ctx.enqueue_copy(y_h, y_d)
+    ctx.synchronize()
+    var worst = Float64(0)
+    var differs = 0
+    for i in range(FE_N):
+        var r = exp(Float64(x_h[i]))
+        worst = max(worst, abs(Float64(y_h[i]) - r) / r)
+        if y_h[i] != exp(x_h[i]):
+            differs += 1
+    return (worst, differs)
+
+
+def test_gpu_fast_exp_accuracy() raises:
+    """fast_exp on the device: the `ex2.approx` path on NVIDIA, the exact exp
+    elsewhere. The host test above cannot tell the two apart."""
+    comptime if has_gpu():
+        var r1 = _gpu_fast_exp[1]()
+        var r4 = _gpu_fast_exp[4]()
+        assert_true(r1[0] < 5e-6, String("w=1 worst rel err ", r1[0]))
+        assert_true(r4[0] < 5e-6, String("w=4 worst rel err ", r4[0]))
+        comptime if has_nvidia_gpu_accelerator():
+            assert_true(
+                r1[1] > 0 and r4[1] > 0,
+                String(
+                    "ex2.approx path did not run: results identical to exp ",
+                    r1[1],
+                    " ",
+                    r4[1],
+                ),
+            )
 
 
 # --- cross-block ---------------------------------------------------------------
