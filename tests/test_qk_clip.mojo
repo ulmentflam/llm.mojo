@@ -11,6 +11,7 @@ from std.sys import has_accelerator
 from std.testing import assert_equal, assert_true, TestSuite
 
 from max.algorithm import sync_parallelize
+from llmm.vendor import CPU_CTX_TARGET
 from max.gpu.host import DeviceContext
 
 from llmm.vendor import (
@@ -633,7 +634,7 @@ def _mclip_train[
 
     def _run_rank(rank: Int) {imm}:
         try:
-            var ctx = DeviceContext(api="cpu")
+            var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
             var model = GPT2["cpu", W](
                 path,
                 rank,
@@ -782,7 +783,7 @@ def _mclip_case[W: Int](stage: Int) raises:
     var want = heap_alloc[Float32](n)
     for i in range(n):
         want[unsafe_offset=i] = unclipped[unsafe_offset=i]
-    var cctx = DeviceContext(api="cpu")
+    var cctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
     qk_clip_apply[DType.float32, "cpu"](
         rebind[MutKernelPtr[DType.float32]](want.as_unsafe_any_origin()),
         rebind[MutKernelPtr[DType.float32]](want.as_unsafe_any_origin()),
