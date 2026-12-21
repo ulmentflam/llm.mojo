@@ -18,7 +18,7 @@ from max.gpu import block_dim, block_idx, grid_dim, thread_idx
 from max.gpu import barrier
 from max.gpu.memory import AddressSpace
 from std.sys import is_defined
-from layout.tile_layout import row_major
+from layout.layout import row_major
 from layout.tile_tensor import stack_allocation as tile_stack_allocation
 
 from llmm.memory import MutKernelPtr, ImmutKernelPtr
