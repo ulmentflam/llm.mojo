@@ -6,7 +6,8 @@
 #      hal.Mma._apple_rc() assumes (qid = lane/4; row = (qid & 4) + (lane/2)%4;
 #      col = (qid & 2)*2 + (lane%2)*2).
 #   2. hal.Mma bf16 16x16x16 -> fp32 against a CPU reference (exact inputs).
-#   3. hal.Mma bounded + transpose_b (tail rows/cols/K) against the reference.
+#   3. hal.Mma bounded + transpose_b (tail rows/cols/K) against the reference; A and B
+#      are NaN outside the valid region on the device, so a missing K load mask fails.
 # Output: probe=pa_mma_apple status=pass|fail detail=...
 from layout import TileTensor
 from layout.layout import row_major
@@ -14,6 +15,7 @@ from llmm.hal.mma import Mma
 from max.gpu import lane_id
 from max.gpu.compute.arch.mma_apple import apple_mma_load_8x8
 from max.gpu.host import DeviceContext
+from std.math import nan
 from std.memory import Pointer
 
 comptime M = 16
@@ -77,10 +79,33 @@ def _check_mma[
     var b_hb = ctx.enqueue_create_host_buffer[DType.bfloat16](K * N)
     var c_h = ctx.enqueue_create_host_buffer[DType.float32](M * N)
     ctx.synchronize()
-    for i in range(M * K):
-        a_hb[i] = a_h[unsafe_offset=i]
-    for i in range(K * N):
-        b_hb[i] = b_h[unsafe_offset=i]
+    # Outside the valid region the device copies of A and B are NaN (the host
+    # reference below never reads them): a missing K-mask on either operand turns
+    # every valid output of that row/column into NaN. (Row masks of A and column
+    # masks of B only touch output cells the store mask drops, so those are
+    # covered by the sentinel check, not by NaN.)
+    var nan_v = BFloat16(nan[DType.float32]())
+    for i in range(M):
+        for kk in range(K):
+            var v = a_h[unsafe_offset=i * K + kk]
+            comptime if bounded:
+                if i >= VR or kk >= VK:
+                    v = nan_v
+            a_hb[i * K + kk] = v
+    for kk in range(K):
+        for j in range(N):
+            comptime if tb:
+                var v = b_h[unsafe_offset=j * K + kk]
+                comptime if bounded:
+                    if j >= VC or kk >= VK:
+                        v = nan_v
+                b_hb[j * K + kk] = v
+            else:
+                var v = b_h[unsafe_offset=kk * N + j]
+                comptime if bounded:
+                    if j >= VC or kk >= VK:
+                        v = nan_v
+                b_hb[kk * N + j] = v
     for i in range(M * N):
         c_h[i] = Float32(-777.0)
     ctx.enqueue_copy(a_d, a_hb)

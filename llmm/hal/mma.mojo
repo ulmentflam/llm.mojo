@@ -467,7 +467,7 @@ struct Mma[
             # flag only; when `d` lives in device memory the stores above would
             # not be ordered for the other lanes' reads below. A fence first (AIR
             # flags 3 = device|threadgroup memory) covers both address spaces.
-            fence[Ordering.acquire_release]()
+            fence[Ordering.sequential]()
             barrier()
             var lane = Int(lane_id())
             var n = Self.TM * Self.TN
@@ -482,7 +482,7 @@ struct Mma[
                         )
                     )
                 i += Device.WARP
-            fence[Ordering.acquire_release]()
+            fence[Ordering.sequential]()
             barrier()
         else:
             var tmp = acc.copy()

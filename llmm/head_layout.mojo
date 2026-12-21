@@ -1,5 +1,4 @@
 from std.algorithm import vectorize
-from max.gpu.memory import CacheOperation, load as gpu_cache_load
 from llmm.memory import ImmutKernelPtr, MutKernelPtr
 
 
@@ -131,54 +130,20 @@ def layout_copy[
     dtype: DType,
     width: Int,
     backward: Bool,
-    streaming: Bool = False,
 ](
     dst_ptr: MutKernelPtr[dtype],
     src_ptr: ImmutKernelPtr[dtype],
     dst_flat_index: Int,
     src_flat_index: Int,
 ) -> None:
-    # `streaming` (item 4 experiment): llm.c's permute/unpermute use
-    # __ldcs/__stcs ("this data is touched exactly once, don't pollute the
-    # cache") on every load/store — this is a genuinely single-touch
-    # permutation, so the streaming hint is a legitimate match. Mojo exposes
-    # the load side via max.gpu.memory's `load[cache_policy=STREAMING]` and
-    # the store side via UnsafePointer.store's `non_temporal=True` (maps to
-    # `st.global.cs`). Both are only honored at >= 4-byte transactions (see
-    # std/gpu/memory/memory.mojo's `_load_impl` width floor), so this is only
-    # meaningful at width >= 2 for bf16 — at width=1 (2B) the load silently
-    # falls back to a plain load, which is why width and streaming are
-    # swept together, not compared at width=1.
     comptime if backward:
-        comptime if streaming:
-            (dst_ptr.unsafe_offset(src_flat_index)).unsafe_store[
-                width=width, non_temporal=True
-            ](
-                gpu_cache_load[
-                    width=width, cache_policy=CacheOperation.STREAMING
-                ](src_ptr.unsafe_offset(dst_flat_index))
-            )
-        else:
-            (dst_ptr.unsafe_offset(src_flat_index)).unsafe_store(
-                (src_ptr.unsafe_offset(dst_flat_index)).unsafe_load[
-                    width=width
-                ]()
-            )
+        (dst_ptr.unsafe_offset(src_flat_index)).unsafe_store(
+            (src_ptr.unsafe_offset(dst_flat_index)).unsafe_load[width=width]()
+        )
     else:
-        comptime if streaming:
-            (dst_ptr.unsafe_offset(dst_flat_index)).unsafe_store[
-                width=width, non_temporal=True
-            ](
-                gpu_cache_load[
-                    width=width, cache_policy=CacheOperation.STREAMING
-                ](src_ptr.unsafe_offset(src_flat_index))
-            )
-        else:
-            (dst_ptr.unsafe_offset(dst_flat_index)).unsafe_store(
-                (src_ptr.unsafe_offset(src_flat_index)).unsafe_load[
-                    width=width
-                ]()
-            )
+        (dst_ptr.unsafe_offset(dst_flat_index)).unsafe_store(
+            (src_ptr.unsafe_offset(src_flat_index)).unsafe_load[width=width]()
+        )
 
 
 @always_inline

@@ -4,6 +4,10 @@ from std.sys import is_defined
 from std.ffi import external_call
 from std.time import global_perf_counter_ns
 from max.algorithm import sync_parallelize
+from max.gpu import block_idx, thread_idx
+from max.gpu.host import DeviceBuffer, DeviceContext
+from structured_kernels.trace_buf import GmemTrace, NullTrace, TraceBuf
+from llmm.hal.trace import KernelTrace, TRACE_GPU as GPU_TRACE_ON, trace_event
 from llmm.memory import heap_alloc
 
 
@@ -173,12 +177,6 @@ struct TraceProfiler(Movable):
         self.has_t0 = False
         self.t0_ns = 0
 
-    # Build a tracer from an environment variable holding the output path. An
-    # unset/empty variable yields a disabled tracer.
-    @staticmethod
-    def from_env(name: String = "LLMM_PROFILE_TRACE") -> Self:
-        return Self(getenv(name))
-
     def _append(mut self, frag: String):
         if self.n_events > 0:
             self.body += ","
@@ -271,3 +269,100 @@ struct TraceProfiler(Movable):
             + self.path
             + " (open in https://ui.perfetto.dev)"
         )
+
+
+# ===----------------------------------------------------------------------=== #
+# Per-kernel GPU tracing
+# ===----------------------------------------------------------------------=== #
+#
+# (KernelTrace / trace_event / the globaltimer read live in llmm/hal/trace.mojo.)
+# A kernel that wants device-side timing takes one extra argument,
+# `trace: KernelTrace`, and brackets its body with `gpu_trace_begin(trace)` /
+# `gpu_trace_end(trace)`. Without `-D LLMM_TRACE_GPU=1`, `KernelTrace` is
+# `NullTrace`: zero-sized (no kernel-ABI bytes) and its calls sit under a
+# `comptime if`, so the PTX is byte-identical to the kernel without the
+# argument (proved in docs/ai/structured_kernels_cleanup.md with a PTX diff).
+# With the define, `GmemTrace` points at a device buffer of two UInt64 slots
+# per block holding the begin and end `globaltimer` (NVIDIA only; Metal has no
+# timer, so there `KernelTrace` stays `NullTrace` and the host side is a no-op).
+#
+# Host side: build a `GpuKernelTrace` per launch, pass `.kernel_arg()` to the
+# kernel, then `.emit(...)` after the launch to append one Perfetto "X" event
+# per block to a `TraceProfiler` (lane pid=1, tid=block). `globaltimer` and the
+# host `global_perf_counter_ns` are different clocks, so the GPU lane is
+# rebased to its own first event rather than aligned with the CPU lanes.
+
+comptime GPU_TRACE_SLOTS_PER_BLOCK = 2
+
+
+@always_inline
+def gpu_trace_begin[TraceBufT: TraceBuf](trace: TraceBufT):
+    """Stamp this block's begin time (thread 0 of each block)."""
+    comptime if GPU_TRACE_ON:
+        if thread_idx.x == 0:
+            trace_event(trace, Int(block_idx.x) * GPU_TRACE_SLOTS_PER_BLOCK)
+
+
+@always_inline
+def gpu_trace_end[TraceBufT: TraceBuf](trace: TraceBufT):
+    """Stamp this block's end time (thread 0 of each block)."""
+    comptime if GPU_TRACE_ON:
+        if thread_idx.x == 0:
+            trace_event(trace, Int(block_idx.x) * GPU_TRACE_SLOTS_PER_BLOCK + 1)
+
+
+struct GpuKernelTrace(Movable):
+    """Host owner of one launch's trace slots. Allocates nothing unless built
+    with `-D LLMM_TRACE_GPU=1`."""
+
+    var num_blocks: Int
+    var buf: Optional[DeviceBuffer[DType.uint64]]
+
+    def __init__(out self, ctx: DeviceContext, num_blocks: Int) raises:
+        self.num_blocks = num_blocks
+        self.buf = None
+        comptime if GPU_TRACE_ON:
+            var b = ctx.enqueue_create_buffer[DType.uint64](
+                num_blocks * GPU_TRACE_SLOTS_PER_BLOCK
+            )
+            ctx.enqueue_memset(b, UInt64(0))
+            self.buf = b^
+
+    def kernel_arg(self) -> KernelTrace:
+        comptime if GPU_TRACE_ON:
+            return GmemTrace(
+                rebind[Pointer[UInt64, MutUntrackedOrigin]](
+                    self.buf.value().unsafe_ptr()
+                )
+            )
+        else:
+            return NullTrace()
+
+    def emit(
+        self,
+        ctx: DeviceContext,
+        mut prof: TraceProfiler,
+        name: String,
+        pid: Int = 1,
+    ) raises -> Int:
+        """Synchronise, read the slots back and append one event per block that
+        recorded both stamps. Returns the number of events (0 when off)."""
+        comptime if not GPU_TRACE_ON:
+            return 0
+        else:
+            ctx.synchronize()
+            var n = self.num_blocks * GPU_TRACE_SLOTS_PER_BLOCK
+            var host = ctx.enqueue_create_host_buffer[DType.uint64](n)
+            ctx.enqueue_copy(host, self.buf.value())
+            ctx.synchronize()
+            var emitted = 0
+            if prof.enabled:
+                prof.process_name(pid, "GPU kernels (globaltimer)")
+            for blk in range(self.num_blocks):
+                var t0 = host[blk * GPU_TRACE_SLOTS_PER_BLOCK]
+                var t1 = host[blk * GPU_TRACE_SLOTS_PER_BLOCK + 1]
+                if t0 == 0 or t1 < t0:
+                    continue
+                prof.complete(name, "gpu", t0, t1, pid=pid, tid=blk)
+                emitted += 1
+            return emitted

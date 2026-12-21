@@ -406,7 +406,7 @@ def _add_inplace_gpu[
     dtype: DType
 ](
     dst: Pointer[Scalar[dtype], MutAnyOrigin],
-    src: Pointer[Scalar[dtype], ImmutAnyOrigin],
+    src: Pointer[Scalar[dtype], ImmAnyOrigin],
     size_arg: Int64,
 ) -> None:
     """Accumulate `src` into `dst` elementwise in fp32 (bf16-safe)."""
@@ -788,18 +788,6 @@ struct ZeroContext[
             self.signal_buffer.unsafe_ptr()
         )
 
-    def get_rank_sigs_any(
-        self,
-    ) -> Array[Pointer[Signal, MutAnyOrigin], MAX_GPUS]:
-        var rank_sigs_any = Array[Pointer[Signal, MutAnyOrigin], MAX_GPUS](
-            uninitialized=True
-        )
-        for i in range(MAX_GPUS):
-            rank_sigs_any[i] = (
-                self.signal_ptr().unsafe_offset(i)
-            ).as_unsafe_any_origin()
-        return rank_sigs_any^
-
     def allreduce[
         dtype: DType
     ](self, ptr: Pointer[Scalar[dtype], MutAnyOrigin], size: Int,) raises:
@@ -873,7 +861,7 @@ struct ZeroContext[
                         self.ctx.enqueue_function(
                             compiled_add,
                             my_slice,
-                            rebind[Pointer[Scalar[dtype], ImmutAnyOrigin]](
+                            rebind[Pointer[Scalar[dtype], ImmAnyOrigin]](
                                 scr.as_unsafe_any_origin()
                             ),
                             Int64(shard),
@@ -967,7 +955,7 @@ struct ZeroContext[
                     # Own slice seeds the accumulator (same-device copy).
                     self.ctx.enqueue_copy(
                         dst_ptr=output_ptr,
-                        src_ptr=rebind[Pointer[Scalar[dtype], ImmutAnyOrigin]](
+                        src_ptr=rebind[Pointer[Scalar[dtype], ImmAnyOrigin]](
                             (
                                 input_ptr.unsafe_offset(self.rank * shard)
                             ).as_unsafe_any_origin()
@@ -1006,7 +994,7 @@ struct ZeroContext[
                         self.ctx.enqueue_function(
                             compiled_add,
                             output_ptr,
-                            rebind[Pointer[Scalar[dtype], ImmutAnyOrigin]](
+                            rebind[Pointer[Scalar[dtype], ImmAnyOrigin]](
                                 scr.as_unsafe_any_origin()
                             ),
                             Int64(shard),
@@ -1100,7 +1088,7 @@ struct ZeroContext[
                         self.ctx.enqueue_function(
                             compiled_add,
                             my_slice,
-                            rebind[Pointer[Scalar[dtype], ImmutAnyOrigin]](
+                            rebind[Pointer[Scalar[dtype], ImmAnyOrigin]](
                                 scr.as_unsafe_any_origin()
                             ),
                             Int64(shard),
@@ -1284,7 +1272,7 @@ struct ZeroContext[
             # Seed accumulator with my own pool slice (same-device copy).
             self.ctx.enqueue_copy(
                 dst_ptr=acc,
-                src_ptr=rebind[Pointer[Scalar[dtype], ImmutAnyOrigin]](
+                src_ptr=rebind[Pointer[Scalar[dtype], ImmAnyOrigin]](
                     (pool_ptr.unsafe_offset(my_pool_off)).as_unsafe_any_origin()
                 ),
                 size=seg,
@@ -1310,7 +1298,7 @@ struct ZeroContext[
                 self.ctx.enqueue_function(
                     compiled_add,
                     acc,
-                    rebind[Pointer[Scalar[dtype], ImmutAnyOrigin]](
+                    rebind[Pointer[Scalar[dtype], ImmAnyOrigin]](
                         stg.as_unsafe_any_origin()
                     ),
                     Int64(seg),
@@ -1321,7 +1309,7 @@ struct ZeroContext[
             self.ctx.enqueue_function(
                 compiled_add,
                 shard_ptr.unsafe_offset((f0 - lo)),
-                rebind[Pointer[Scalar[dtype], ImmutAnyOrigin]](
+                rebind[Pointer[Scalar[dtype], ImmAnyOrigin]](
                     acc.as_unsafe_any_origin()
                 ),
                 Int64(seg),
@@ -1531,7 +1519,7 @@ struct ZeroContext[
                                 self.ctx.enqueue_copy(
                                     dst_ptr=d,
                                     src_ptr=rebind[
-                                        Pointer[Scalar[dtype], ImmutAnyOrigin]
+                                        Pointer[Scalar[dtype], ImmAnyOrigin]
                                     ](
                                         (
                                             shard_base.unsafe_offset(
@@ -1580,7 +1568,7 @@ struct ZeroContext[
                         continue  # in-place: identity
                     self.ctx.enqueue_copy(
                         dst_ptr=dst_base.unsafe_offset(dst_offsets[i]),
-                        src_ptr=rebind[Pointer[Scalar[dtype], ImmutAnyOrigin]](
+                        src_ptr=rebind[Pointer[Scalar[dtype], ImmAnyOrigin]](
                             (
                                 shard_base.unsafe_offset(flat_starts[i])
                             ).as_unsafe_any_origin()
@@ -1644,18 +1632,6 @@ struct ShardedParameter[
                     Self.dtype
                 ](1)
 
-    @always_inline
-    def load_to_gpu(self, ctx: DeviceContext) raises -> None:
-        comptime if Self.offload and not is_cpu[Self.target]():
-            self.sharded_buffer.enqueue_copy_from(self.host_sharded_buffer)
-            ctx.synchronize()
-
-    @always_inline
-    def offload_to_cpu(self, ctx: DeviceContext) raises -> None:
-        comptime if Self.offload and not is_cpu[Self.target]():
-            self.sharded_buffer.enqueue_copy_to(self.host_sharded_buffer)
-            ctx.synchronize()
-
     def gather[
         in_layout: TensorLayout, out_layout: TensorLayout
     ](
@@ -1709,9 +1685,9 @@ struct ShardedParameter[
                 var dest_ptr = rebind[
                     Pointer[Scalar[Self.dtype], MutAnyOrigin]
                 ](full_buffer.unsafe_ptr().as_unsafe_any_origin())
-                var src_ptr = rebind[
-                    Pointer[Scalar[Self.dtype], ImmutAnyOrigin]
-                ](all_sharded_buffers[0].as_unsafe_any_origin())
+                var src_ptr = rebind[Pointer[Scalar[Self.dtype], ImmAnyOrigin]](
+                    all_sharded_buffers[0].as_unsafe_any_origin()
+                )
                 zero_ctx.ctx.enqueue_copy(
                     dst_ptr=dest_ptr,
                     src_ptr=src_ptr,
@@ -1722,7 +1698,7 @@ struct ShardedParameter[
                 # Same CUDA P2P requirement — raises on non-NVIDIA for N_GPUS>=2.
                 comptime if has_nvidia_gpu_accelerator():
                     var input_tensors = Array[
-                        TileTensor[Self.dtype, in_layout, ImmutAnyOrigin],
+                        TileTensor[Self.dtype, in_layout, ImmAnyOrigin],
                         Self.N_GPUS,
                     ](uninitialized=True)
 
@@ -1749,9 +1725,9 @@ struct ShardedParameter[
 
                     for i in range(Self.N_GPUS):
                         input_tensors[i] = TileTensor(
-                            Span[Scalar[Self.dtype], ImmutAnyOrigin](
+                            Span[Scalar[Self.dtype], ImmAnyOrigin](
                                 unsafe_ptr=rebind[
-                                    Pointer[Scalar[Self.dtype], ImmutAnyOrigin]
+                                    Pointer[Scalar[Self.dtype], ImmAnyOrigin]
                                 ](
                                     all_sharded_buffers[
                                         i
@@ -1774,7 +1750,7 @@ struct ShardedParameter[
                         Self.dtype,
                         Self.N_GPUS,
                         in_layout,
-                        ImmutAnyOrigin,
+                        ImmAnyOrigin,
                         out_layout,
                         MutAnyOrigin,
                     ](

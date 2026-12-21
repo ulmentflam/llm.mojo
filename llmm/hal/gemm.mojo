@@ -66,11 +66,12 @@ def _pad[in_type: DType]() -> Int:
 
 
 @always_inline
-def _pad_a[in_type: DType, transpose_a: Bool]() -> Int:
-    """A tile padding: on for the row-major [BM, BK] form, off for the
-    transposed form (B1/C2 measurements: padding the transposed A or the
-    non-transposed B slowed P.V and dK/dV 7-17% on GB10)."""
-    return 0 if transpose_a else _pad[in_type]()
+def _pad_a[in_type: DType, transpose_a: Bool, transpose_b: Bool]() -> Int:
+    """A tile padding. Measured on GB10 (bench_attn_gemm.mojo, hal/cuBLAS): it
+    helps the NT form (QK^T: bf16 1.13 -> 0.98) and hurts NN and TN (P.V
+    0.995 -> 1.2-1.3), so it is on only for A non-transposed with B
+    transposed."""
+    return _pad[in_type]() if (transpose_b and not transpose_a) else 0
 
 
 @always_inline
@@ -94,9 +95,11 @@ def _b_slot[in_type: DType, BN: Int, BK: Int]() -> Int:
 def gemm_ring_bytes[
     in_type: DType, BM: Int, BN: Int, BK: Int, STAGES: Int
 ]() -> Int:
-    """Shared-memory bytes of the A/B stage ring (STAGES < 1 counts as 1)."""
+    """Shared-memory bytes of the A/B stage ring (one stage off NVIDIA)."""
+    # Only NVIDIA runs a ring deeper than one stage (no async copy elsewhere).
+    comptime ring = STAGES if (is_nvidia_gpu() and STAGES >= 2) else 1
     return (
-        max(STAGES, 1)
+        ring
         * (_a_slot[in_type, BM, BK]() + _b_slot[in_type, BN, BK]())
         * size_of[in_type]()
     )
@@ -203,7 +206,7 @@ def _issue[
     comptime BC = BK if transpose_b else BN
     var tid = Int(thread_idx.x)
     var k0 = kb * BK
-    comptime PADA = _pad_a[in_type, transpose_a]()
+    comptime PADA = _pad_a[in_type, transpose_a, transpose_b]()
     comptime PADB = _pad_b[in_type, transpose_b]()
     comptime ASLOT = _a_slot[in_type, BM, BK]()
     comptime BSLOT = _b_slot[in_type, BN, BK]()
@@ -293,7 +296,7 @@ def _warp_mma[
 ):
     comptime WM = 16 * NUM_M
     comptime WN = 16 * NUM_N
-    comptime PADA = _pad_a[in_type, transpose_a]()
+    comptime PADA = _pad_a[in_type, transpose_a, transpose_b]()
     comptime PADB = _pad_b[in_type, transpose_b]()
     comptime ASLOT = _a_slot[in_type, BM, BK]()
     comptime BSLOT = _b_slot[in_type, BN, BK]()
