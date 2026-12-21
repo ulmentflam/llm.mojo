@@ -37,6 +37,7 @@ WORLD_SIZE ?= 1
 INFER_MOJO_SRC := infer_gpt2.mojo
 INFER_BIN := build/infer_gpt2
 INFER_BIN_BF16 := build/infer_gpt2_bf16
+INFER_BIN_NOTF32 := build/infer_gpt2_notf32
 INFER_BIN_FP8 := build/infer_gpt2_fp8
 
 # Profiling: a single forward/backward/update step on synthetic data, built as
@@ -134,12 +135,19 @@ HAVE_NVCC := $(shell command -v nvcc 2>/dev/null)
 # Detect Apple Silicon so make benchmark auto-selects the Metal path.
 IS_DARWIN := $(shell uname -s 2>/dev/null)
 IS_APPLE_SILICON := $(shell [ "$$(uname -s)" = "Darwin" ] && [ "$$(uname -m)" = "arm64" ] && echo 1 || echo 0)
-# 1 when this host has an NVIDIA GPU that answers nvidia-smi. Mojo resolves
-# has_nvidia_gpu_accelerator(), and with it llmm/vendor.mojo's HAS_CUBLAS,
-# from the build host, so cuBLAS-only code compiles only where this is 1. A
-# driver that hangs counts as no GPU: the 2s timeout keeps a wedged
-# nvidia-smi from stalling every make invocation.
-HAS_NVIDIA_GPU := $(shell command -v nvidia-smi >/dev/null 2>&1 && timeout 2 nvidia-smi >/dev/null 2>&1 && echo 1 || echo 0)
+# 1 when this host has an NVIDIA GPU. Mojo resolves has_nvidia_gpu_accelerator(),
+# and with it llmm/vendor.mojo's HAS_CUBLAS, from the build host, so cuBLAS-only
+# code compiles only where this is 1. Detection must not depend on a responsive
+# bare nvidia-smi: under GPU load `timeout 2 nvidia-smi` timed out and
+# compile-rest silently skipped the NVIDIA-only builds while `make check` went
+# green. So a populated /proc/driver/nvidia/gpus (driver bound to a GPU, no
+# userspace call) counts as a GPU, else `nvidia-smi -L` (enumeration only) with
+# a 30s timeout. A GPU that is present but slow is therefore still built for,
+# and a real failure is loud instead of a skip.
+HAS_NVIDIA_GPU := $(shell \
+  if [ -n "$$(ls /proc/driver/nvidia/gpus 2>/dev/null)" ]; then echo 1; \
+  elif command -v nvidia-smi >/dev/null 2>&1 && timeout 30 nvidia-smi -L 2>/dev/null | grep -q '^GPU '; then echo 1; \
+  else echo 0; fi)
 
 SHELL := /bin/bash
 
@@ -179,7 +187,7 @@ $(PIXI_STAMP):
         build-profile build-profile-bf16 build-profile-fp8 build-profile-fp8-static build-profile-fp4 profile profile-trace profile-cpu profile-threads-cpu profile-ncu \
         profile-nsys profile-nsys-cpu profile-fp32-ncu profile-fp32-nsys \
         profile-metal \
-        build-infer build-infer-bf16 build-infer-fp8 build-infer-untied infer-untied verify-untied-dump infer-max-graph infer-max-eager data-hellaswag eval eval-cpu benchmark-eval \
+        build-infer build-infer-bf16 build-infer-notf32 build-infer-fp8 build-infer-untied infer-untied verify-untied-dump infer-max-graph infer-max-eager data-hellaswag eval eval-cpu benchmark-eval \
         verify-fp8-grads verify-fp8-static-grads calibrate-fp8-scales \
         build-llmc build-llmc-cpu build-llmc-gpu benchmark benchmark-cpu benchmark-gpu benchmark-metal benchmark-zero \
         figure-blindness figure-breakeven figures-wte benchmark-vocab-tiles \
@@ -259,6 +267,7 @@ help:
 	@echo "Inference & eval:"
 	@echo "  build-infer      Compile infer_gpt2.mojo to build/infer_gpt2 (fp32/CPU-capable)"
 	@echo "  build-infer-bf16 Compile the bf16 (-D LLMM_BF16) inference binary, build/infer_gpt2_bf16"
+	@echo "  build-infer-notf32 Compile the strict-fp32 (-D LLMM_NO_TF32) inference binary, build/infer_gpt2_notf32 (15-token HF pin in the generation smoke test)"
 	@echo "  build-infer-fp8  Compile the fp8 (-D LLMM_PRECISION=fp8) inference binary, build/infer_gpt2_fp8"
 	@echo "  infer-max-graph  GPT-2 generation on MAX's graph API (infer_gpt2_max_graph.py;"
 	@echo "                   ARGS=\"--device gpu -n 128 --prompt ...\" pass-through)"
@@ -431,7 +440,8 @@ check: lint build-mojo build build-profile compile-rest
 COMPILE_ONLY_MOJO := bench_collectives.mojo bench_gemm.mojo \
                      bench_gemm_vocab_tiles.mojo dump_grads_gpt2.mojo \
                      infer_gpt2.mojo test_gpt2.mojo \
-                     bench_attn_gemm.mojo bench_attn_portable.mojo
+                     bench_attn_gemm.mojo bench_attn_portable.mojo \
+                     bench_rowwise.mojo bench_norm_muon.mojo
 # NVIDIA-only: bench_attn_flash forces BR=BC=64 flash tiles whose SMEM assert
 # fails on Metal (the trainer never routes flash there), and bench_hal_vs_cublas
 # uses sm_80+ mma shapes and cuBLASLt. Both build for the native NVIDIA target.
@@ -621,6 +631,12 @@ build-infer: $(INFER_BIN)
 $(INFER_BIN): $(INFER_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES)
 	@mkdir -p build
 	$(PIXI) run mojo build -D WORLD_SIZE=$(WORLD_SIZE) $(MOJO_INCLUDES) $(MOJO_LINK_FLAGS) $(MOJO_DEFINES) -o $(INFER_BIN) $(INFER_MOJO_SRC)
+
+build-infer-notf32: $(INFER_BIN_NOTF32)
+
+$(INFER_BIN_NOTF32): $(INFER_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES)
+	@mkdir -p build
+	$(PIXI) run mojo build -D WORLD_SIZE=$(WORLD_SIZE) -D LLMM_NO_TF32=1 $(MOJO_INCLUDES) $(MOJO_LINK_FLAGS) $(MOJO_DEFINES) -o $(INFER_BIN_NOTF32) $(INFER_MOJO_SRC)
 
 build-infer-bf16: $(INFER_BIN_BF16)
 
