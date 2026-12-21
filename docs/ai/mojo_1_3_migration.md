@@ -1,0 +1,400 @@
+# Mojo 1.3.0 / MAX 26.8 migration: what broke, what we adopted, what we verified
+
+A technical log of the December 2026 campaign that moved `llm.mojo` from
+Mojo 1.2.0 / MAX 26.7 to **Mojo 1.3.0 / MAX 26.8** (both released 2026-12-17).
+It is the companion to [`mojo_1_0_migration.md`](mojo_1_0_migration.md) (the
+1.0 break list) and to the plan, [`mojo_1_3_migration_plan.md`](mojo_1_3_migration_plan.md),
+which was written before the work and carries dated corrections where it turned
+out wrong. The structured-kernel (`llmm/hal/`) follow-up is design-only so far:
+[`structured_kernels_hal_design.md`](structured_kernels_hal_design.md).
+
+**Validation gates:** "passes" below means the Makefile gate printed its
+`result ... status=pass` / `tests result=pass` line under `LLMM_LOG=llm`, run
+from a worktree whose binary mtime was checked against the source. Baseline
+numbers are from a read-only Mojo 1.2 worktree (`main` at `c1f83d3`) run in the
+same session; every 1.2-vs-1.3 comparison in this document is against that
+worktree, not against numbers recalled from older docs.
+
+**Scope:** this is a pure toolchain migration. No kernel was rewritten for
+performance and no behaviour was meant to change. Where behaviour did change
+(or nearly did), it is listed under "Bugs found by verification".
+
+---
+
+## 1. What changed in Mojo 1.3 / MAX 26.8 and the idiom we adopted
+
+The first `make check` on 1.3 failed `typecheck` (38 pyrefly errors from the MAX
+Python reorganisation); once fixed, `mojo precompile llmm` reported about 250
+errors in 29 of 40 package files before the compiler stopped. The plan has the
+first-pass error table. This section is the end state: one entry per change that
+hit us, with the pattern the tree now uses.
+
+### 1.1 Closures: capture lists replace `capturing` and `@__parameter`
+
+`capturing` is gone, as are `@__parameter` / `@__copy_capture`. A closure now
+declares a capture list after its signature (after `raises`, before `->`), and
+is passed to `sync_parallelize` as a runtime value.
+
+```mojo
+def _worker(w: Int) {imm}:               # was: @__parameter def _worker(w: Int):
+    ...
+sync_parallelize(_worker, n)             # closure is a value
+traced_parallelize["label"](_worker, n)  # was traced_parallelize["label", _worker](n)
+```
+
+Forms: `{imm}`, `{var}`, `{var x, y}`, `{mut x}`, `{var^}`. `read` was removed
+(use `imm`). We default to `{imm}`: the old capture was by reference, so an
+immutable-reference capture reads the same values, and a write to a captured
+variable fails to compile instead of silently landing in a copy (`{var}` would
+allow that silent write). Writes through a captured pointer (`p[i] = v`) are
+fine under `{imm}` and are how every parallel worker here stores results.
+`llmm/profiler.mojo` `traced_parallelize` now takes the worker as a runtime
+argument. 64 `{imm}` sites after the sweep; no `{var}`, `{mut}`, `{var^}` or
+`{read}` anywhere in the tree (V1 grepped).
+
+### 1.2 `DeviceContext` is parametric on a `CompilationTarget`
+
+MAX 26.8's `DeviceContext` carries its target, and each target is a distinct
+type. `DeviceContext[]` is the *accelerator* type, so a CPU context cannot be
+stored in one. Gen 1 wrote `DeviceContext[]` wherever a context was stored, and
+`make verify-cpu` aborted with "DeviceContext with target nvptx64-nvidia-cuda
+cannot be created with api 'cpu'". Idiom (`llmm/vendor.mojo`, commit `b9659af`):
+
+```mojo
+from llmm.vendor import CPU_CTX_TARGET, GPU_CTX_TARGET
+struct Holder[target: StaticString, CT: CompilationTarget]:
+    var ctx: DeviceContext[Self.CT]        # stored => parametric on CT
+def use_ctx(ctx: DeviceContext) raises: ...  # argument => stays generic
+Holder["cpu", CPU_CTX_TARGET](DeviceContext[CPU_CTX_TARGET](api="cpu"))
+```
+
+Anything that *stores* a context (field, `List`, `Optional`, global, return
+type) takes a `CT` parameter. In the trainer `GPT2` is now
+`GPT2[target, CT, WORLD_SIZE=1, recompute=False]` (callers write
+`GPT2["cpu", _, 1]`; CT is inferred from the context argument) and
+`ZeroContext[target, N=1, CT=GPU_CTX_TARGET]`. `train()` splits into
+`train -> _train[target, CT, WS]` so each branch of the former runtime
+CPU-vs-GPU switch instantiates its own typed path. `tests/_gpu_test_common.mojo`
+is GPU-only, so `DeviceContext[]` is right there (it must bind
+`DeviceContext[]` explicitly: `DeviceContext[_] is not concrete` blocked every
+GPU test, `9077231`).
+
+Related: `linalg.matmul` now infers its target from the context *type*
+(`ctx: Optional[DeviceContext[target]]`); the `target=` parameter and the
+`max.gpu.host._nvidia_cuda` module are gone (`from max.gpu.host import CUDA`).
+Our own kernels still branch on the `target` string, so a CPU string paired
+with a GPU-typed context would silently split devices. That is bug R2 below,
+now a compile-time guard.
+
+### 1.3 `Pointer` is non-nullable: `unsafe_dangling()` placeholders
+
+`Pointer(unsafe_from_address=0)` aborts at run time on CPU, and at compile time
+when evaluated in a comptime context (default argument values in
+`attention_bwd` / `qk_norm` made `train_gpt2` die during instantiation at
+`head_layout.mojo:109`, `e49d931`). Every one of the placeholder sites is an
+operand a comptime variant never touches. `null_mut_ptr` / `null_immut_ptr`
+(`llmm/head_layout.mojo`) and the ~35 sites in `train_gpt2.mojo` now return
+`Ptr.unsafe_dangling()`.
+
+**Stdlib caveat, and why we still use it.** The 1.3 doc for `unsafe_dangling`
+says the address "may potentially be that of a valid pointer, which means this
+must not be used as a 'not yet initialized' sentinel value." Some of our
+placeholders *are* compared by equality (`targets == NULL_INT32_PTR`,
+`params_memory == NULL_DTYPE_PTR`). V2 probed what the toolchain actually does:
+`unsafe_dangling()` is `align_of[T]` (f32/i32 = 4, bf16 = 2, int8/fp8 = 1),
+identical across calls, comptime vs runtime, origins, and host vs inside a GPU
+kernel. No real allocation can equal it (`vm.mmap_min_addr = 32768`; CUDA device
+VAs start near 13.9 GB; zero-size host buffers return real malloc addresses and
+zero-size device buffers return -1), and every equality is same-typed (the
+pointer `__eq__` requires equal `T`). So the equality use is safe on this
+toolchain, exercised at run time (every 74-step run prints `sample step=74`,
+which goes through the targets-absent branch), and **not guaranteed by the
+docs**. Converting those sentinels to `Optional` is an open follow-up (section 7).
+The one place an `Int`-zero test meets a dangling-initialised field is
+`kv_cache.att_probs_addr = Int(self.acts.att_probs)`; it is always re-pointed
+into `acts_memory` first, so latent only.
+
+### 1.4 `FileHandle` ownership
+
+`FileHandle` is no longer implicitly copyable and `close()` consumes it
+(`f^.close()`); a `mut FileHandle` argument cannot be consumed. The
+`allocate_parameters` path takes the model handle as `var` and closes it at the
+end of the call (`36a971c`); profiler, checkpointing (13 sites), safetensors,
+tokenizer and the tests use `f^.close()`. V1 verified each site closes once at
+the same point as before: `FileHandle.__deinit__` closes ignoring errors, so a
+raise still closes through the destructor, same as 1.2.
+
+### 1.5 `String.find` / `rfind` return `Optional[Int]`
+
+`s.find(x) == -1` would now be always false. The three `rfind` call sites
+(`infer_gpt2.mojo`, two in `train_gpt2.mojo`) use `.or_else(-1)`, reproducing
+the 1.2 sentinel exactly. Grep found no other `find`/`index`, no `== -1` on an
+Optional, no `splitlines`, no negative integral powers, no `SIMD.ne`, and
+`ord('"')` is a single codepoint.
+
+Not silent after all (measured, not assumed, on 1.2 and 1.3): `SIMD.cast`
+results for integer narrowing and in-range fp8 are identical, and scalar float
+`!= NaN` is identical (only `SIMD.ne` changed, which nothing here uses).
+fp8 *overflow* (value above max normal) was not measured. A gen-1 agent added an
+fp8 clamp to the `test_lowp_gemm` oracle on that unmeasured premise; it was
+reverted (`9e7cbab`) under the pure-migration rule: the test stays as on `main`.
+It passes unchanged on 1.3.
+
+### 1.6 cuBLAS bindings removed: `llmm/cublas_ext.mojo`
+
+MAX dropped `cublasGemmStridedBatchedEx`, `cublasLtMatrixLayoutSetAttribute`
+and `LayoutAttribute`. The new `llmm/cublas_ext.mojo` re-adds them as FFI
+(`external_call` to the `_64` symbol with Int64 arguments, which is what our
+callers already used on 1.2) plus `_convert_to_cublas_transpose`. V1 checked it
+against the CUDA 13.0 headers in `/usr/local/cuda-13.0/targets/sbsa-linux/include`:
+`cublasLtMatrixLayoutAttribute_t` values (TYPE=0, ORDER=1, ROWS=2, COLS=3, LD=4,
+BATCH_COUNT=5, STRIDED_BATCH_OFFSET=6, PLANE_OFFSET=7), the
+`cublasGemmStridedBatchedEx_64` argument list arg for arg, CUBLAS_OP_N=0 /
+OP_T=1, and the Int32 / Int64 sizes passed for BATCH_COUNT and
+STRIDED_BATCH_OFFSET. Runtime evidence: `test_attention_shape_change` 4/4 (same
+as baseline), plus two new tests, `test_cublas_strided_batched` (2, mutation
+checked) and `test_matmul_epilogues_cpu` (5). The Lt batched-layout path itself
+is dead in production (`USE_LT_ATTN=False`), so for it the header check is the
+only check.
+
+`linalg.matmul` epilogues are now a value argument:
+`matmul[...](c, a, b, epilogue_fn, ctx=ctx)`. V1 confirmed on CPU (probe at
+M=7, K=13, N=10) that bias, no-bias and bias+gelu match a naive fp32 reference
+exactly, and that `use_tf32` defaults to True on both versions.
+
+### 1.7 Custom ops: `execute` has no `target`, tensor args are trait-bound
+
+In MAX 26.8 every `@register` custom op's `execute[...]` drops the `target`
+parameter (use `ctx.target.is_gpu()`; our `ctx_target_name` / `as_*_tensor`
+helpers in `llmm/vendor.mojo`) and tensor arguments are
+`Some[Input/MutableInput & TileTensorable]`. 29 sites across 15 files
+(`1c176d2`). The `adamw` / `muon` ops keep a `dtype` op parameter, so the Python
+caller passes `parameters={'dtype': ...}`. Effect: `pytest tests/` went from 308
+failures (all "execute target") to 5 immediately after the merge.
+
+### 1.8 MAX Python: `max.experimental.*` graduated; graph layers moved to legacy
+
+`max.experimental.{nn,tensor,functional}` became `max.nn` / `max.tensor` /
+`max.functional` (the pyrefly errors). The graph-API layer classes
+(`Linear`, `LayerNorm`, `Embedding`, `LayerList`) moved to `max.nn.legacy`,
+deprecated with removal slated for MAX 27.1, and `max.nn` is now the eager API.
+`infer_gpt2_max_graph.py` therefore defines its own ~100-line scaffold over
+`max.graph.Weight` and ops (`7984193`), keeping weight names (dotted attribute
+paths, `h.<i>.` for blocks) and strict loading, and additionally checking shape
+and dtype per weight. This is a reimplementation, not a rename, and deserves
+its own review (V1 N3).
+
+### 1.9 `TestSuite` prints lowercase result lines
+
+Mojo 1.3 prints `    pass [ 0.001 ] test_x` and a `Summary [t] N tests run`
+line. `scripts/test_log.py`'s `RESULT` regex expected `PASS|FAIL|SKIP`, so every
+file reported `passed=0`, **a failure line would not have been counted** (only
+the exit code gated), and "tied build" skip lines marked whole files as skipped.
+`4269cc4` parses the lowercase lines and cross-checks the `Summary` line.
+
+### 1.10 Smaller renames
+
+`layout.tile_layout` -> `layout.layout` (`row_major`), `MIN_FINITE` ->
+`min_finite`, `AddressSpace.SHARED` -> `.shared`, `UnsafePointer` removed
+(`Pointer`, `unsafe_*` accessors), `alloc` returns an owning `Allocation`
+(routed through `llmm/memory.mojo` `heap_alloc`). The `TensorCore`
+`load_a`/`load_b`/`store_d` rewrite in flash attention is dead code
+(`USE_FLASH_FWD=False`), so a green build proves nothing about it; by the API
+dump it is equivalent, but it has never run (V1 N1).
+
+---
+
+## 2. Bugs found by verification
+
+Opus verifier agents reviewed merged gen-1 work read-only and rebuilt probes.
+Each finding below was routed to the owning agent, fixed, and re-proven.
+
+| ID | Bug | Why the compiler accepted it | How the fix was proven |
+| --- | --- | --- | --- |
+| **B1** | `CpuBarrier` pump context in `llmm/zero.mojo` (`Optional[DeviceContext[]]` created with `api="cpu"`) would abort on the first CPU multi-rank barrier wait | `DeviceContext[]` is a valid type; it only fails when the CPU context is created | Pump context typed `DeviceContext[CPU_CTX_TARGET]` (`48ec2de`). Exercised by CPU multi-rank tests (test_zero family) plus X4's ZeRO CPU WORLD_SIZE=2 stage 1/2/3 runs: per-step losses identical to 1.2 (5 steps each, diffed) |
+| **B2** | A dataloader shard that fails to open **aborted** (non-catchable) on the next read instead of raising `invalid file handle`. 1.2 left a closed handle in the field; 1.3's `Optional[FileHandle].take()` leaves it empty, so `.value()` aborts | `Optional.value()` on empty is a runtime abort, not a type error | V1 reproduced both behaviours with probes (1.2 raised, 1.3 `ABORT`, rc=133). Fix raises a catchable error before `.value()` (`e16d717`), with a new regression test in `tests/test_dataloader.mojo` (6 tests; baseline 5) |
+| **R1** | `llmm/split.mojo` skipped absent planes with `Int(p) != 0`; after `unsafe_dangling()` the placeholder address is nonzero, so an absent plane would be read or written. Also the `head_layout.mojo` comment claiming nothing null-tests them was false | Both are plain integer compares. Unreachable today (all four callers pass three real pointers), so no test could fail | `is_placeholder_ptr` compares against the same-dtype sentinel (`71109a1`); new `tests/test_split_planes.mojo` passes 2 pointers for 3 splits, 3/3. V2 re-ran it from the merged sources (3/3) and probed that host-made and device-computed sentinels are equal for f32/bf16/i32 |
+| **R2** | `linalg.matmul` picks CPU or GPU from the context *type*, our kernels from the `target` string; a mismatch silently runs hand-written kernels on CPU and only the GEMMs on GPU | A GPU-typed context with a `"cpu"` string compiles; it was masked only because context creation aborted first | `comptime assert` in `matmul_fwd` / `matmul_d_input_bwd` / `matmul_d_weight_bwd` that the target string agrees with the context type. It fired at the then-unfixed `train_gpt2.mojo:8558`, and stopped firing after the typed split landed; all six train configs and the lm_head/epilogue tests build with it on |
+
+V1 also recorded as nits/risks: R3 (gen-1 narrowed generic `ctx: DeviceContext`
+arguments to `DeviceContext[]`; compile errors, not silent), N2 (non-cuBLAS GPU
+epilogue captures by reference; unreachable on GB10 and Metal), N4
+(`traced_parallelize` runtime worker; same semantics).
+
+---
+
+## 3. Pre-existing problems this migration surfaced
+
+None of these is caused by 1.3; each was found because the comparison needed a
+baseline.
+
+1. **`make verify-fp8-grads` is red on `main` (1.2).** `OVERALL GATE: FAIL`:
+   cosine min 0.7550 (floor 0.93, 5 tensors at or below), relL2 median 0.2451 /
+   max 0.6611 (envelope median<0.2, max<0.5), 4 depth-monotonicity violations.
+   The 1.3 run prints the same summary lines as the 1.2 log. Treat it as a known-red
+   gate and compare numbers, not the verdict.
+2. **`make test-python`'s `--last-failed` retry masked a collection error.**
+   The 1.2 baseline "17 passed, 3 xfailed, exit 0" ran **17 of roughly 440
+   tests**: a collection error failed the first pass and the retry reran only
+   `--last-failed`. The real 1.2 count is about 427 passed. (A Makefile fix and a
+   valid 1.2 baseline were in flight when this was written: see "Open
+   follow-ups".)
+3. **The sampler underflows into `<|endoftext|>` runs.** `llmm/sampler.mojo`
+   `sample_softmax` (llm.c semantics) takes `exp(logit)` with no max
+   subtraction. float32 `exp` returns exactly 0 below about -87.4, so when the
+   step's max logit is below that, `norm=0`, `coin < cdf` is never true and it
+   falls through to `return n - 1` = 50256 = EOT. Pretrained GPT-2 124M emits
+   such logits (the Hugging Face reference also samples EOT at token 7 with the
+   same RNG), and once EOT is in context the next logits stay near -88, giving a
+   trailing run. X7: fp32 seed 1337 gives 27/63 EOT tokens, token ids **identical
+   on 1.2 and 1.3** (fp32 seeds 1337/42, bf16 pretrained, bf16 trained: all
+   identical); `tests/test_infer_gpt2_generation_smoke.py` 6/6 on 1.3. The trained
+   checkpoint (logits near +8) shows 0 EOT. Not a migration bug.
+4. **GPU training is nondeterministic run to run, on 1.2 too.** V2 repeated the
+   74-step runs: fp32 val_loss at step 74 spans 3.50228-3.50342 on 1.2 and
+   3.50196-3.50271 on 1.3; step 1 is bit-identical in all six runs and every pair
+   first differs at step 2 or 3 (two values, 4.717007 / 4.71702, produced by both
+   toolchains). bf16 is bit-identical through step 42, then forks into discrete
+   trajectories: 1.2 reproduced the 3.5068514 that gen-1 had seen on 1.3, and 1.3
+   reproduced the 1.2 baseline 3.5054305 bit for bit. Likely a reduction-order
+   effect; the kernel was not isolated. **A single-run val_loss gate needs a
+   tolerance of at least 2e-3 (or a 3-run band); an exact match is not a valid
+   gate.**
+5. **fp8 gradient dump is nondeterministic** below print precision
+   (`ln_1_gamma_layer00` differs run to run); the verify-fp8-grads table was
+   byte-identical between 1.2 and 1.3 at the printed precision.
+
+---
+
+## 4. Verification evidence: 1.2 vs 1.3
+
+Baseline = `main` `c1f83d3` on Mojo 1.2 (logs captured before the swarm). 1.3 =
+`mojo-1.3` at or near the merge tips noted.
+
+| Gate | 1.2 (`main`) | 1.3 | Verdict |
+| --- | --- | --- | --- |
+| `make check` / `make lint` | pass | pass at `1e32014` | same |
+| `verify-cpu` | loss 5.2700706, steps final 0.37700075, grads 16/16, pass | identical numbers, pass (clean-worktree rerun, `99c17fc`) | bit-identical |
+| `verify-gpu` | loss 5.2700114, steps final 0.3764951, grads 16/16, pass | steps final 0.37649554, pass | within 4.4e-7 |
+| `verify-gpu-tf32` | loss 5.269666, steps final 0.3781826, pass | loss 5.269666, steps final 0.3784309, pass | steps differ by 2.5e-4 (tol 0.02) |
+| `verify-init` | pass | pass | same |
+| `verify-fp8-grads` | **FAIL** (cos min 0.7550, relL2 median 0.2451, max 0.6611, 4 violations) | same summary lines | same (red on both) |
+| `make test-mojo` | 32 files, 325 passed, 1 skipped, 0 failed | 35 files, 336 passed, 1 skipped, 0 failed (`e140dfc`) | +3 new files, +10 new tests, +1 dataloader test |
+| 74-step `make train` (fp32) val_loss | 3.503417 (r0); 3.50228-3.50342 over 3 runs | 3.5027106 (r0); 3.50196-3.50271 over 3 runs | inside 1.2 spread |
+| 74-step `make train-bf16` val_loss | 3.5054305 (r0); trajectories A/B | 3.5068514; trajectories A/B/C | each 1.2 trajectory reproduced bit-exact on 1.3 |
+| ZeRO CPU, WORLD_SIZE=2, z1/z2/z3, 5 steps | per-step losses | per-step losses identical to 1.2 (diffed from the X4 logs) | bit-identical |
+| `test-python` (full, `make test-python`) | 12 failed, 427 passed, 6 skipped, 3 xfailed (accelerator run; the 12 are the attention TF32 tolerance bug, below) | 429 passed, 16 skipped, 3 xfailed (`46bb80d`); accelerator run 439 passed, 6 skipped, 3 xfailed | 1.3 fixes a test bug present on both |
+| infer_gpt2 generation | fp32/bf16 token ids | identical token ids, smoke 6/6 | same |
+| Performance (`profile-ncu`, 74-step tok/s, SASS) | see section 5 | see section 5 | **pending** |
+
+Notes on the table:
+
+- The 12 test-python failures (5 default-env, 7 accelerator) were
+  `prefer_accelerator` attention equivalence cases that got the strict fp32
+  tolerance because the test asked CPU-only `torch.cuda` whether the box had a
+  TF32 accelerator. `59f7eed` asks MAX's `Accelerator().api` instead; the same
+  12 failed on 1.2. `-W error::DeprecationWarning` is clean on our Python.
+- test-mojo extra tests: 10 new (5 `test_matmul_epilogues_cpu`, 2
+  `test_cublas_strided_batched`, 3 `test_split_planes`) plus 1 in
+  `test_dataloader`, which accounts for 325 + 11 = 336.
+- `test_zero` skips 1 case at 1 GPU ("requires >=3 GPUs, found 1") on both.
+- A ZeRO CPU run of 5 steps printed 33-56 tok/s on 1.2 and 325-366 on 1.3. The
+  box was busy and the runs were not interleaved, so this is **not** a performance
+  claim; the perf gate below owns it.
+
+---
+
+## 5. Performance
+
+> **TODO (coordinator): the perf gate is still running; fill this section.**
+> Per the plan's G1: `profile-ncu` per-kernel table 1.2 vs 1.3 (interleaved, same
+> window, `nvidia-smi` checked first; unified-memory contention from the other
+> tenant is ~1.3x on GB10), 74-step fp32/bf16 tok/s, SASS diff on hot kernels.
+
+| Measurement | 1.2 | 1.3 | Notes |
+| --- | --- | --- | --- |
+| `make train` fp32 tok/s | TODO | TODO | |
+| `make train-bf16` tok/s | TODO | TODO | |
+| `profile-ncu` top kernels | TODO | TODO | |
+| SASS diff, hot kernels | TODO | TODO | |
+| Cold build time (`x10_old_cold` / `x10_new_cold`) | TODO | TODO | |
+
+---
+
+## 6. Process notes
+
+- **Swarm generations.** Gen 1 (six Sonnet agents, one per kernel family, each
+  owning a disjoint file set in its own worktree) got every file parse-clean and
+  all six `train_gpt2` configs *building* (default, bf16, fp8, fp4,
+  rotary+qk_norm, WORLD_SIZE=2). Nothing ran: both runtime patterns (CPU
+  context type, null pointers) only appear when code executes. Gen 2 was
+  launched fresh with a written brief rather than resuming gen 1, and ran 9
+  agents in parallel (six owners, a Python/MAX runtime agent, an Opus reviewer,
+  an Opus design agent). Later, narrow one-task agents (X1-X10, P2, V2) handled
+  integration, gates and the Python suite. Disjoint ownership is what made every
+  merge mechanical; files an agent did not own went through a request file.
+- **The compiler accepted behaviour changes.** B1, B2, R1 and R2 all compiled.
+  They were found by Opus verifiers reading the diff against 1.3 semantics and
+  by probes, not by the build or by any existing test. A second kind of catch was
+  a claim that did not match the tree: a gen-1 agent reported reverting an
+  unverified fp8 test clamp, but the revert had never been committed.
+- **Measure before auditing.** The plan listed "`SIMD.cast` wraps on overflow" as
+  a silent change; probing both toolchains showed identical results for the cases
+  we use, which saved a tree-wide audit. The plan's other silent-change list
+  (`find`, float `!=`) was likewise reduced to the three real `rfind` sites.
+- **Weak comparisons.** A 74-step single-run val_loss comparison against one 1.2
+  number looked like a regression until the run-to-run spread was measured (section
+  3, item 4). The 1.2 `test-python` "baseline" was invalid for the same reason
+  (item 2): check what a green number actually ran.
+- **Coordinator discipline.** Per standing instruction the coordinator did no
+  coding or investigation itself; code went to Sonnet agents, investigation to
+  Explore/Opus agents, verification to Opus.
+
+---
+
+## 7. Open follow-ups
+
+1. **`Optional` for absence sentinels.** Convert `train_gpt2.mojo` forward
+   `targets` and the `NULL_*` sentinels to `Optional[Ptr]`, and route
+   `is_placeholder_ptr` through the same place (V2 Q1). The current equality use
+   depends on `unsafe_dangling()` being `align_of[T]`, which the stdlib doc does
+   not promise.
+2. **Sampler max-subtraction.** Subtracting the row max before `exp` removes the
+   EOT underflow fallback. It changes sampled tokens versus llm.c and the HF
+   reference, so the pinned prefix in `test_fp32_generation_matches_hf_reference`,
+   `tests/_sampler_reference.py`, `tests/test_sampler_equivalence.py` and
+   `max_gpt2_common.py` must change together. User decision.
+3. **Extend the R2 guard** to the `_lowp` / `_fp4` matmul variants and to the
+   attention Metal matmul calls.
+4. **Metal / Mac run.** Nothing here was run on Apple Silicon; `make test` on a
+   Mac session is required before the Metal path is called migrated. C0 also
+   recorded a latent bug: `_attn_gemm_batched_metal` ignores `transpose_a`
+   (`attention.mojo:4368`).
+5. **RTX PRO 6000 ZeRO run.** WORLD_SIZE=4 ZeRO 1/2/3 smoke on the multi-GPU box
+   has not been run; GPU collectives are not exercised on the GB10 (the 1-GPU
+   skip above).
+6. **Deprecation warnings** (positional `p[i]` -> `p[unsafe_offset=i]`,
+   `ImmutAnyOrigin`, AnyOrigin captures) were recorded, not fixed.
+7. **`make test-python` gate fix.** The `--last-failed` retry loop should not mask
+   a collection error (a Makefile fix and a valid 1.2 full baseline were in
+   flight in X10; confirm it landed). Related: verify-fp8-grads stays red on
+   `main` until its thresholds or the underlying fp8 gradient quality are
+   addressed.
+8. **Swarm C** (`llmm/hal/` structured kernels) has not started; the design is in
+   `structured_kernels_hal_design.md`. It starts only after the perf gate above
+   is filled and 1.3 is on `main`.
+9. **`infer_gpt2_max_graph.py` scaffold review**, and removal of any remaining
+   dependence on `max.nn.legacy` before MAX 27.1.
+
+## AI use statement
+
+Written with AI assistance (Claude Code, Sonnet agent D1), directed by Evan
+Owen. The migration itself was done by a coordinator session (Opus) directing
+Sonnet implementation agents, Opus verifier agents (V1, V2, X7) and Opus/Sonnet
+integration agents, each in its own git worktree. The facts in this document
+come from those agents' handoffs and from the session's baseline and gate logs,
+each cross-checked against the log or commit it came from while writing;
+numbers in section 4 were re-read from the logs. The 1.3 behaviours were
+established by compiling and running probes against the installed 1.3.0
+toolchain (the unsafe_dangling, FileHandle and DeviceContext findings) and by
+the CUDA 13.0 headers (the cuBLAS bindings), not from release notes alone.

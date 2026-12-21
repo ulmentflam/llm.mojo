@@ -13,6 +13,16 @@ with a coordinator merging between swarms.
 Status: **plan, not started** beyond the Phase 0 seed listed below (uncommitted
 on branch `mojo-1.3`).
 
+> **Correction notice (2026-12-20, after Swarms A/B ran).** This plan is kept as
+> written; claims that turned out wrong or were superseded carry a bracketed
+> `[Correction]` note where they appear. Outcome and evidence are in
+> [`mojo_1_3_migration.md`](mojo_1_3_migration.md). Summary: Swarm A/B landed 1.3 on
+> `mojo-1.3` (not yet on `main`; the perf gate was still running); ownership ran
+> as two generations plus narrow follow-up agents, not one pass; the
+> structured-kernels premise below about duplicated intra-block reductions is wrong
+> (see section 2); two "silent change" claims were measured and found
+> not to apply.
+
 ## 1. Why this is a migration, not a pin bump
 
 The first `make check` on 1.3 failed `typecheck` (38 pyrefly errors from the
@@ -27,8 +37,9 @@ there are 96 Mojo files and 64k lines. The breakage, by category:
 | `@__parameter` / `@__copy_capture` closures removed | 30 (+93 "could not infer capture convention") | `def f(i: Int) {imm}:`; pass the closure as a value: `sync_parallelize(f, n)` |
 | `FileHandle` no longer implicitly copyable | 28 | `^` transfers, `Optional[FileHandle]`, `f^.close()` |
 | `layout.tile_layout` removed | 7 | `row_major` is now in `layout.layout` |
-| `UnsafePointer` removed | 3 (import sites) | `Pointer`; `load`/`store`/`free`/`bitcast` become `unsafe_*` |
+| `UnsafePointer` removed | 3 (import sites) | `Pointer`; `load`/`store`/`free`/`bitcast` become `unsafe_*`. **[Correction]** missed here: `Pointer` is also non-nullable, so address-0 placeholders abort; they became `unsafe_dangling()` (migration doc 1.3) |
 | cuBLAS bindings trimmed: `cublasGemmStridedBatchedEx`, `cublasLtMatrixLayoutSetAttribute`, `LayoutAttribute` gone; `max.gpu.host._nvidia_cuda` gone | 6 | own FFI over `external_call`, or MAX `linalg` batched matmul |
+| **[Added after the fact]** `DeviceContext` parametric on `CompilationTarget` (a CPU context is not a `DeviceContext[]`) | not in the first-pass count; surfaced at run time | `CT` parameter on anything that stores a context (migration doc 1.2) |
 | `IndexList` → `Coord` in more signatures; interior-origin aliasing check | 5 | per site |
 | `alloc[T](n)` returns an owning `Allocation` | (all routed through `llmm/memory.mojo` `heap_alloc`) | fix the wrapper once (`unsafe_alloc`) |
 | `max.experimental.*` graduated to `max.nn` / `max.tensor` / `max.functional`; graph-API layers moved to `max.nn.legacy` (removal in MAX 27.1) | 38 (pyrefly) | done in Phase 0; port the graph scaffold off `legacy` in Swarm B |
@@ -41,10 +52,16 @@ sites), `Optional.Some/None` → `.some/.none`, `memmove` → `unsafe_memmove`.
 so they need an audit, not the compiler:
 
 - `String.find`/`rfind` return `Optional[Int]`, so `s.find(x) == -1` is
-  always false.
+  always false. **[Correction]** Only three real `rfind` sites existed; all use
+  `.or_else(-1)`.
 - Float `!=` is true when either operand is NaN. This matters for the NaN
-  guards.
+  guards. **[Correction]** Measured: scalar float `!= NaN` is identical on 1.2
+  and 1.3; only `SIMD.ne` changed, and nothing here uses it.
 - `SIMD.cast` wraps on overflow, where it used to saturate or trap.
+  **[Correction]** Measured on both toolchains: integer narrowing and in-range
+  fp8 casts give identical results on 1.2 and 1.3; fp8 *overflow* was not
+  measured. An unverified fp8 clamp added to a test on this premise was
+  reverted (`9e7cbab`).
 - `ord()` raises on empty or multi-codepoint input.
 - Negative integral powers abort.
 - `splitlines()` no longer splits on tab.
@@ -115,11 +132,28 @@ llmm/hal/
   launch.mojo      grid/block heuristics + dispatch (folds llmm/vendor.mojo)
 ```
 
+**[Correction]** The `reduce.mojo` line above and the premise that
+reductions are "already duplicated in ~8 kernel files" are wrong. Handoff C0 and
+[`structured_kernels_hal_design.md`](structured_kernels_hal_design.md) found that
+all 20 live block-level reduction sites already call
+`max.gpu.primitives.block.sum` / `block.max`. What is duplicated is the code
+around them: cross-block reduction plumbing (5 patterns), the online-softmax merge
+(4 copies in attention, 2 in softmax / fused_classifier), DRAM-to-SMEM loops (3),
+scalar SMEM GEMMs for Metal (4), the 32x33 transpose tile (4), the
+"grid = min(rows, 32*SMs)" launch heuristic (16) and 105 `compile_function`
+sites. Also, vendor forks sit mostly on the host, not inside kernels. Swarm C
+should be scoped from that document, not from this section.
+
 Kernels (flash attention fwd/bwd, the attention batched GEMMs, rowwise
 LN/softmax/encoder, the lowp/nvfp4 GEMM paths) then stop carrying their own
 `comptime if vendor == ...` forks. Adding a backend, for example AMD (which
 `structured_kernels` already covers) or a real SM100 box, becomes one file in
 `hal/`, not a sweep of every kernel.
+
+**[Correction]** C0's probes also found a latent Metal bug
+(`_attn_gemm_batched_metal` ignores `transpose_a`, `attention.mojo:4368`) and four
+open questions for the user (C2 bar, Mac timing, Metal 4, dead code); both
+belong to Swarm C, not to the 1.3 gate.
 
 **Sequencing.** Do the structured-kernel move **after** 1.3 is green, as its
 own swarm. If the toolchain and the kernel architecture change in the same
@@ -130,6 +164,19 @@ the bump (`c17e37a`) landed before the TileTensor migration.
 
 - **Coordinator** (this session, Opus): owns `mojo-1.3`, writes the shared
   shims, merges, runs the gates, and resolves cross-file conflicts.
+- **[Correction] How ownership was actually executed.** Not one pass of six.
+  Gen 1 (six Sonnet owners A1-A6) made files parse-clean and all six train
+  configs build, but nothing ran. Gen 2 was launched fresh (never resumed) with a
+  written brief, at nine agents: A1-A6 re-scoped (A6 = `train_gpt2.mojo` +
+  `test_gpt2.mojo` only; A4 absorbed the host `llmm` files, infer/profile/
+  dump_grads tools and host tests), P1 (Python/MAX runtime), V1 (Opus review) and
+  C0 (Opus HAL design). Then single-task agents: X1 custom-op `execute`
+  signature, X2 split/matmul guards, X3/X5 gates, X4 ZeRO CPU runs, X6
+  integration, X7 infer investigation, X8 callers, X9 test_log, X10 test-python
+  gate, P2 Python suite, V2 sentinel/variance review. The coordinator made no
+  code changes itself (it spawned agents for `memory`/`profiler`/`vendor`,
+  Makefile and Python). The integration branch is `mojo-1.3` itself; `mojo-1.3-int`
+  was never created.
 - **Swarms of six**: each agent has its own `git worktree` under
   `../llm.mojo-wt/m13-<id>` and owns a disjoint set of files. Agents commit
   locally and never push or merge (AGENTS.md). Code is written by Sonnet and
@@ -245,10 +292,17 @@ Findings go back to a fresh A generation; the branch merges only on a pass.
 - `make test-mojo`: `tests result=pass`, with the same per-file set as the
   baseline
 - `verify-cpu`, `verify-gpu`, `verify-gpu-tf32`: loss trajectory within the
-  baseline's ~1e-4
+  baseline's ~1e-4 **[Correction]** observed: verify-cpu bit-identical, verify-gpu
+  within 4.4e-7, tf32 steps loss 2.5e-4 off (tol 0.02)
 - bf16/fp8/fp4 builds plus their verify gates; `verify-fp8-grads`
-- 74-step tinyshakespeare train converges to the baseline val
-- `make test` (pytest, including `test_max_gpt2.py`)
+  **[Correction]** `verify-fp8-grads` is already FAIL on 1.2 `main`; compare the
+  numbers, not the verdict
+- 74-step tinyshakespeare train converges to the baseline val **[Correction]**
+  GPU training is nondeterministic on 1.2 too (fp32 spread 1.1e-3, discrete bf16
+  forks); a single-run gate needs >=2e-3 or a 3-run band
+- `make test` (pytest, including `test_max_gpt2.py`) **[Correction]** the 1.2
+  `test-python` baseline of "17 passed" was invalid (a collection error plus the
+  `--last-failed` retry masked ~420 tests); the real 1.2 count is ~427 passed
 - `profile-ncu`: each kernel within noise of the baseline (interleaved runs,
   `nvidia-smi` checked first)
 - SASS diff on the hot kernels: any change is explained, or it blocks the gate
@@ -256,7 +310,8 @@ Findings go back to a fresh A generation; the branch merges only on a pass.
 - Metal: handed to a Mac session with this doc (`make test` on Metal)
 
 **Land 1.3 on `main` after G1.** The README, CHANGELOG and
-`docs/ai/mojo_1_3_migration.md` ship in the same merge.
+`docs/ai/mojo_1_3_migration.md` ship in the same merge. **[Done in the docs
+commit; the perf section of the migration doc is still TODO.]**
 
 ### Swarm C: structured kernels on `llmm/hal/` (after G1; 1 + 5 agents)
 
@@ -297,6 +352,9 @@ switch until it is fixed. A kernel is never forced across.
   and 6 + 6 for C, each up to the 256K handoff cap.
 
 ## AI use statement
+
+*(Corrections added 2026-12-20 by Claude Code, Sonnet agent D1, directed by Evan
+Owen; the original text below is unchanged.)*
 
 Written with AI assistance (Claude Code, Opus 5.5), directed by Evan Owen. The
 error inventory, the 1.3 idioms (`{imm}` capture, runtime closure arguments to
