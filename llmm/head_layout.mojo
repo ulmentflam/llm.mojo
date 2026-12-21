@@ -95,18 +95,23 @@ def token_layout_plane0_flat_from_head_layout_flat(
 # ===----------------------------------------------------------------------=== #
 
 
+# Placeholder pointers for operands a comptime variant never touches (the
+# unused `split` sources/destinations for a given `num_splits`, `qkv_ptr` /
+# `rot_table` when qk_norm/rotary are off). Nothing dereferences them or tests
+# them for null. Mojo 1.3 made `Pointer` non-nullable (`unsafe_from_address=0`
+# aborts, and at compile time that abort fails the build), so these are
+# `unsafe_dangling()` rather than address 0. If a caller ever needs to *test*
+# for absence, it must take `Optional[...Ptr]` instead.
 @always_inline
 def null_mut_ptr[dtype: DType]() -> MutKernelPtr[dtype]:
-    var zero = 0
-    return MutKernelPtr[dtype](unsafe_from_address=zero)
+    return MutKernelPtr[dtype].unsafe_dangling()
 
 
 @always_inline
 def null_immut_ptr[
     dtype: DType,
 ]() -> ImmutKernelPtr[dtype]:
-    var zero = 0
-    return ImmutKernelPtr[dtype](unsafe_from_address=zero)
+    return ImmutKernelPtr[dtype].unsafe_dangling()
 
 
 @always_inline
