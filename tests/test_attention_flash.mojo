@@ -6,7 +6,7 @@
 # tensor cores). The mask is exercised off the diagonal by T > BR and T > BC.
 # ===----------------------------------------------------------------------=== #
 
-from std.math import exp, log, sqrt
+from std.math import exp, log, sqrt, nan
 from std.testing import assert_true, TestSuite
 from max.gpu.host import DeviceContext, DeviceBuffer
 
@@ -37,6 +37,68 @@ def _f64[dt: DType](v: Scalar[dt]) -> Float64:
     return Float64(v.cast[DType.float32]())
 
 
+# Every device buffer the kernels see is the middle of a NaN-filled allocation
+# with GUARD elements of NaN on both sides. A tile load that is not row-masked
+# reads NaN from the guard (the last head's tail rows) and the NaN reaches the
+# output through 0 * NaN; a store outside [0, n) overwrites a guard. Outputs
+# start as all NaN, so a row the kernel fails to write is caught too.
+comptime GUARD = 256 * 64  # >= the tallest tile (256 rows) of head_dim 64
+
+
+def _nan[dt: DType]() -> Scalar[dt]:
+    return nan[dt]()
+
+
+def _upload[
+    dt: DType
+](ctx: DeviceContext, data: List[Scalar[dt]]) raises -> DeviceBuffer[dt]:
+    """Guarded device copy of `data`; the kernel pointer is `_kp(buf)`."""
+    var n = len(data)
+    var host = List[Scalar[dt]](length=n + 2 * GUARD, fill=_nan[dt]())
+    for i in range(n):
+        host[GUARD + i] = data[i]
+    var buf = ctx.enqueue_create_buffer[dt](n + 2 * GUARD)
+    ctx.enqueue_copy(buf, host.unsafe_ptr())
+    ctx.synchronize()
+    return buf
+
+
+def _out[dt: DType](ctx: DeviceContext, n: Int) raises -> DeviceBuffer[dt]:
+    """Guarded output buffer, all NaN (interior included)."""
+    var host = List[Scalar[dt]](length=n + 2 * GUARD, fill=_nan[dt]())
+    var buf = ctx.enqueue_create_buffer[dt](n + 2 * GUARD)
+    ctx.enqueue_copy(buf, host.unsafe_ptr())
+    ctx.synchronize()
+    return buf
+
+
+def _kp[dt: DType](b: DeviceBuffer[dt]) -> MutKernelPtr[dt]:
+    return _mk(b).unsafe_offset(GUARD)
+
+
+def _ikp[dt: DType](b: DeviceBuffer[dt]) -> ImmutKernelPtr[dt]:
+    return _ik(b).unsafe_offset(GUARD)
+
+
+def _download[
+    dt: DType
+](ctx: DeviceContext, b: DeviceBuffer[dt], n: Int) raises -> List[Scalar[dt]]:
+    """Copy back the whole guarded buffer, assert both guard bands are still
+    NaN (nothing wrote outside [0, n)), return the n interior elements."""
+    var host = List[Scalar[dt]](length=n + 2 * GUARD, fill=0)
+    ctx.enqueue_copy(host.unsafe_ptr(), b)
+    ctx.synchronize()
+    var out = List[Scalar[dt]](length=n, fill=0)
+    for i in range(GUARD):
+        assert_true(
+            host[i] != host[i] and host[GUARD + n + i] != host[GUARD + n + i],
+            "kernel wrote into a guard band",
+        )
+    for i in range(n):
+        out[i] = host[GUARD + i]
+    return out^
+
+
 def _check_fwd[
     dt: DType, BR: Int, BC: Int
 ](ctx: DeviceContext, BH: Int, T: Int, rel_tol: Float64) raises:
@@ -49,29 +111,22 @@ def _check_fwd[
         hq[i] = _val(i, 1).cast[dt]()
         hk[i] = _val(i, 2).cast[dt]()
         hv[i] = _val(i, 3).cast[dt]()
-    var dq = ctx.enqueue_create_buffer[dt](n)
-    var dk = ctx.enqueue_create_buffer[dt](n)
-    var dv = ctx.enqueue_create_buffer[dt](n)
-    var do_ = ctx.enqueue_create_buffer[dt](n)
-    var dl = ctx.enqueue_create_buffer[DType.float32](BH * T)
+    var dq = _upload(ctx, hq)
+    var dk = _upload(ctx, hk)
+    var dv = _upload(ctx, hv)
+    var do_ = _out[dt](ctx, n)
+    var dl = _out[DType.float32](ctx, BH * T)
     var dhm = ctx.enqueue_create_buffer[DType.float32](2)
     var hhm = ctx.enqueue_create_host_buffer[DType.float32](2)
-    var ho = ctx.enqueue_create_host_buffer[dt](n)
-    var hl = ctx.enqueue_create_host_buffer[DType.float32](BH * T)
-    ctx.enqueue_copy(dq, hq.unsafe_ptr())
-    ctx.enqueue_copy(dk, hk.unsafe_ptr())
-    ctx.enqueue_copy(dv, hv.unsafe_ptr())
-    ctx.enqueue_memset(do_, Scalar[dt](0))
-    ctx.enqueue_memset(dl, Float32(0))
     ctx.enqueue_memset(dhm, Float32(0))
     ctx.synchronize()
     var scale = Float32(1.0) / sqrt(Float32(HD))
     _launch_flash_fwd_hal[dt, BR, BC, HD](
-        _mk(do_),
-        _ik(dq),
-        _ik(dk),
-        _ik(dv),
-        _mk(dl),
+        _kp(do_),
+        _ikp(dq),
+        _ikp(dk),
+        _ikp(dv),
+        _kp(dl),
         BH,
         T,
         scale,
@@ -84,10 +139,19 @@ def _check_fwd[
         num_heads=2,
     )
     ctx.synchronize()
-    ctx.enqueue_copy(ho, do_)
-    ctx.enqueue_copy(hl, dl)
     ctx.enqueue_copy(hhm, dhm)
     ctx.synchronize()
+    var ho = _download(ctx, do_, n)
+    var hl = _download(ctx, dl, BH * T)
+    # inputs must come back untouched, guards included
+    var rq_ = _download(ctx, dq, n)
+    var rk_ = _download(ctx, dk, n)
+    var rv_ = _download(ctx, dv, n)
+    for i in range(n):
+        assert_true(
+            rq_[i] == hq[i] and rk_[i] == hk[i] and rv_[i] == hv[i],
+            "flash fwd modified an input",
+        )
 
     var max_ref = Float64(0)
     var max_err = Float64(0)
@@ -116,7 +180,8 @@ def _check_fwd[
                 for j in range(i + 1):
                     acc += s[j] * _f64(hv[off + j * HD + d])
                 var want = acc / l
-                var got = _f64(ho.unsafe_ptr()[unsafe_offset=off + i * HD + d])
+                var got = _f64(ho[off + i * HD + d])
+                assert_true(got == got, "flash fwd O has NaN")
                 var e = got - want
                 if e < 0:
                     e = -e
@@ -128,7 +193,9 @@ def _check_fwd[
             var lse = mx + log(l)
             if mx > want_hm[bh % 2]:
                 want_hm[bh % 2] = mx
-            var el = Float64(hl.unsafe_ptr()[unsafe_offset=bh * T + i]) - lse
+            var lg = Float64(hl[bh * T + i])
+            assert_true(lg == lg, "flash fwd lse has NaN")
+            var el = lg - lse
             if el < 0:
                 el = -el
             if el > max_lse_err:
@@ -194,11 +261,15 @@ def test_fwd_f32_small_t() raises:
 
 
 def _check_bwd[
-    dt: DType, BR: Int, BC: Int
+    dt: DType, BR: Int, BC: Int, fwd_stats: Bool = False
 ](ctx: DeviceContext, BH: Int, T: Int, rel_tol: Float64) raises:
     """dQ, dK, dV against float64 FA2 formulas. The reference takes O from its
     own float64 forward rounded to `dt` (what the kernel is handed), and lse
-    from the same float64 forward rounded to fp32."""
+    from the same float64 forward rounded to fp32. With `fwd_stats` the kernel
+    is instead handed the O and lse that the flash FORWARD kernel produced on
+    the device (the pairing training uses), while the reference stays float64:
+    this pins the forward's lse convention (natural log, not log2) against the
+    backward's."""
     comptime HD = 64
     var n = BH * T * HD
     var hq = List[Scalar[dt]](length=n, fill=0)
@@ -268,49 +339,64 @@ def _check_bwd[
                         scale * ds * _f64(hq[off + i * HD + d])
                     )
 
-    var dq = ctx.enqueue_create_buffer[dt](n)
-    var dk = ctx.enqueue_create_buffer[dt](n)
-    var dv = ctx.enqueue_create_buffer[dt](n)
-    var dd = ctx.enqueue_create_buffer[dt](n)
-    var do_ = ctx.enqueue_create_buffer[dt](n)
-    var do2 = ctx.enqueue_create_buffer[dt](n)
-    var dl = ctx.enqueue_create_buffer[DType.float32](BH * T)
-    var gdq = ctx.enqueue_create_buffer[dt](n)
-    var gdk = ctx.enqueue_create_buffer[dt](n)
-    var gdv = ctx.enqueue_create_buffer[dt](n)
-    var rq = ctx.enqueue_create_host_buffer[dt](n)
-    var rk = ctx.enqueue_create_host_buffer[dt](n)
-    var rv = ctx.enqueue_create_host_buffer[dt](n)
-    ctx.enqueue_copy(dq, hq.unsafe_ptr())
-    ctx.enqueue_copy(dk, hk.unsafe_ptr())
-    ctx.enqueue_copy(dv, hv.unsafe_ptr())
-    ctx.enqueue_copy(do_, hdo.unsafe_ptr())
-    ctx.enqueue_copy(dd, ho.unsafe_ptr())
-    ctx.enqueue_copy(dl, hlse.unsafe_ptr())
-    ctx.enqueue_memset(gdq, Scalar[dt](0))
-    ctx.enqueue_memset(gdk, Scalar[dt](0))
-    ctx.enqueue_memset(gdv, Scalar[dt](0))
-    ctx.synchronize()
+    var dq = _upload(ctx, hq)
+    var dk = _upload(ctx, hk)
+    var dv = _upload(ctx, hv)
+    var do_ = _upload(ctx, hdo)
+    var dd = _upload(ctx, ho)
+    var dl = _upload(ctx, hlse)
+    var gdq = _out[dt](ctx, n)
+    var gdk = _out[dt](ctx, n)
+    var gdv = _out[dt](ctx, n)
+    comptime if fwd_stats:
+        # replace the host O / lse by the forward kernel's own output
+        var fo = _out[dt](ctx, n)
+        var fl = _out[DType.float32](ctx, BH * T)
+        _launch_flash_fwd_hal[
+            dt,
+            _hal_flash_fwd_br[dt](),
+            _hal_flash_fwd_bc[dt](),
+            HD,
+        ](
+            _kp(fo),
+            _ikp(dq),
+            _ikp(dk),
+            _ikp(dv),
+            _kp(fl),
+            BH,
+            T,
+            Float32(scale),
+            ctx,
+        )
+        ctx.synchronize()
+        dd = fo^
+        dl = fl^
     _launch_flash_bwd_hal[dt, BR, BC, HD](
-        _mk(gdq),
-        _mk(gdk),
-        _mk(gdv),
-        _ik(do_),
-        _ik(dq),
-        _ik(dk),
-        _ik(dv),
-        _ik(dd),
-        _ik(dl),
+        _kp(gdq),
+        _kp(gdk),
+        _kp(gdv),
+        _ikp(do_),
+        _ikp(dq),
+        _ikp(dk),
+        _ikp(dv),
+        _ikp(dd),
+        _ikp(dl),
         BH,
         T,
         Float32(scale),
         ctx,
     )
     ctx.synchronize()
-    ctx.enqueue_copy(rq, gdq)
-    ctx.enqueue_copy(rk, gdk)
-    ctx.enqueue_copy(rv, gdv)
-    ctx.synchronize()
+    var rq = _download(ctx, gdq, n)
+    var rk = _download(ctx, gdk, n)
+    var rv = _download(ctx, gdv, n)
+    # the kernel must not have written any input (O and lse included) either
+    _ = _download(ctx, dq, n)
+    _ = _download(ctx, dk, n)
+    _ = _download(ctx, dv, n)
+    _ = _download(ctx, do_, n)
+    _ = _download(ctx, dd, n)
+    _ = _download(ctx, dl, BH * T)
     var mq = Float64(0)
     var mk = Float64(0)
     var mv = Float64(0)
@@ -318,9 +404,10 @@ def _check_bwd[
     var ek = Float64(0)
     var ev = Float64(0)
     for i in range(n):
-        var a = _f64(rq.unsafe_ptr()[unsafe_offset=i])
-        var b = _f64(rk.unsafe_ptr()[unsafe_offset=i])
-        var c = _f64(rv.unsafe_ptr()[unsafe_offset=i])
+        var a = _f64(rq[i])
+        var b = _f64(rk[i])
+        var c = _f64(rv[i])
+        assert_true(a == a and b == b and c == c, "flash bwd grad has NaN")
         eq = max(eq, abs(a - gq[i]))
         ek = max(ek, abs(b - gk[i]))
         ev = max(ev, abs(c - gv[i]))
@@ -351,6 +438,18 @@ def test_bwd_bf16_alt_tile() raises:
 
 def test_bwd_f32_ragged() raises:
     _check_bwd[DType.float32, _hal_flash_bwd_br[DType.float32](), 32](
+        shared_gpu_ctx(), 3, 197, TOL_F32
+    )
+
+
+def test_bwd_bf16_fwd_stats() raises:
+    _check_bwd[DType.bfloat16, _hal_flash_bwd_br[DType.bfloat16](), 32, True](
+        shared_gpu_ctx(), 3, 197, TOL_BF16
+    )
+
+
+def test_bwd_f32_fwd_stats() raises:
+    _check_bwd[DType.float32, _hal_flash_bwd_br[DType.float32](), 32, True](
         shared_gpu_ctx(), 3, 197, TOL_F32
     )
 
