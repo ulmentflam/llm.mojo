@@ -1,5 +1,5 @@
 from extensibility import register
-from layout.tile_layout import row_major
+from layout.layout import row_major
 from layout.tile_tensor import stack_allocation
 from std.math import ceildiv
 from extensibility import InputTensor
@@ -837,7 +837,7 @@ def wte_backward_gpu_kernel[
 
     comptime SMEM_SIZE = BLOCK_SIZE * width
     var accum_shared = stack_allocation[
-        DType.float32, address_space=AddressSpace.SHARED
+        DType.float32, address_space=AddressSpace.shared
     ](row_major[SMEM_SIZE]())
     # GOTCHA (Metal): access shared memory via .ptr directly — do NOT cast to
     # AddressSpace.GENERIC. A cast like
@@ -845,7 +845,7 @@ def wte_backward_gpu_kernel[
     # silently returns zeros on Apple GPU: Metal's address-space model keeps
     # threadgroup (shared) memory in a distinct address space and a GENERIC cast
     # corrupts the pointer. Direct .ptr access keeps the pointer in
-    # AddressSpace.SHARED, which Metal resolves correctly. On Nvidia CUDA
+    # AddressSpace.shared, which Metal resolves correctly. On Nvidia CUDA
     # shared memory is addressable as GENERIC, so both patterns compile
     # identically there.
 
