@@ -33,8 +33,10 @@ comptime OP_MAX = 1
 
 @always_inline
 def fast_exp[w: Int](x: SIMD[DType.float32, w]) -> SIMD[DType.float32, w]:
-    """exp(x). On an NVIDIA device build: hardware `ex2.approx.f32` (what
-    __expf compiles to; ~1 ULP, ~10x fewer ops than the polynomial). Anywhere
+    """exp(x). On an NVIDIA device build: hardware `ex2.approx.ftz.f32` (what
+    std `exp` lowers to for f32 on NVIDIA, so no behaviour change vs the
+    kernels this replaced; the non-ftz form costs a denormal fix-up of 3 SASS
+    instructions per exp, results differ only for exp(x) < 2^-126). Anywhere
     else (Metal, CPU, host): the accurate `exp`. Same numerics as
     fused_classifier's HAS_CUBLAS split, chosen by compilation target."""
     comptime if is_nvidia_gpu():
@@ -42,7 +44,7 @@ def fast_exp[w: Int](x: SIMD[DType.float32, w]) -> SIMD[DType.float32, w]:
         var y = x * Float32(LOG2_E)
         comptime for i in range(Int(w)):
             r[i] = inlined_assembly[
-                "ex2.approx.f32 $0, $1;",
+                "ex2.approx.ftz.f32 $0, $1;",
                 Float32,
                 constraints="=f,f",
                 has_side_effect=False,

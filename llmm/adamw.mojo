@@ -2,7 +2,8 @@ from extensibility import register
 from std.algorithm import vectorize
 from extensibility import InputTensor
 from max.gpu.host import DeviceContext
-from std.math import fma, sqrt, ceildiv
+from llmm.hal.launch import grid_elems
+from std.math import fma, sqrt
 from std.sys import simd_width_of, align_of, is_defined, get_defined_int
 from max.gpu.host.info import is_cpu, is_gpu
 from extensibility.managed_tensor_slice import (
@@ -446,7 +447,7 @@ def adamw_update[
         # Each thread handles `width` elements, so the total thread count is
         # ceil(n / width) and the grid is ceil(num_threads / BLOCK_SIZE).
         var num_threads = (num_params + width - 1) // width
-        var num_blocks = ceildiv(num_threads, BLOCK_SIZE)
+        var num_blocks = grid_elems(num_threads, BLOCK_SIZE)
 
         comptime gpu_kernel = adamw_update_gpu[dtype, width]
         var compiled = dev_ctx.compile_function[gpu_kernel]()

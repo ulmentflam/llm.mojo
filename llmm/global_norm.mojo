@@ -9,9 +9,10 @@ from extensibility.managed_tensor_slice import (
 )
 from std.runtime import parallelism_level
 from std.algorithm import vectorize
-from max.gpu.host import DeviceContext, DeviceAttribute
+from max.gpu.host import DeviceContext
 from max.gpu import block_dim, block_idx, grid_dim, thread_idx
-from max.gpu.primitives import block
+from llmm.hal.reduce import BlockReducer, PartialsReduce
+from llmm.hal.launch import DeviceInfo, grid_elems, is_aligned
 
 from llmm.profiler import traced_parallelize
 from llmm.memory import ImmutKernelPtr, MutKernelPtr, heap_alloc
@@ -148,7 +149,7 @@ def _global_norm_squared_for_range_gpu[
                 accumulator_tail += val * val
         idx += grid_width
 
-    var block_sum = block.sum[block_size=BLOCK_SIZE](
+    var block_sum = BlockReducer[BLOCK_SIZE].sum(
         accumulator.reduce_add() + accumulator_tail
     )
     return block_sum
@@ -179,17 +180,13 @@ def global_norm_squared_gpu[
 def global_norm_aggregate_gpu[
     BLOCK_SIZE: Int,
 ](out_ptr: MutKernelPtr[DType.float32], grid_size_arg: Int64) -> None:
-    var grid_size = Int(grid_size_arg)
-    var tid = Int(thread_idx.x)
-    var block_sum = Scalar[DType.float32](0.0)
-    var idx = tid
-    while idx < grid_size:
-        block_sum += out_ptr[unsafe_offset=idx]
-        idx += BLOCK_SIZE
-
-    var total_sum = block.sum[block_size=BLOCK_SIZE](block_sum)
-    if tid == 0:
-        out_ptr[unsafe_offset=0] = total_sum
+    # Deterministic second launch: hal's PartialsReduce finalize with one
+    # column folds the per-block partials in out[0:grid_size) (fixed per-thread
+    # strides, then one block reduction) into out[0]. Same arithmetic as the
+    # hand-written aggregate it replaced; grid = 1.
+    PartialsReduce[DType.float32].finalize_kernel[BLOCK_SIZE](
+        out_ptr, out_ptr, grid_size_arg, 1
+    )
 
 
 def global_norm_squared[
@@ -218,7 +215,7 @@ def global_norm_squared[
 
         if reset != 0:
             var num_zero_threads = Int(max_num_block_sums)
-            var num_zero_blocks = ceildiv(num_zero_threads, BLOCK_SIZE)
+            var num_zero_blocks = grid_elems(num_zero_threads, BLOCK_SIZE)
             comptime zero_kernel = zero_gpu
             var compiled_zero = device_ctx.compile_function[zero_kernel]()
             device_ctx.enqueue_function(
@@ -229,9 +226,7 @@ def global_norm_squared[
                 block_dim=(BLOCK_SIZE,),
             )
 
-        var num_sm = device_ctx.get_attribute(
-            DeviceAttribute.MULTIPROCESSOR_COUNT
-        )
+        var num_sm = DeviceInfo.get(device_ctx).num_sm
         var total_grid_size = (num_sm * RESIDENT_THREADS) // BLOCK_SIZE
         var grid_x = ceildiv(total_grid_size, Int(num_slices))
         var grid_y = Int(num_slices)
@@ -240,7 +235,7 @@ def global_norm_squared[
         # Dispatch aligned vs. unaligned-load kernels at the host: the slice
         # base offset block_idx.y*stride is width-aligned only when
         # stride % width == 0; see _global_norm_squared_for_range_gpu.
-        if Int(stride) % width == 0:
+        if is_aligned[dtype, width](Int(stride)):
             comptime norm_kernel = global_norm_squared_gpu[
                 dtype, BLOCK_SIZE, width, aligned=True
             ]

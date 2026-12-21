@@ -1,5 +1,6 @@
 from extensibility import register
-from std.math import ceildiv, log
+from llmm.hal.launch import grid_elems
+from std.math import log
 from extensibility import InputTensor
 from max.gpu.host import DeviceContext
 from max.gpu.host.info import is_cpu, is_gpu
@@ -134,7 +135,7 @@ def crossentropy_ohe_fwd[
         var dev_ctx = ctx
         # One GPU thread per (b, t) output — no SIMD width, so num_threads = B*T.
         var num_threads = Int(batch_size * seq_len)
-        var num_blocks = ceildiv(num_threads, BLOCK_SIZE)
+        var num_blocks = grid_elems(num_threads, BLOCK_SIZE)
 
         comptime gpu_kernel = crossentropy_ohe_fwd_gpu[dtype]
         var compiled = dev_ctx.compile_function[gpu_kernel]()
@@ -310,7 +311,7 @@ def crossentropy_ohe_bwd[
         var dev_ctx = ctx
         # One GPU thread per (b, t) output — no SIMD width, so num_threads = B*T.
         var num_threads = Int(batch_size * seq_len)
-        var num_blocks = ceildiv(num_threads, BLOCK_SIZE)
+        var num_blocks = grid_elems(num_threads, BLOCK_SIZE)
         comptime gpu_kernel = crossentropy_ohe_bwd_gpu[dtype]
         var compiled = dev_ctx.compile_function[gpu_kernel]()
         dev_ctx.enqueue_function(

@@ -24,8 +24,7 @@ from extensibility.managed_tensor_slice import (
 from max.gpu.host import DeviceContext
 from max.gpu.host.info import is_cpu, is_gpu
 from max.gpu import block_idx, thread_idx
-from max.gpu.primitives import block
-from std.atomic import Atomic
+from llmm.hal.reduce import BlockReducer, atomic_add_per_block
 from std.math import sqrt, ceildiv
 from std.sys import is_defined, get_defined_int, align_of
 
@@ -258,9 +257,10 @@ def muon_momentum_gpu[
         xp.unsafe_offset(i).unsafe_store[alignment=al_x](xb)
         var xf = xb.cast[DType.float32]()
         acc = (xf * xf).reduce_add()
-    var s = block.sum[block_size=BLOCK](acc)
-    if tid == 0:
-        _ = Atomic[Float32].fetch_add(norms_ptr.unsafe_offset(mat), s)
+    # One block reduction, then one atomic add per block. fp32 atomics change
+    # the add order from run to run: Muon's norm is NOT bit-deterministic (as
+    # before this port; the choice is explicit at the call site).
+    atomic_add_per_block[BlockReducer[BLOCK]](norms_ptr.unsafe_offset(mat), acc)
 
 
 def muon_normalize_gpu[

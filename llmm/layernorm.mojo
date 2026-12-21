@@ -1,12 +1,10 @@
 from extensibility import register
 
 from std.sys import simd_width_of, align_of
-from max.gpu.primitives import warp
-from max.gpu.primitives import block
-from max.gpu import WARP_SIZE
+from llmm.hal.reduce import BlockReducer
+from llmm.hal.launch import DeviceInfo, grid_rows, is_aligned
 from extensibility import InputTensor
 from max.gpu.host import DeviceContext
-from max.gpu.host import DeviceAttribute
 from std.collections import Array
 from std.math import fma, ceildiv, rsqrt
 from max.gpu.host.info import is_cpu, is_gpu
@@ -246,9 +244,7 @@ def _layernorm_fwd_gpu[
                     )
 
         var mean_thread = sum_thread.reduce_add() + sum_tail
-        var mean = block.sum[block_size=BLOCK_SIZE](mean_thread) / Float32(
-            channels
-        )
+        var mean = BlockReducer[BLOCK_SIZE].sum(mean_thread) / Float32(channels)
 
         # Pass 2: Variance
         var var_thread = SIMD[DType.float32, width](0.0)
@@ -283,9 +279,9 @@ def _layernorm_fwd_gpu[
                     var_tail = fma(diff, diff, var_tail)
 
         var variance_thread = var_thread.reduce_add() + var_tail
-        var variance = block.sum[block_size=BLOCK_SIZE](
-            variance_thread
-        ) / Float32(channels)
+        var variance = BlockReducer[BLOCK_SIZE].sum(variance_thread) / Float32(
+            channels
+        )
         var rstd = rsqrt(variance + epsilon)
 
         # Pass 3: Output
@@ -397,13 +393,9 @@ def layernorm_fwd[
         )
     elif is_gpu[target]():
         comptime BLOCK_SIZE = 256
-        comptime SM_OVERPROVISION = 32
         var device_ctx = ctx
         var num_rows = Int(batch_size * seq_len)
-        var num_sm = device_ctx.get_attribute(
-            DeviceAttribute.MULTIPROCESSOR_COUNT
-        )
-        var num_blocks = max(min(num_rows, SM_OVERPROVISION * num_sm), 1)
+        var num_blocks = grid_rows(DeviceInfo.get(device_ctx), num_rows)
 
         comptime gpu_kernel = layernorm_fwd_gpu[dtype, BLOCK_SIZE]
         var compiled = device_ctx.compile_function[gpu_kernel]()
@@ -745,9 +737,7 @@ def _layernorm_fused_residual_fwd_gpu[
         barrier()
 
         var mean_thread = sum_thread.reduce_add() + sum_tail
-        var mean = block.sum[block_size=BLOCK_SIZE](mean_thread) / Float32(
-            channels
-        )
+        var mean = BlockReducer[BLOCK_SIZE].sum(mean_thread) / Float32(channels)
 
         # Pass 2: Variance (reads residual from shared).
         var var_thread = SIMD[DType.float32, width](0.0)
@@ -774,9 +764,9 @@ def _layernorm_fused_residual_fwd_gpu[
                 var_tail = fma(diff, diff, var_tail)
 
         var variance_thread = var_thread.reduce_add() + var_tail
-        var variance = block.sum[block_size=BLOCK_SIZE](
-            variance_thread
-        ) / Float32(channels)
+        var variance = BlockReducer[BLOCK_SIZE].sum(variance_thread) / Float32(
+            channels
+        )
         var rstd = rsqrt(variance + epsilon)
 
         # Pass 3: Output (Normed) — read residual from shared.
@@ -830,128 +820,6 @@ def _layernorm_fused_residual_fwd_gpu[
             rstd_ptr[unsafe_offset=row] = rstd
         # Fence before the next row reuses the shared residual buffer.
         barrier()
-
-
-def _ln_fused_residual_warp_gpu[
-    dtype: DType,
-    WARPS: Int,
-    width: Int,
-](
-    residual_ptr: MutKernelPtr[dtype],
-    normed_ptr: MutKernelPtr[dtype],
-    inp1_ptr: ImmutKernelPtr[dtype],
-    inp2_ptr: ImmutKernelPtr[dtype],
-    gamma_ptr: ImmutKernelPtr[dtype],
-    beta_ptr: ImmutKernelPtr[dtype],
-    epsilon: Scalar[DType.float32],
-    mean_ptr: MutKernelPtr[DType.float32],
-    rstd_ptr: MutKernelPtr[DType.float32],
-    num_rows: Int,
-    channels: Int,
-) -> None:
-    # One WARP per row + warp-shuffle reductions (llm.c's fused_residual kernel5),
-    # replacing one block/row + slow block.sum. gamma/beta cached in shared once
-    # per block; the residual row cached in shared for passes 2/3. Assumes
-    # channels % (WARP_SIZE*width) == 0 (holds for GPT-2 C=768, width=8).
-    #
-    # METAL HAZARD (dead code, not dispatched): this kernel allocates
-    #   s_weight[CAP] + s_bias[CAP] + s_res[WARPS * CAP] shared-memory slots.
-    # For dtype=float32 and WARPS=8: 1024*4*(2+8) = 40 960 bytes, which exceeds
-    # Metal's 32 768-byte threadgroup-memory limit.
-    # Do NOT dispatch this kernel on Apple GPU with float32.  Either reduce CAP
-    # or switch to the production _layernorm_fused_residual_fwd_gpu path
-    # (uses only s_res[LN_CAP=2048] = 8 192 bytes → safely within limit).
-    comptime CAP = 1024
-    var s_weight = stack_allocation[dtype, address_space=AddressSpace.shared](
-        row_major[CAP]()
-    )
-    var s_bias = stack_allocation[dtype, address_space=AddressSpace.shared](
-        row_major[CAP]()
-    )
-    var s_res = stack_allocation[dtype, address_space=AddressSpace.shared](
-        row_major[WARPS * CAP]()
-    )
-
-    var tid = Int(thread_idx.x)
-    var warp_id = tid // WARP_SIZE
-    var lane = tid % WARP_SIZE
-    # Cooperatively cache gamma/beta for this block's rows.
-    var e = tid
-    while e < channels:
-        s_weight.ptr[unsafe_offset=e] = gamma_ptr[unsafe_offset=e]
-        s_bias.ptr[unsafe_offset=e] = beta_ptr[unsafe_offset=e]
-        e += WARPS * WARP_SIZE
-    barrier()
-
-    var row = Int(block_idx.x) * WARPS + warp_id
-    if row >= num_rows:
-        return
-    var base = row * channels
-    var res_warp = s_res.ptr.unsafe_offset(warp_id * CAP)
-
-    # Pass 1: residual = inp1+inp2 (→ global + shared), warp-sum for mean.
-    var sum = Scalar[DType.float32](0.0)
-    var c = lane * width
-    while c < channels:
-        var v = (
-            inp1_ptr.unsafe_offset(base)
-            .unsafe_offset(c)
-            .unsafe_load[width=width]()
-            + inp2_ptr.unsafe_offset(base)
-            .unsafe_offset(c)
-            .unsafe_load[width=width]()
-        )
-        residual_ptr.unsafe_offset(base).unsafe_offset(c).unsafe_store(v)
-        (res_warp.unsafe_offset(c)).unsafe_store[width=width](v)
-        var vf = v.cast[DType.float32]()
-        comptime for k in range(width):
-            sum += vf[k]
-        c += WARP_SIZE * width
-    var m = warp.sum(sum) / Float32(channels)
-
-    # Pass 2: variance from shared.
-    var var_acc = Scalar[DType.float32](0.0)
-    c = lane * width
-    while c < channels:
-        var res = (
-            (res_warp.unsafe_offset(c))
-            .unsafe_load[width=width]()
-            .cast[DType.float32]()
-        )
-        comptime for k in range(width):
-            var d = res[k] - m
-            var_acc += d * d
-        c += WARP_SIZE * width
-    var variance = warp.sum(var_acc) / Float32(channels)
-    var rstd = rsqrt(variance + epsilon)
-
-    # Pass 3: normalize from shared.
-    c = lane * width
-    while c < channels:
-        var res = (
-            (res_warp.unsafe_offset(c))
-            .unsafe_load[width=width]()
-            .cast[DType.float32]()
-        )
-        var g = (
-            (s_weight.ptr.unsafe_offset(c))
-            .unsafe_load[width=width]()
-            .cast[DType.float32]()
-        )
-        var b = (
-            (s_bias.ptr.unsafe_offset(c))
-            .unsafe_load[width=width]()
-            .cast[DType.float32]()
-        )
-        var out = SIMD[dtype, width](0)
-        comptime for k in range(width):
-            out[k] = (rstd * (res[k] - m) * g[k] + b[k]).cast[dtype]()
-        normed_ptr.unsafe_offset(base).unsafe_offset(c).unsafe_store(out)
-        c += WARP_SIZE * width
-
-    if lane == 0:
-        mean_ptr[unsafe_offset=row] = m
-        rstd_ptr[unsafe_offset=row] = rstd
 
 
 def layernorm_fused_residual_fwd_gpu[
@@ -1032,17 +900,13 @@ def layernorm_fused_residual_fwd[
         # in Mojo — 120 vs 95 µs/call — due to shared-mem occupancy + warp.sum
         # overhead; the block-per-row kernel is kept.)
         comptime BLOCK_SIZE = 256
-        comptime SM_OVERPROVISION = 32
         comptime width = 4
         var device_ctx = ctx
         var num_rows = Int(batch_size * seq_len)
-        var num_sm = device_ctx.get_attribute(
-            DeviceAttribute.MULTIPROCESSOR_COUNT
-        )
-        var num_blocks = max(min(num_rows, SM_OVERPROVISION * num_sm), 1)
+        var num_blocks = grid_rows(DeviceInfo.get(device_ctx), num_rows)
         # Dispatch aligned vs. scalar-fallback kernels at the host; see
         # _layernorm_fused_residual_fwd_gpu's docstring.
-        if Int(channels) % width == 0:
+        if is_aligned[dtype, width](Int(channels)):
             comptime gpu_kernel = layernorm_fused_residual_fwd_gpu[
                 dtype, BLOCK_SIZE, width, aligned=True
             ]
@@ -1383,7 +1247,8 @@ def _layernorm_bwd_gpu[
     # d_input only: one block reduces a row's statistics with block.sum and
     # writes that row's (disjoint) d_input slice, so there is nothing to race.
     # The parameter gradients reduce over the opposite axis (all rows) and are
-    # handled by _layernorm_dgamma_dbeta_gpu, which needs no atomics either.
+    # handled by _layernorm_dparam_gpu / the fused backward, which need no
+    # atomics either.
     comptime BLOCK_SPAN = BLOCK_SIZE * width
     # idx = row*channels + i, where i = tile_base + tid*width. tile_base is a
     # multiple of BLOCK_SPAN (= BLOCK_SIZE*width) and, when `aligned` is True,
@@ -1460,10 +1325,10 @@ def _layernorm_bwd_gpu[
                 sum_gdy_tail += gdy
                 sum_gdy_xhat_tail += gdy * x_hat
 
-        var sum_gdy = block.sum[block_size=BLOCK_SIZE](
+        var sum_gdy = BlockReducer[BLOCK_SIZE].sum(
             sum_gdy_thread.reduce_add() + sum_gdy_tail
         )
-        var sum_gdy_xhat = block.sum[block_size=BLOCK_SIZE](
+        var sum_gdy_xhat = BlockReducer[BLOCK_SIZE].sum(
             sum_gdy_xhat_thread.reduce_add() + sum_gdy_xhat_tail
         )
 
@@ -1685,10 +1550,10 @@ def _layernorm_bwd_fused_gpu[
                     sum_gdy_thread += gdy
                     sum_gdy_xhat_thread += gdy * x_hat
 
-            var sum_gdy = block.sum[block_size=BLOCK_SIZE](
+            var sum_gdy = BlockReducer[BLOCK_SIZE].sum(
                 sum_gdy_thread.reduce_add()
             )
-            var sum_gdy_xhat = block.sum[block_size=BLOCK_SIZE](
+            var sum_gdy_xhat = BlockReducer[BLOCK_SIZE].sum(
                 sum_gdy_xhat_thread.reduce_add()
             )
 
@@ -1799,10 +1664,8 @@ def _layernorm_bwd_fused_gpu[
                 sum_gdy_tail += gdy
                 sum_gdy_xhat_tail += gdy * x_hat
 
-            var sum_gdy = block.sum[block_size=BLOCK_SIZE](sum_gdy_tail)
-            var sum_gdy_xhat = block.sum[block_size=BLOCK_SIZE](
-                sum_gdy_xhat_tail
-            )
+            var sum_gdy = BlockReducer[BLOCK_SIZE].sum(sum_gdy_tail)
+            var sum_gdy_xhat = BlockReducer[BLOCK_SIZE].sum(sum_gdy_xhat_tail)
 
             comptime for s in range(NUM_COLS):
                 comptime col_base = s * BLOCK_SIZE
@@ -1884,8 +1747,8 @@ def _ln_bwd_fused_finalize_gpu[
     for b in range(tid, num_blocks, BLOCK_SIZE):
         dg_thread += scratch_dgamma[unsafe_offset=base + b]
         db_thread += scratch_dbeta[unsafe_offset=base + b]
-    var dg = block.sum[block_size=BLOCK_SIZE](dg_thread)
-    var db = block.sum[block_size=BLOCK_SIZE](db_thread)
+    var dg = BlockReducer[BLOCK_SIZE].sum(dg_thread)
+    var db = BlockReducer[BLOCK_SIZE].sum(db_thread)
     if tid == 0:
         d_gamma_ptr[unsafe_offset=col] = (
             d_gamma_ptr[unsafe_offset=col].cast[DType.float32]() + dg
@@ -1973,134 +1836,6 @@ def _ln_dparam_finalize_gpu[
         d_beta_ptr[unsafe_offset=col] = (
             d_beta_ptr[unsafe_offset=col].cast[DType.float32]() + db
         ).cast[dtype]()
-
-
-def _layernorm_dgamma_dbeta_gpu[
-    dtype: DType,
-    BLOCK_SIZE: Int,
-    width: Int = 4,
-](
-    num_rows: Int,
-    channels: Int,
-    tid: Int,
-    stride: Int,
-    block_col: Int,
-    d_output_ptr: ImmutKernelPtr[dtype],
-    input_ptr: ImmutKernelPtr[dtype],
-    mean_ptr: ImmutKernelPtr[DType.float32],
-    rstd_ptr: ImmutKernelPtr[DType.float32],
-    d_gamma_ptr: MutKernelPtr[dtype],
-    d_beta_ptr: MutKernelPtr[dtype],
-) -> None:
-    # Channel-parallel parameter gradients (mirrors matmul_bias_bwd_gpu): each
-    # block owns channel tiles and reduces over all rows with block.sum, so a
-    # single thread writes each channel. No atomics, no cross-block sharing.
-    # d_gamma[c] = sum_r dy[r, c] * x_hat[r, c]; d_beta[c] = sum_r dy[r, c].
-    var num_tiles = ceildiv(channels, width)
-    for tile in range(block_col, num_tiles, stride):
-        var base = tile * width
-        if base + width <= channels:
-            var acc_dgamma = SIMD[DType.float32, width](0.0)
-            var acc_dbeta = SIMD[DType.float32, width](0.0)
-            for r in range(tid, num_rows, BLOCK_SIZE):
-                var off = r * channels + base
-                var dy = (
-                    (d_output_ptr.unsafe_offset(off))
-                    .unsafe_load[width=width]()
-                    .cast[DType.float32]()
-                )
-                var x = (
-                    (input_ptr.unsafe_offset(off))
-                    .unsafe_load[width=width]()
-                    .cast[DType.float32]()
-                )
-                var x_hat = (x - mean_ptr[unsafe_offset=r]) * rstd_ptr[
-                    unsafe_offset=r
-                ]
-                acc_dgamma = fma(dy, x_hat, acc_dgamma)
-                acc_dbeta += dy
-            var sum_dgamma = SIMD[DType.float32, width](0.0)
-            var sum_dbeta = SIMD[DType.float32, width](0.0)
-            comptime for i in range(width):
-                sum_dgamma[i] = block.sum[block_size=BLOCK_SIZE](acc_dgamma[i])
-                sum_dbeta[i] = block.sum[block_size=BLOCK_SIZE](acc_dbeta[i])
-            if tid == 0:
-                # Accumulate into existing grads (matches the CPU path and the
-                # old atomic accumulate-into-buffer behavior).
-                var prev_dgamma = (
-                    (d_gamma_ptr.unsafe_offset(base))
-                    .unsafe_load[width=width]()
-                    .cast[DType.float32]()
-                )
-                var prev_dbeta = (
-                    (d_beta_ptr.unsafe_offset(base))
-                    .unsafe_load[width=width]()
-                    .cast[DType.float32]()
-                )
-                (d_gamma_ptr.unsafe_offset(base)).unsafe_store(
-                    (prev_dgamma + sum_dgamma).cast[dtype]()
-                )
-                (d_beta_ptr.unsafe_offset(base)).unsafe_store(
-                    (prev_dbeta + sum_dbeta).cast[dtype]()
-                )
-        else:
-            # Ragged tail. Loop bounds depend only on `base`, so every thread
-            # reaches block.sum uniformly.
-            for c in range(base, channels):
-                var acc_dgamma = Scalar[DType.float32](0.0)
-                var acc_dbeta = Scalar[DType.float32](0.0)
-                for r in range(tid, num_rows, BLOCK_SIZE):
-                    var off = r * channels + c
-                    var dy = d_output_ptr[unsafe_offset=off].cast[
-                        DType.float32
-                    ]()
-                    var x = input_ptr[unsafe_offset=off].cast[DType.float32]()
-                    var x_hat = (x - mean_ptr[unsafe_offset=r]) * rstd_ptr[
-                        unsafe_offset=r
-                    ]
-                    acc_dgamma += dy * x_hat
-                    acc_dbeta += dy
-                var sum_dgamma = block.sum[block_size=BLOCK_SIZE](acc_dgamma)
-                var sum_dbeta = block.sum[block_size=BLOCK_SIZE](acc_dbeta)
-                if tid == 0:
-                    d_gamma_ptr[unsafe_offset=c] = (
-                        d_gamma_ptr[unsafe_offset=c].cast[DType.float32]()
-                        + sum_dgamma
-                    ).cast[dtype]()
-                    d_beta_ptr[unsafe_offset=c] = (
-                        d_beta_ptr[unsafe_offset=c].cast[DType.float32]()
-                        + sum_dbeta
-                    ).cast[dtype]()
-
-
-def layernorm_dgamma_dbeta_gpu[
-    dtype: DType,
-    BLOCK_SIZE: Int,
-    width: Int = 4,
-](
-    d_output_ptr: ImmutKernelPtr[dtype],
-    input_ptr: ImmutKernelPtr[dtype],
-    mean_ptr: ImmutKernelPtr[DType.float32],
-    rstd_ptr: ImmutKernelPtr[DType.float32],
-    d_gamma_ptr: MutKernelPtr[dtype],
-    d_beta_ptr: MutKernelPtr[dtype],
-    batch_size: Int64,
-    seq_len: Int64,
-    channels: Int64,
-) -> None:
-    _layernorm_dgamma_dbeta_gpu[dtype, BLOCK_SIZE, width](
-        Int(batch_size * seq_len),
-        Int(channels),
-        Int(thread_idx.x),
-        Int(grid_dim.x),
-        Int(block_idx.x),
-        d_output_ptr,
-        input_ptr,
-        mean_ptr,
-        rstd_ptr,
-        d_gamma_ptr,
-        d_beta_ptr,
-    )
 
 
 @always_inline
@@ -2211,9 +1946,7 @@ def layernorm_bwd[
         # and it might be able to optimize the two kernel method to be as fast as the single kernel method.
         var device_ctx = ctx
         var num_rows = Int(batch_size * seq_len)
-        var num_sm = device_ctx.get_attribute(
-            DeviceAttribute.MULTIPROCESSOR_COUNT
-        )
+        var dev = DeviceInfo.get(device_ctx)
 
         # Kernel 1: d_input, one block per row tile (reduces over channels).
         # Dispatch aligned vs. scalar-fallback kernels at the host: the
@@ -2222,8 +1955,8 @@ def layernorm_bwd[
         # shapes satisfy this, but the equivalence suite's odd channel
         # counts (e.g. 767) don't, and would otherwise crash with
         # CUDA_ERROR_MISALIGNED_ADDRESS. See _layernorm_bwd_gpu.
-        var num_row_blocks = max(min(num_rows, SM_OVERPROVISION * num_sm), 1)
-        if Int(channels) % width == 0:
+        var num_row_blocks = grid_rows(dev, num_rows, SM_OVERPROVISION)
+        if is_aligned[dtype, width](Int(channels)):
             comptime dinput_kernel = layernorm_bwd_gpu[
                 dtype, BLOCK_SIZE, width, aligned=True
             ]
@@ -2515,15 +2248,13 @@ def layernorm_fused_residual_bwd[
                 "layernorm_fused_residual_bwd: channels exceeds the fused"
                 " backward kernel's CHANNELS_CAP"
             )
-        var num_sm = device_ctx.get_attribute(
-            DeviceAttribute.MULTIPROCESSOR_COUNT
-        )
+        var dev = DeviceInfo.get(device_ctx)
         # SM_OVERPROVISION*num_sm is a per-device constant (num_sm never
         # changes within a process), so it upper-bounds num_row_blocks for
         # every shape this process ever launches with — the scratch buffer
         # below is sized once from this bound and is safe to reuse forever.
-        var blocks_cap = SM_OVERPROVISION * num_sm
-        var num_row_blocks = max(min(num_rows, blocks_cap), 1)
+        var blocks_cap = SM_OVERPROVISION * dev.num_sm
+        var num_row_blocks = grid_rows(dev, num_rows, SM_OVERPROVISION)
 
         var dparam_scratch = _ln_bwd_dparam_scratch(
             2 * blocks_cap * CHANNELS_CAP, device_ctx
@@ -2536,7 +2267,7 @@ def layernorm_fused_residual_bwd[
         # Pass 1 (main): d_input + resid seed + per-block dgamma/dbeta partials.
         # Same aligned/scalar-fallback dispatch as the kernels this replaces;
         # see _layernorm_bwd_fused_gpu's docstring.
-        if ch % width == 0:
+        if is_aligned[dtype, width](ch):
             comptime fused_k = _layernorm_bwd_fused_gpu[
                 dtype,
                 BLOCK_SIZE,
