@@ -272,7 +272,7 @@ def test_union_makes_row_lists_rank_invariant() raises:
 
     def _run_rank(rank: Int) {imm}:
         try:
-            var z = ZeroContext["cpu", N](
+            var z = ZeroContext["cpu", N, CPU_CTX_TARGET](
                 rank=rank, zero_stage=2, ctx=ctx, cpu_coord=coord
             )
             var toks = heap_alloc[Scalar[DType.int32]](BT)
@@ -449,7 +449,7 @@ def test_divergent_range_lists_are_rejected() raises:
 
     def _run_rank(rank: Int) {imm}:
         try:
-            var z = ZeroContext["cpu", N](
+            var z = ZeroContext["cpu", N, CPU_CTX_TARGET](
                 rank=rank, zero_stage=2, ctx=ctx, cpu_coord=coord
             )
             var d = List[Int]()
@@ -479,7 +479,7 @@ def test_divergent_range_lists_are_rejected() raises:
 
     def _run_ok(rank: Int) {imm}:
         try:
-            var z = ZeroContext["cpu", N](
+            var z = ZeroContext["cpu", N, CPU_CTX_TARGET](
                 rank=rank, zero_stage=2, ctx=ctx, cpu_coord=coord
             )
             var d = List[Int]()
@@ -532,7 +532,7 @@ def _run_encoder_bucket[
 
     def _run_rank(rank: Int) {imm}:
         try:
-            var z = ZeroContext["cpu", N](
+            var z = ZeroContext["cpu", N, CPU_CTX_TARGET](
                 rank=rank, zero_stage=2, ctx=ctx, cpu_coord=coord
             )
             var toks = heap_alloc[Scalar[DType.int32]](BT)
