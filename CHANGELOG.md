@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - 2026-12-20
+
+### Changed
+
+- **Mojo 1.3.0 / MAX 26.8** (was 1.2.0 / 26.7). Closures use capture lists
+  (`{imm}`), `DeviceContext` is parametric on a `CompilationTarget`
+  (`GPT2[target, CT, WS]`, `ZeroContext[..., CT]`, `CPU_CTX_TARGET` /
+  `GPU_CTX_TARGET`), `Pointer` placeholders are `unsafe_dangling()`, custom ops'
+  `execute` drops `target`, the MAX Python layers moved to `max.nn` / `max.tensor` /
+  `max.functional`, and the cuBLAS entry points MAX dropped are bound in
+  `llmm/cublas_ext.mojo`. No numerics change intended: verify-cpu bit-identical,
+  verify-gpu within 4.4e-7. See `docs/ai/mojo_1_3_migration.md`.
+
+### Fixed
+
+- A dataloader shard that fails to open raises a catchable error again (it
+  aborted on the first Mojo 1.3 build); `split` skips absent planes by
+  comparing against the placeholder; `matmul` asserts at compile time that the
+  target string agrees with the context type; `scripts/test_log.py` parses the
+  Mojo 1.3 lowercase `TestSuite` lines (the old parser counted failures as 0);
+  attention equivalence tests choose TF32 tolerances from MAX's
+  `Accelerator().api`.
+
 ## [Unreleased] - 2026-09-28
 
 ### Added
