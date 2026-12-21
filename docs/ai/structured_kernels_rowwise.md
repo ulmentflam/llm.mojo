@@ -83,7 +83,38 @@ not slower. These early muon numbers are inside their own A/A; the earlier
 sentence that muon's PTX is "the same instruction sequence" was imprecise (see
 above: address setup only).
 
-F2_REMEASURE_PLACEHOLDER
+### F2 re-measurement (after the ftz fix, merged mojo-1.3 as baseline)
+
+SASS (ptxas -arch=sm_121a -O3, `bench_rowwise.mojo`): softmax_fwd fp32/bf16
+584 / 616 instructions (mojo-1.3: 592 / 624), fused_classifier fp32/bf16
+808 / 848; every `ex2` in the PTX is `ex2.approx.ftz.f32`, none non-ftz.
+`test_hal_reduce` (including the GPU fast_exp test, which still differs from
+host `exp`) passes; `fast_exp` is not used by the flash attention kernels.
+bf16 trainer, 74 steps, same window: val 3.5029523 before and after the ftz
+change, every step loss/val identical (flash attention is the default on GB10
+on this base, so the absolute value differs from V5's pre-flash 3.502808).
+
+Interleaved A/B, 22 rounds (old = mojo-1.3 kernels, new = this branch, bench
+`bench_rowwise 4096 2048 vocab`; each round old, new, old2 inside ONE gpu_slot
+call; per-run value = median of 5 blocks; paired ratios, median over rounds,
+bootstrap 95 % CI). The GPU was shared with the stratum tenant (about 93 %
+util) and other agents' jobs for the whole window, so the CIs are wide:
+
+| case | old us | new us | new/old median [95 % CI] | A/A median [CI] |
+|---|---|---|---|---|
+| softmax_fwd bf16 | 1656.3 | 1663.4 | 0.9989 [0.9735, 1.0312] | 1.0096 [0.8694, 1.0750] |
+| softmax_fwd fp32 | 3309.5 | 3283.2 | 0.9891 [0.9531, 1.0092] | 1.0020 [0.9902, 1.0169] |
+| fused_classifier bf16 | 1159.3 | 1154.6 | 0.9721 [0.8259, 1.0222] | 0.9845 [0.8997, 1.0204] |
+| fused_classifier fp32 | 2333.0 | 2347.3 | 1.0112 [0.9328, 1.0239] | 1.0165 [0.9963, 1.0408] |
+| softmax_bwd bf16 (identical SASS) | 2739.3 | 2704.1 | 0.9844 [0.9495, 0.9981] | 1.0001 |
+
+Every new/old median is at or below its A/A median plus noise, so by decision
+1 the hal route is not slower and no NVIDIA fallback to the old phase-1 kernel
+was added. The medians cannot resolve a 0.5 % effect under this contention
+(V5's 30-round softmax_fwd bf16 CI before the fix was [1.0002, 1.0125]); the
+instruction-level evidence (8 fewer SASS instructions than mojo-1.3) is what
+supports "not slower". Raw per-round data:
+scratchpad f3/ab_raw.jsonl.
 
 ## Numerics
 
