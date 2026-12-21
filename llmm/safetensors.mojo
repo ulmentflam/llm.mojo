@@ -304,14 +304,14 @@ struct SafetensorsFile:
         var file = open(path, "r")
         var len_bytes = file.read_bytes(_HEADER_LEN_BYTES)
         if len(len_bytes) < _HEADER_LEN_BYTES:
-            file.close()
+            file^.close()
             raise Error("safetensors error: truncated header length in " + path)
         var header_len = 0
         for i in range(_HEADER_LEN_BYTES):
             header_len |= Int(len_bytes[i]) << (8 * i)
 
         var header_bytes = file.read_bytes(header_len)
-        file.close()
+        file^.close()
         if len(header_bytes) < header_len:
             raise Error("safetensors error: truncated JSON header in " + path)
 
@@ -397,7 +397,7 @@ struct SafetensorsFile:
         var seek_pos = self.data_start + info.offset_begin
         _ = file.seek(Int(seek_pos))
         var raw = file.read_bytes(info.num_bytes())
-        file.close()
+        file^.close()
         if len(raw) < info.num_bytes():
             raise Error(
                 "safetensors error: truncated tensor data for '" + name + "'"
@@ -484,7 +484,7 @@ def read_hf_gpt2_config(config_json_path: String) raises -> CheckpointConfig:
     """
     var file = open(config_json_path, "r")
     var raw = file.read_bytes()  # size defaults to -1: read to EOF.
-    file.close()
+    file^.close()
     var text = String(unsafe_from_utf8=raw)
 
     var vocab_size = _find_hf_config_field(text, "vocab_size")
@@ -594,7 +594,7 @@ def read_hf_arch(config_json_path: String) raises -> HfArch:
     """Read model_type, llm_mojo_arch_flags and attn_scale from config.json."""
     var file = open(config_json_path, "r")
     var raw = file.read_bytes()
-    file.close()
+    file^.close()
     var text = String(unsafe_from_utf8=raw)
 
     var model_type = _find_hf_config_token(text, "model_type")

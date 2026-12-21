@@ -80,7 +80,7 @@ def _fill_batch(x: MutMemPtr[DType.int32], y: MutMemPtr[DType.int32]):
 
 
 def _run_two_steps(
-    ctx: DeviceContext,
+    ctx: DeviceContext[],
     stall: Bool,
     out_grads: MutMemPtr[DType.float32],
 ) raises:

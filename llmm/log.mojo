@@ -246,8 +246,10 @@ struct Log(Copyable, Movable):
             if self.timestamps:
                 var stamp = "[" + self._seconds() + "s] "
                 while stamp.byte_length() < 11:
-                    stamp = " " + stamp
-                body = self.style.dim(stamp) + body
+                    var padded = " " + stamp
+                    stamp = padded^
+                var stamped = self.style.dim(stamp) + body
+                body = stamped^
             # Clear a counter line a redraw may have left the cursor on.
             print((REDRAW if redraw_in_place() else "") + body)
 

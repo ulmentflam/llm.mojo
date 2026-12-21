@@ -41,7 +41,7 @@ from train_gpt2 import GPT2, Parameters, GPT2_DTYPE, UNTIED_HEAD
 def dump_tensor[
     dtype: DType
 ](
-    ctx: DeviceContext, ptr: MutMemPtr[dtype], n: Int, path: String
+    ctx: DeviceContext[], ptr: MutMemPtr[dtype], n: Int, path: String
 ) raises -> None:
     var host_buf = ctx.enqueue_create_host_buffer[dtype](n)
     ctx.enqueue_copy(
@@ -63,7 +63,7 @@ def dump_tensor[
     write_buffer[DType.float32](
         file, rebind[MutMemPtr[DType.float32]](f32.as_unsafe_any_origin()), n
     )
-    file.close()
+    file^.close()
     f32.unsafe_free()
     _ = host_buf^
 
@@ -71,7 +71,7 @@ def dump_tensor[
 def dump_global[
     dtype: DType
 ](
-    ctx: DeviceContext,
+    ctx: DeviceContext[],
     ptr: MutMemPtr[dtype],
     n: Int,
     out_dir: String,
@@ -89,7 +89,7 @@ def _zero_pad2(n: Int) -> String:
 def dump_per_layer[
     dtype: DType
 ](
-    ctx: DeviceContext,
+    ctx: DeviceContext[],
     ptr: MutMemPtr[dtype],
     num_layer: Int,
     per_layer_n: Int,
@@ -156,7 +156,7 @@ def main() raises:
         rebind[MutMemPtr[DType.int32]](dbg_y.as_unsafe_any_origin()),
         dB * dT,
     )
-    state_file.close()
+    state_file^.close()
     state_header.unsafe_free()
 
     # Optional argv override: <out_dir> [T] [B]. Default is the fixed debug

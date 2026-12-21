@@ -63,7 +63,7 @@ def run_profile[
 ](
     B: Int, T: Int, num_layers: Int, num_steps: Int, trace_path: String
 ) raises -> None:
-    var ctx: DeviceContext
+    var ctx: DeviceContext[]
     comptime if is_cpu[target]():
         ctx = DeviceContext(api="cpu")
     else:
