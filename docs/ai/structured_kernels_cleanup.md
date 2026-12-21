@@ -75,7 +75,11 @@ byte-identical after name normalisation (3 `.param`s, 0 `globaltimer`); with the
 
 `_assert_ctx_matches_target[target](ctx)` now guards every public matmul entry point that has both
 (`matmul_fwd_lowp/fp4`, `matmul_bias_bwd`, `matmul_bwd`, `matmul_lm_head_fwd/bwd_tile`, d_input/d_weight/bwd for lowp and fp4),
-not only fwd/d_input/d_weight. The original d_input/d_weight guard had demoted their docstrings to dead string literals;
+not only fwd/d_input/d_weight, plus (I2, V4 L2) the three direct vendor GEMMs `lowp_gemm_devscale`,
+`lowp_gemm_fp4` and `bf16_control_gemm`. Compile-fail probe (`target="gpu"` + `DeviceContext[CPU_CTX_TARGET]`):
+`bf16_control_gemm` now fails with the guard message and built silently before; for `lowp_gemm_devscale` / `lowp_gemm_fp4`
+the same pairing is rejected before and after, but by the downstream `compile_function` constraint (the L1 masking), so the
+guard there is defence in depth, not a new rejection. The original d_input/d_weight guard had demoted their docstrings to dead string literals;
 the guard now sits below the docstring. Attention (Metal GEMM call sites) is requested from C1/C2.
 
 ## 5. Gates
