@@ -3,9 +3,9 @@
 Times, in ONE process (so ambient GPU load cancels in the ratios), the REAL
 GPT-2 124M linear-layer shapes for three arms:
 
-  * `linalg.matmul[transpose_b=True, target="gpu"]` in bf16  (the CURRENT path
+  * `linalg.matmul[transpose_b=True]` in bf16  (the CURRENT path
     matmul_fwd's Metal branch takes),
-  * `linalg.matmul[transpose_b=True, target="gpu"]` in fp32  (to quantify the
+  * `linalg.matmul[transpose_b=True]` in fp32  (to quantify the
     bf16 headroom the current path is / isn't getting),
   * a hand-written register-tiled SIMD GEMM (fp32 accumulate, no tensor cores)
     — "Plan B", because Mojo's `layout.tensor_core.TensorCore` MMA store_d does
@@ -28,7 +28,7 @@ Run under the shared GPU lock:
 from std.math import ceildiv, sqrt
 from std.time import global_perf_counter_ns
 from layout import TileTensor
-from layout.tile_layout import row_major
+from layout.layout import row_major
 from layout.tile_tensor import stack_allocation
 from linalg.matmul import matmul
 from max.gpu.host import DeviceContext
@@ -83,12 +83,12 @@ def gemm_simd_kernel[
     var block_row = Int(block_idx.y) * BM
     var block_col = Int(block_idx.x) * BN
 
-    var a_sh = stack_allocation[
-        in_dtype, address_space=AddressSpace.SHARED
-    ](row_major[BM, BK]())
-    var b_sh = stack_allocation[
-        in_dtype, address_space=AddressSpace.SHARED
-    ](row_major[BK, BN]())
+    var a_sh = stack_allocation[in_dtype, address_space=AddressSpace.SHARED](
+        row_major[BM, BK]()
+    )
+    var b_sh = stack_allocation[in_dtype, address_space=AddressSpace.SHARED](
+        row_major[BK, BN]()
+    )
 
     var acc = Array[Float32, TM * TN](fill=0.0)
 
@@ -213,7 +213,7 @@ def linalg_gemm[
         Span[Scalar[dtype], ImmutAnyOrigin](unsafe_ptr=b_ptr, length=N * K),
         row_major(N, K),
     )
-    matmul[transpose_b=True, target="gpu"](c, a, b, ctx=ctx)
+    matmul[transpose_b=True](c, a, b, ctx=ctx)
 
 
 # ===----------------------------------------------------------------------=== #
