@@ -863,7 +863,7 @@ struct MuonUpdate:
         weight_decay: Scalar[dtype],
         grad_scale: Scalar[dtype],
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
         var rows = Int(params.shape()[0])
         var cols = Int(params.shape()[1])
         if Int(grads.shape()[0]) != rows or Int(grads.shape()[1]) != cols:

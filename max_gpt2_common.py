@@ -1,7 +1,7 @@
 """Shared plumbing for the MAX GPT-2 inference scaffolds.
 
-Everything here is model-API agnostic, so the stable graph scaffold
-(`infer_gpt2_max_graph.py`) and the experimental eager scaffold
+Everything here is model-API agnostic, so the graph scaffold
+(`infer_gpt2_max_graph.py`) and the eager scaffold
 (`infer_gpt2_max_eager.py`) share one checkpoint reader, one tokenizer, one
 sampler and one generation loop. The two scaffolds differ only in how they
 build and run the forward pass, which is the part left to implement.

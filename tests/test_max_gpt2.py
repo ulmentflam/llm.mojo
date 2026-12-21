@@ -47,8 +47,8 @@ from max_gpt2_common import (
 from max.driver import CPU, Buffer
 from max.dtype import DType
 from max.engine import InferenceSession
-from max.experimental.nn import Module
-from max.experimental.tensor import Tensor
+from max.nn import Module
+from max.tensor import Tensor
 from max.graph import DeviceRef, Graph, TensorType
 from tests._sampler_reference import coin_sweep, make_logits, sample_softmax_c
 

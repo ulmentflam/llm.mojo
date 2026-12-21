@@ -1,4 +1,4 @@
-"""GPT-2 inference on MAX's stable graph API (max.nn + max.graph).
+"""GPT-2 inference on MAX's graph API (max.nn.legacy + max.graph).
 
 The module tree, checkpoint loading, graph construction, compilation and the
 sampling loop are wired up; the forward math (every `__call__` marked TODO) is
@@ -9,7 +9,7 @@ llmm_gelu. The eager-API twin is
 How the pieces fit:
 
     load_checkpoint()  -> float32 numpy weights keyed by canonical names
-    GPT2(...)          -> max.nn.Module tree whose state-dict keys match them
+    GPT2(...)          -> max.nn.legacy.Module tree whose state-dict keys match them
     build_graph()      -> traces GPT2.__call__ over a symbolic [1, seq_len]
                           int64 input into a max.graph.Graph
     session.load()     -> compiles the graph, binding weights by name
@@ -42,7 +42,10 @@ from max.graph import (
     TensorValue,
     ops,
 )
-from max.nn import Embedding, LayerList, LayerNorm, Linear, Module
+
+# MAX 26.8 moved the graph-API layers to max.nn.legacy (max.nn is now the eager
+# API, see infer_gpt2_max_eager.py); legacy is slated for removal in MAX 27.1.
+from max.nn.legacy import Embedding, LayerList, LayerNorm, Linear, Module
 
 from max_gpt2_common import (
     ATTENTION_OP,

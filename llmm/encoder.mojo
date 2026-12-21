@@ -114,8 +114,7 @@ def encoder_fwd_cpu[
     var rows_per_worker = ceildiv(total_rows, max_workers)
     var num_workers = ceildiv(total_rows, rows_per_worker)
 
-    @__parameter
-    def _worker(w: Int):
+    def _worker(w: Int) {imm}:
         var base_row = w * rows_per_worker
         var count_row = min(rows_per_worker, total_rows - base_row)
 
@@ -136,7 +135,7 @@ def encoder_fwd_cpu[
 
             vectorize[width, unroll_factor=4](channels, _simd)
 
-    traced_parallelize["encoder_fwd", _worker](num_workers)
+    traced_parallelize["encoder_fwd"](_worker, num_workers)
 
 
 @always_inline
@@ -240,7 +239,7 @@ def encoder_fwd[
     seq_len: Int,
     channels: Int,
     ctx: DeviceContext,
-) capturing raises:
+) raises:
     comptime if is_cpu[target]():
         comptime width = simd_width_of[dtype]()
         encoder_fwd_cpu[dtype, width, use_wpe=use_wpe](
@@ -313,7 +312,7 @@ struct EncoderFwd:
         seq_len: Int64,
         channels: Int64,
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
         if output.size() != Int(batch_size * seq_len * channels):
             raise Error("output size mismatch")
         if inp.size() != Int(batch_size * seq_len):
@@ -673,8 +672,7 @@ def wte_backward_cpu[
     var buckets_per_worker = ceildiv(num_buckets, max_workers)
     var num_workers = ceildiv(num_buckets, buckets_per_worker)
 
-    @__parameter
-    def _worker(w: Int):
+    def _worker(w: Int) {imm}:
         var base = w * buckets_per_worker
         var count = min(buckets_per_worker, num_buckets - base)
 
@@ -731,7 +729,7 @@ def wte_backward_cpu[
 
                 vectorize[width, unroll_factor=4](c_len, _simd)
 
-    traced_parallelize["wte_backward", _worker](num_workers)
+    traced_parallelize["wte_backward"](_worker, num_workers)
 
 
 def wpe_backward_cpu[
@@ -748,8 +746,7 @@ def wpe_backward_cpu[
     var t_per_worker = ceildiv(seq_len, max_workers)
     var num_workers = ceildiv(seq_len, t_per_worker)
 
-    @__parameter
-    def _worker(w: Int):
+    def _worker(w: Int) {imm}:
         var base_t = w * t_per_worker
         var count_t = min(t_per_worker, seq_len - base_t)
 
@@ -785,7 +782,7 @@ def wpe_backward_cpu[
 
             vectorize[width, unroll_factor=4](channels, _simd)
 
-    traced_parallelize["wpe_backward", _worker](num_workers)
+    traced_parallelize["wpe_backward"](_worker, num_workers)
 
 
 @always_inline
@@ -1058,7 +1055,7 @@ def encoder_bwd[
     channels: Int,
     ctx: DeviceContext,
     include_wpe: Bool = True,
-) capturing raises:
+) raises:
     # `include_wpe=False` computes only the wte half. The row-sparse encoder
     # backward calls this once per row-chunk, and dwpe does not depend on the
     # chunk at all — computing it every chunk would accumulate it N_chunks
@@ -1183,7 +1180,7 @@ struct EncoderBwd:
         seq_len: Int64,
         channels: Int64,
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
         if dwte.size() != Int(dwte.shape()[0]) * Int(channels):
             raise Error("dwte size mismatch")
         if dwpe.size() != Int(seq_len * channels):

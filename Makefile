@@ -254,9 +254,9 @@ help:
 	@echo "  build-infer      Compile infer_gpt2.mojo to build/infer_gpt2 (fp32/CPU-capable)"
 	@echo "  build-infer-bf16 Compile the bf16 (-D LLMM_BF16) inference binary, build/infer_gpt2_bf16"
 	@echo "  build-infer-fp8  Compile the fp8 (-D LLMM_PRECISION=fp8) inference binary, build/infer_gpt2_fp8"
-	@echo "  infer-max-graph  GPT-2 generation on MAX's stable graph API (infer_gpt2_max_graph.py;"
+	@echo "  infer-max-graph  GPT-2 generation on MAX's graph API (infer_gpt2_max_graph.py;"
 	@echo "                   ARGS=\"--device gpu -n 128 --prompt ...\" pass-through)"
-	@echo "  infer-max-eager  GPT-2 generation on MAX's experimental eager API (infer_gpt2_max_eager.py;"
+	@echo "  infer-max-eager  GPT-2 generation on MAX's eager API (infer_gpt2_max_eager.py;"
 	@echo "                   ARGS=\"--mode eager|compiled ...\" pass-through)"
 	@echo "  verify-fp8-grads Build both grad-dump binaries, dump 148 param-grad tensors fp8 vs"
 	@echo "                   bf16 on the fixed debug-state batch, and run the recalibrated"
@@ -627,8 +627,8 @@ $(INFER_BIN_UNTIED): $(INFER_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES)
 infer-untied: $(INFER_BIN_UNTIED)
 	./$(INFER_BIN_UNTIED) $(CHECKPOINT) $(ARGS)
 
-# GPT-2 inference on MAX's Python APIs: the stable graph API (max.nn +
-# max.graph) and the experimental eager API (max.experimental), sharing
+# GPT-2 inference on MAX's Python APIs: the graph API (max.nn.legacy +
+# max.graph) and the eager API (max.nn + max.tensor), sharing
 # max_gpt2_common.py. They depend on build-mojo because their llmm_attention /
 # llmm_gelu helpers load the kernel package. tests/test_max_gpt2.py holds their
 # acceptance tests against a Hugging Face GPT-2 reference.

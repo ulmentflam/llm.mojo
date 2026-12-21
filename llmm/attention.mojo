@@ -768,8 +768,7 @@ def attention_fwd_cpu[
     var heads_per_worker = ceildiv(total_heads, max_workers)
     var num_workers = ceildiv(total_heads, heads_per_worker)
 
-    @__parameter
-    def _worker(worker_index: Int):
+    def _worker(worker_index: Int) {imm}:
         var base = worker_index * heads_per_worker
         var count = min(heads_per_worker, total_heads - base)
         for local in range(count):
@@ -787,7 +786,7 @@ def attention_fwd_cpu[
                 attention_scale,
             )
 
-    traced_parallelize["attention_fwd", _worker](num_workers)
+    traced_parallelize["attention_fwd"](_worker, num_workers)
 
 
 # ===----------------------------------------------------------------------=== #
@@ -1591,7 +1590,7 @@ def attention_fwd_gemm[
     ctx: DeviceContext,
     cache: Optional[KVCachePtr] = None,
     head_max: Optional[MutKernelPtr[DType.float32]] = None,
-) capturing raises:
+) raises:
     var B = Int(batch_size)
     var NH = Int(num_heads)
     var T = Int(seq_len)
@@ -1831,7 +1830,7 @@ def attention_fwd[
     q_mul: Float32 = 1.0,
     rot_table: ImmutKernelPtr[DType.float32] = null_immut_ptr[DType.float32](),
     rot_rows: Int = 0,
-) capturing raises:
+) raises:
     var qkv_mut = rebind[MutKernelPtr[dtype]](qkv_ptr)
     var dst_ptrs = List[MutKernelPtr[dtype]]()
     dst_ptrs.append(q_ptr)
@@ -1922,7 +1921,7 @@ def attention_fwd[
     ctx: DeviceContext,
     cache: Optional[KVCachePtr] = None,
     head_max: Optional[MutKernelPtr[DType.float32]] = None,
-) capturing raises:
+) raises:
     comptime if is_cpu[target]():
         comptime simd_width = simd_width_of[dtype]()
         attention_fwd_cpu[
@@ -2063,7 +2062,7 @@ struct AttentionFwd:
         seq_len: Int64,
         head_dim: Int64,
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
         if output.size() != Int(batch_size * num_heads * seq_len * head_dim):
             raise Error("output size mismatch")
         if q.size() != Int(batch_size * num_heads * seq_len * head_dim):
@@ -2268,8 +2267,7 @@ def attention_bwd_cpu[
     var heads_per_worker = ceildiv(total_heads, max_workers)
     var num_workers = ceildiv(total_heads, heads_per_worker)
 
-    @__parameter
-    def _worker(worker_index: Int):
+    def _worker(worker_index: Int) {imm}:
         var base = worker_index * heads_per_worker
         var count = min(heads_per_worker, total_heads - base)
         for local in range(count):
@@ -2290,7 +2288,7 @@ def attention_bwd_cpu[
                 attention_scale,
             )
 
-    traced_parallelize["attention_bwd", _worker](num_workers)
+    traced_parallelize["attention_bwd"](_worker, num_workers)
 
 
 @always_inline
@@ -3124,7 +3122,7 @@ def attention_bwd[
     q_mul: Float32 = 1.0,
     rot_table: ImmutKernelPtr[DType.float32] = null_immut_ptr[DType.float32](),
     rot_rows: Int = 0,
-) capturing raises:
+) raises:
     # 1. Split heads backward: split d_attn_merged into d_attn
     merge_bwd[dtype, target](
         d_attn_merged_ptr,
@@ -4654,7 +4652,7 @@ def _attention_bmm_kvgrad[
     T: Int,
     hd: Int,
     ctx: DeviceContext,
-) capturing raises:
+) raises:
     # NOTE: No longer on the Metal backward path. dK/dV now use the fused
     # transpose_a kernel `_launch_headout4_transA` (dK = dSᵀ·Q, dV = Pᵀ·dO in one
     # launch each, zero transpose passes), which is ~2.4× faster than this generic
@@ -4696,7 +4694,7 @@ def _attention_bmm_scoreout[
     T: Int,
     hd: Int,
     ctx: DeviceContext,
-) capturing raises:
+) raises:
     # C[T,T] = A[T,hd] · B[T,hd]ᵀ, all heads batched. out_dtype selects the
     # written-out precision: bf16 for QKᵀ (feeds only exp in the P recompute) and
     # (optionally) fp32 for dO·Vᵀ. cuBLAS writes the fp32 accumulator straight
@@ -4753,7 +4751,7 @@ def _attention_bmm_headout[
     T: Int,
     hd: Int,
     ctx: DeviceContext,
-) capturing raises:
+) raises:
     # C[T,hd] = A[T,T] · B[T,hd], all heads batched. dQ = dS·K (the 1/√d scale is
     # already folded into dS); also the forward A·V. No epilogue.
     # Metal: use the 4-rows-per-thread batched kernel. BM=64 rows per block with
@@ -4797,7 +4795,7 @@ def attention_bwd_gemm[
     head_dim: Int64,
     ctx: DeviceContext,
     cache: Optional[KVCachePtr] = None,
-) capturing raises:
+) raises:
     var B = Int(batch_size)
     var NH = Int(num_heads)
     var T = Int(seq_len)
@@ -4894,8 +4892,7 @@ def attention_bwd_gemm[
     comptime SM_OVERPROVISION = 32
     var num_sm = device_ctx.get_attribute(DeviceAttribute.MULTIPROCESSOR_COUNT)
 
-    @__parameter
-    def _grid(work: Int) -> Int:
+    def _grid(work: Int) {imm} -> Int:
         return max(min(ceildiv(work, BLOCK_SIZE), SM_OVERPROVISION * num_sm), 1)
 
     # Env-gated per-phase timing (LLMM_ATTN_PROFILE build): inserts synchronize
@@ -5140,7 +5137,7 @@ def attention_bwd[
     head_dim: Int64,
     ctx: DeviceContext,
     cache: Optional[KVCachePtr] = None,
-) capturing raises:
+) raises:
     comptime if is_cpu[target]():
         comptime simd_width = simd_width_of[dtype]()
         attention_bwd_cpu[dtype, simd_width, use_soft_exp](
@@ -5387,7 +5384,7 @@ struct AttentionBwd:
         seq_len: Int64,
         head_dim: Int64,
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
         if d_q.size() != Int(batch_size * num_heads * seq_len * head_dim):
             raise Error("d_q size mismatch")
         if d_k.size() != Int(batch_size * num_heads * seq_len * head_dim):

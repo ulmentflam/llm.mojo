@@ -697,8 +697,7 @@ def test_multi_cpu_reducescatter_buckets() raises:
     # Expected: for each global flat index f covered by a bucket, the owning
     # rank's shard[f - r*opt] == sum_k (k+1)*(f+1) == 10*(f+1). Uncovered
     # indices stay 0. Covered flats: [0,16), [16,20), [40,56).
-    @__parameter
-    def _covered(f: Int) -> Bool:
+    def _covered(f: Int) {imm} -> Bool:
         return (f < 20) or (f >= 40 and f < 56)
 
     for r in range(WORLD_SIZE):

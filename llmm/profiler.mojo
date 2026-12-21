@@ -95,24 +95,18 @@ def current_thread_id() -> UInt64:
 # so a profiling binary run without that env var still just does the work.
 @always_inline
 def traced_parallelize[
-    origins: OriginSet,
-    //,
     label: StaticString,
-    work_fn: def(Int) raises capturing[origins] -> None,
-](num_workers: Int) raises -> None:
-    # Mojo 1.1 dropped the `sync_parallelize[fn](n)` parameter form; it takes
-    # the body as a runtime closure. Keeping `work_fn` a parameter here spares
-    # every kernel call site the migration, and this capture-free adapter is
-    # all the unified API needs.
-    def _work(i: Int) raises:
-        work_fn(i)
-
+    F: def(Int) raises -> None,
+](work_fn: F, num_workers: Int) raises -> None:
+    # Mojo 1.3 removed `capturing` and `@parameter` closures: a closure is a
+    # value with an explicit capture list (`def _worker(w: Int) {imm}:`), so
+    # the body is a runtime argument here, as it is for `sync_parallelize`.
     comptime if not is_defined["LLMM_TRACE"]():
-        sync_parallelize(_work, num_workers)
+        sync_parallelize(work_fn, num_workers)
     else:
         var path = getenv("LLMM_THREAD_TRACE")
         if path == "":
-            sync_parallelize(_work, num_workers)
+            sync_parallelize(work_fn, num_workers)
             return
 
         var starts = heap_alloc[UInt64](num_workers)

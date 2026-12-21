@@ -1,6 +1,5 @@
 from std.ffi import _get_global_or_null, external_call
 from max.gpu.host import DeviceContext
-from std.memory import UnsafePointer
 from std.memory.alloc import unsafe_alloc
 from std.time import perf_counter_ns
 

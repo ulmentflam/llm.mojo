@@ -7,7 +7,6 @@ from comm.allgather import allgather
 from std.collections import Array
 from max.gpu import block_dim, block_idx, thread_idx
 from layout import TileTensor, TensorLayout
-from std.memory import UnsafePointer
 from max.gpu.host.info import is_cpu
 from max.gpu.host import DeviceContext, DeviceBuffer, HostBuffer
 from llmm.vendor import has_nvidia_gpu_accelerator

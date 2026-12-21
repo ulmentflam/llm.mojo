@@ -151,8 +151,7 @@ def softmax_fwd_cpu[
     var rows_per_worker = ceildiv(total, max_workers)
     var num_workers = ceildiv(total, rows_per_worker)
 
-    @__parameter
-    def _worker(w: Int):
+    def _worker(w: Int) {imm}:
         var base = w * rows_per_worker
         var count = min(rows_per_worker, total - base)
         for local in range(count):
@@ -165,7 +164,7 @@ def softmax_fwd_cpu[
                 Int(vocab_size_padded),
             )
 
-    traced_parallelize["softmax_fwd", _worker](num_workers)
+    traced_parallelize["softmax_fwd"](_worker, num_workers)
 
 
 @always_inline
@@ -314,7 +313,7 @@ def softmax_fwd[
     vocab_size: Int64,  # Our V
     vocab_size_padded: Int64,  # Our Vp
     ctx: DeviceContext,
-) capturing raises:
+) raises:
     comptime if is_cpu[target]():
         comptime simd_width = simd_width_of[dtype]()
         softmax_fwd_cpu[dtype, simd_width](
@@ -366,7 +365,7 @@ struct SoftmaxFwd:
         vocab_size: Int64,  # Our V
         vocab_size_padded: Int64,  # Our Vp
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
         if probs.size() != Int(batch_size * seq_len * vocab_size_padded):
             raise Error(
                 "probs must have the same size as batch_size * seq_len *"
@@ -517,8 +516,7 @@ def softmax_bwd_cpu[
     var rows_per_worker = ceildiv(total, max_workers)
     var num_workers = ceildiv(total, rows_per_worker)
 
-    @__parameter
-    def _worker(w: Int):
+    def _worker(w: Int) {imm}:
         var base = w * rows_per_worker
         var count = min(rows_per_worker, total - base)
         for local in range(count):
@@ -532,7 +530,7 @@ def softmax_bwd_cpu[
                 Int(vocab_size_padded),
             )
 
-    traced_parallelize["softmax_bwd", _worker](num_workers)
+    traced_parallelize["softmax_bwd"](_worker, num_workers)
 
 
 @always_inline
@@ -641,7 +639,7 @@ def softmax_bwd[
     vocab_size: Int64,  # Our V
     vocab_size_padded: Int64,  # Our Vp
     ctx: DeviceContext,
-) capturing raises:
+) raises:
     comptime if is_cpu[target]():
         comptime simd_width = simd_width_of[dtype]()
         softmax_bwd_cpu[dtype, simd_width](
@@ -696,7 +694,7 @@ struct SoftmaxBwd:
         vocab_size: Int64,  # Our V
         vocab_size_padded: Int64,  # Our Vp
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
         if d_logits.size() != Int(batch_size * seq_len * vocab_size_padded):
             raise Error(
                 "d_logits must have the same size as batch_size * seq_len *"

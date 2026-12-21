@@ -509,7 +509,7 @@ struct QkRowsFwd:
         head_dim: Int64,
         q_mul: Float32,
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
         qk_rows_fwd[dtype, target, do_norm](
             q.unsafe_ptr(),
             k.unsafe_ptr(),
@@ -539,7 +539,7 @@ struct QkRowsBwd:
         head_dim: Int64,
         q_mul: Float32,
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
         qk_rows_bwd[dtype, target, do_norm](
             dq.unsafe_ptr(),
             dk.unsafe_ptr(),

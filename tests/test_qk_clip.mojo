@@ -432,8 +432,7 @@ def test_gpt2_qk_clip_end_to_end() raises:
         var params = ctx.enqueue_create_host_buffer[GPT2_DTYPE](MODEL_PARAMS)
         ctx.synchronize()
 
-        @__parameter
-        def read_hm() raises -> List[Float32]:
+        def read_hm() raises {imm} -> List[Float32]:
             model.ctx.synchronize()
             model.head_max_buf.enqueue_copy_to(hm)
             ctx.synchronize()

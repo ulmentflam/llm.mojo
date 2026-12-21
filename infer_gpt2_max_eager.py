@@ -1,4 +1,4 @@
-"""GPT-2 inference on MAX's experimental eager API (max.experimental).
+"""GPT-2 inference on MAX's eager API (max.nn + max.tensor + max.functional).
 
 The module tree, checkpoint loading, device placement, the eager/compiled
 execution switch and the sampling loop are wired up; the forward math (every
@@ -14,7 +14,8 @@ The same `forward` body serves both modes:
     --mode compiled  Module.compile() traces forward once over a symbolic
                      [1, seq_len] input into a graph and compiles it
 
-max.experimental is explicitly unstable; expect renames on MAX upgrades.
+This API lived in max.experimental until MAX 26.8 graduated it to max.nn /
+max.tensor / max.functional; expect further renames on MAX upgrades.
 
 Run:
 
@@ -29,9 +30,9 @@ from __future__ import annotations
 import numpy as np
 from max.driver import CPU, Accelerator, Device, accelerator_count
 from max.dtype import DType
-from max.experimental import functional as F
-from max.experimental.nn import Embedding, LayerNorm, Linear, Module, ModuleList
-from max.experimental.tensor import Tensor, default_dtype
+from max import functional as F
+from max.nn import Embedding, LayerNorm, Linear, Module, ModuleList
+from max.tensor import Tensor, default_dtype
 from max.graph import AlgebraicDim, DeviceRef, Dim, TensorType, ops
 
 from max_gpt2_common import (
@@ -47,7 +48,7 @@ from max_gpt2_common import (
     run_generation,
 )
 
-# Compute dtype. max.experimental defaults new tensors to bfloat16, so the
+# Compute dtype. MAX's eager Tensor defaults new tensors to bfloat16, so the
 # model is built under an explicit default to match the float32 loader (and
 # the graph scaffold's DTYPE).
 DTYPE = DType.float32

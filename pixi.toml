@@ -16,11 +16,11 @@ version = "0.1.0"
 [system-requirements]
 macos = "14.0"
 
-# mojo and max are a matched pair (mojo 1.2.0 pins mblack ==26.7.0), so bump the
+# mojo and max are a matched pair (mojo 1.3.0 pins mblack ==26.8.0), so bump the
 # two together, and off the stable `max` channel.
 [dependencies]
-mojo = "1.2.0.*"
-max = "26.7.*"
+mojo = "1.3.0.*"
+max = "26.8.*"
 python = ">=3.10,<3.13"
 pytorch = ">=2.2"
 numpy = ">=1.26"

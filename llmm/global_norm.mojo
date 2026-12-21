@@ -62,8 +62,7 @@ def global_norm_squared_cpu[
     var num_workers = ceildiv(num_params, chunk)
     var partials = heap_alloc[Scalar[DType.float32]](num_workers)
 
-    @__parameter
-    def _worker(w: Int):
+    def _worker(w: Int) {imm}:
         var base = w * chunk
         var count = min(chunk, num_params - base)
         var worker_partial = partials.unsafe_offset(w)
@@ -82,7 +81,7 @@ def global_norm_squared_cpu[
 
         vectorize[width, unroll_factor=UNROLL](count, _simd)
 
-    traced_parallelize["global_norm", _worker](num_workers)
+    traced_parallelize["global_norm"](_worker, num_workers)
 
     var total_sum = Scalar[DType.float32](0.0)
     for w in range(num_workers):
@@ -298,7 +297,7 @@ struct GlobalNormSquared:
         max_num_block_sums: Int64,
         reset: UInt32,
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
         if output.size() < 1:
             raise Error("output must have at least size 1")
         if data.size() != Int(num_slices) * Int(stride):

@@ -173,8 +173,7 @@ def layernorm_fwd_cpu[
     var rows_per_worker = ceildiv(total, max_workers)
     var num_workers = ceildiv(total, rows_per_worker)
 
-    @__parameter
-    def _worker(w: Int):
+    def _worker(w: Int) {imm}:
         var base = w * rows_per_worker
         var count = min(rows_per_worker, total - base)
         for local in range(count):
@@ -191,7 +190,7 @@ def layernorm_fwd_cpu[
                 Int(channels),
             )
 
-    traced_parallelize["layernorm_fwd", _worker](num_workers)
+    traced_parallelize["layernorm_fwd"](_worker, num_workers)
 
 
 @always_inline
@@ -379,7 +378,7 @@ def layernorm_fwd[
     seq_len: Int64,
     channels: Int64,
     ctx: DeviceContext,
-) capturing raises:
+) raises:
     comptime if is_cpu[target]():
         comptime width = simd_width_of[dtype]()
         layernorm_fwd_cpu[dtype, width](
@@ -443,7 +442,7 @@ struct LayerNormFwd:
         seq_len: Int64,  # Our T
         channels: Int64,  # Our C
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
         if output.size() != Int(batch_size * seq_len * channels):
             raise Error("output size mismatch")
         if x.size() != Int(batch_size * seq_len * channels):
@@ -625,8 +624,7 @@ def layernorm_fused_residual_fwd_cpu[
     var rows_per_worker = ceildiv(total, max_workers)
     var num_workers = ceildiv(total, rows_per_worker)
 
-    @__parameter
-    def _worker(w: Int):
+    def _worker(w: Int) {imm}:
         var base = w * rows_per_worker
         var count = min(rows_per_worker, total - base)
         for local in range(count):
@@ -645,7 +643,7 @@ def layernorm_fused_residual_fwd_cpu[
                 Int(channels),
             )
 
-    traced_parallelize["layernorm_fused_fwd", _worker](num_workers)
+    traced_parallelize["layernorm_fused_fwd"](_worker, num_workers)
 
 
 @always_inline
@@ -1005,7 +1003,7 @@ def layernorm_fused_residual_fwd[
     seq_len: Int64,
     channels: Int64,
     ctx: DeviceContext,
-) capturing raises:
+) raises:
     comptime if is_cpu[target]():
         comptime width = simd_width_of[dtype]()
         layernorm_fused_residual_fwd_cpu[dtype, width](
@@ -1105,7 +1103,7 @@ struct LayerNormFusedResidualFwd:
         seq_len: Int64,  # Our T
         channels: Int64,  # Our C
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
         if residual.size() != Int(batch_size * seq_len * channels):
             raise Error("residual size mismatch")
         if normed.size() != Int(batch_size * seq_len * channels):
@@ -1300,8 +1298,7 @@ def layernorm_bwd_cpu[
     var dgamma_partial = heap_alloc[Scalar[DType.float32]](num_workers * c)
     var dbeta_partial = heap_alloc[Scalar[DType.float32]](num_workers * c)
 
-    @__parameter
-    def _worker(w: Int):
+    def _worker(w: Int) {imm}:
         var base = w * rows_per_worker
         var count = min(rows_per_worker, total - base)
         var dgamma_row = dgamma_partial.unsafe_offset(w * c)
@@ -1328,7 +1325,7 @@ def layernorm_bwd_cpu[
                 c,
             )
 
-    traced_parallelize["layernorm_bwd", _worker](num_workers)
+    traced_parallelize["layernorm_bwd"](_worker, num_workers)
 
     # Reduce the per-worker partials into the parameter gradients. We add into
     # whatever is already there (the atomic path accumulated the same way), so
@@ -2109,7 +2106,7 @@ def _layernorm_dparam_gpu[
     seq_len: Int64,
     channels: Int64,
     ctx: DeviceContext,
-) capturing raises:
+) raises:
     # d_gamma/d_beta as a coalesced, row-parallel reduction (one thread per
     # channel, grid.y row-blocks, fp32 atomics into scratch) + a finalize
     # pass — mirrors the ⑰ dbias fix, replacing the uncoalesced row-strided
@@ -2174,7 +2171,7 @@ def layernorm_bwd[
     seq_len: Int64,
     channels: Int64,
     ctx: DeviceContext,
-) capturing raises:
+) raises:
     comptime if is_cpu[target]():
         comptime width = simd_width_of[dtype]()
         layernorm_bwd_cpu[dtype, width, pdtype](
@@ -2373,7 +2370,7 @@ def residual_grad_broadcast[
     src_ptr: ImmutKernelPtr[dtype],
     count: Int,
     ctx: DeviceContext,
-) capturing raises:
+) raises:
     """Residual-skip gradient carry: d_inp1 += src; d_inp2 += src.
 
     The fused residual layernorm backward computes only the layernorm
@@ -2443,7 +2440,7 @@ def layernorm_fused_residual_bwd[
     seq_len: Int64,
     channels: Int64,
     ctx: DeviceContext,
-) capturing raises:
+) raises:
     comptime if is_cpu[target]():
         comptime width = simd_width_of[dtype]()
         # CPU: seed broadcast (if HAS_RESID_IN) then layernorm_bwd then
@@ -2630,7 +2627,7 @@ struct LayerNormBwd:
         seq_len: Int64,  # Our T
         channels: Int64,  # Our C
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
         if d_output.size() != Int(batch_size * seq_len * channels):
             raise Error("d_output size mismatch")
         if x.size() != Int(batch_size * seq_len * channels):
@@ -2690,7 +2687,7 @@ struct LayerNormFusedResidualBwd:
         seq_len: Int64,  # Our T
         channels: Int64,  # Our C
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
         var row_elems = Int(batch_size * seq_len * channels)
         if d_inp1.size() != row_elems:
             raise Error("d_inp1 size mismatch")

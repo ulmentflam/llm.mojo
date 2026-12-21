@@ -163,8 +163,7 @@ def fused_classifier_cpu[
     var rows_per_worker = ceildiv(total, max_workers)
     var num_workers = ceildiv(total, rows_per_worker)
 
-    @__parameter
-    def _worker(w: Int):
+    def _worker(w: Int) {imm}:
         var base = w * rows_per_worker
         var count = min(rows_per_worker, total - base)
         for local in range(count):
@@ -179,7 +178,7 @@ def fused_classifier_cpu[
                 Int(vocab_size_padded),
             )
 
-    traced_parallelize["fused_classifier", _worker](num_workers)
+    traced_parallelize["fused_classifier"](_worker, num_workers)
 
 
 @always_inline
@@ -322,7 +321,7 @@ def fused_classifier[
     vocab_size: Int64,  # Our V
     vocab_size_padded: Int64,  # Our Vp
     ctx: DeviceContext,
-) capturing raises:
+) raises:
     comptime if is_cpu[target]():
         comptime simd_width = simd_width_of[dtype]()
         fused_classifier_cpu[dtype, simd_width, write_d_logits](
@@ -458,8 +457,7 @@ def chunked_ce_pass1_cpu[
     var rows_per_worker = ceildiv(num_rows, max_workers)
     var num_workers = ceildiv(num_rows, rows_per_worker)
 
-    @__parameter
-    def _worker(w: Int):
+    def _worker(w: Int) {imm}:
         var lo = w * rows_per_worker
         var count = min(rows_per_worker, num_rows - lo)
         for local in range(count):
@@ -497,7 +495,7 @@ def chunked_ce_pass1_cpu[
                     unsafe_offset=row * tile_ld + (t - tile_start)
                 ].cast[DType.float32]()
 
-    traced_parallelize["chunked_ce_pass1", _worker](num_workers)
+    traced_parallelize["chunked_ce_pass1"](_worker, num_workers)
 
 
 def chunked_ce_pass1_gpu[
@@ -577,7 +575,7 @@ def chunked_ce_pass1[
     valid_cols: Int,
     first: Bool,
     ctx: DeviceContext,
-) capturing raises:
+) raises:
     """Fold vocab tile `[tile_start, tile_start + valid_cols)` — held
     contiguously as `[num_rows, tile_ld]` — into the running per-row max
     `m_ptr` and sum-exp `s_ptr`, and capture the target column's logit into
@@ -662,7 +660,7 @@ def chunked_ce_loss[
     xt_ptr: ImmutKernelPtr[DType.float32],
     num_rows: Int,
     ctx: DeviceContext,
-) capturing raises:
+) raises:
     """`losses[row] = log(s) + m - x_target`, bit-for-bit the expression
     `_fused_classifier_*` evaluates once it has the row's (max, sum-exp)."""
     comptime if is_cpu[target]():
@@ -713,8 +711,7 @@ def chunked_ce_pass2_cpu[
     var rows_per_worker = ceildiv(num_rows, max_workers)
     var num_workers = ceildiv(num_rows, rows_per_worker)
 
-    @__parameter
-    def _worker(w: Int):
+    def _worker(w: Int) {imm}:
         var lo = w * rows_per_worker
         var count = min(rows_per_worker, num_rows - lo)
         for local in range(count):
@@ -738,7 +735,7 @@ def chunked_ce_pass2_cpu[
             for c in range(valid_cols, tile_ld):
                 tile_ptr[unsafe_offset=base + c] = Scalar[dtype](0)
 
-    traced_parallelize["chunked_ce_pass2", _worker](num_workers)
+    traced_parallelize["chunked_ce_pass2"](_worker, num_workers)
 
 
 def chunked_ce_pass2_gpu[
@@ -793,7 +790,7 @@ def chunked_ce_pass2[
     tile_start: Int,
     valid_cols: Int,
     ctx: DeviceContext,
-) capturing raises:
+) raises:
     """Overwrite one RECOMPUTED logits tile with that tile's dlogits, using the
     finished per-row (max, sum-exp) from pass 1.
 
@@ -864,7 +861,7 @@ struct FusedClassifier:
         vocab_size: Int64,  # Our V
         vocab_size_padded: Int64,  # Our Vp
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
         if vocab_size > vocab_size_padded:
             raise Error("vocab_size must not exceed vocab_size_padded")
         if logits.size() != Int(batch_size * seq_len * vocab_size_padded):
@@ -914,7 +911,7 @@ struct FusedClassifierFwd:
         vocab_size: Int64,  # Our V
         vocab_size_padded: Int64,  # Our Vp
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
         if vocab_size > vocab_size_padded:
             raise Error("vocab_size must not exceed vocab_size_padded")
         if logits.size() != Int(batch_size * seq_len * vocab_size_padded):

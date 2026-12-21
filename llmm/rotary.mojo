@@ -179,8 +179,7 @@ def rotary_qk_rows[
     comptime if is_cpu[target]():
         var total = batch_size * seq_len
 
-        @__parameter
-        def _worker(w: Int):
+        def _worker(w: Int) {imm}:
             var bt = w
             var t = bt % seq_len
             var row_base = bt * 3 * C
@@ -196,7 +195,7 @@ def rotary_qk_rows[
                             table_rows * n + t * n + i,
                         )
 
-        traced_parallelize["rotary_qk", _worker](total)
+        traced_parallelize["rotary_qk"](_worker, total)
     elif is_gpu[target]():
         comptime gpu_kernel = rotary_qk_gpu[dtype, inverse]
         var compiled = ctx.compile_function[gpu_kernel]()

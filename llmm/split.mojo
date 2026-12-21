@@ -202,8 +202,7 @@ def _split_cpu[
 ) raises -> None:
     var channels = num_heads * head_dim
 
-    @__parameter
-    def _worker(bh: Int):
+    def _worker(bh: Int) {imm}:
         var b = bh // num_heads
         var h = bh % num_heads
         for t in range(seq_len):
@@ -233,7 +232,7 @@ def _split_cpu[
                 head_dim,
             )
 
-    traced_parallelize["split", _worker](batch_size * num_heads)
+    traced_parallelize["split"](_worker, batch_size * num_heads)
 
 
 # ===----------------------------------------------------------------------=== #
@@ -480,7 +479,7 @@ struct SplitFwd:
         num_heads: Int64,
         head_dim: Int64,
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
         var dst_ptrs = List[MutKernelPtr[dtype]]()
         dst_ptrs.append(dst0.unsafe_ptr())
         dst_ptrs.append(dst1.unsafe_ptr())
@@ -616,7 +615,7 @@ struct SplitBwd:
         num_heads: Int64,
         head_dim: Int64,
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
         var d_dst_ptrs = List[ImmutKernelPtr[dtype]]()
         d_dst_ptrs.append(d_dst0.unsafe_ptr())
         d_dst_ptrs.append(d_dst1.unsafe_ptr())

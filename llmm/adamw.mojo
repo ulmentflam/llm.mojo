@@ -228,8 +228,7 @@ def adamw_update_cpu[
 ) raises -> None:
     var num_chunks = (num_params + CHUNK_SIZE - 1) // CHUNK_SIZE
 
-    @__parameter
-    def _chunk(c: Int):
+    def _chunk(c: Int) {imm}:
         var base = c * CHUNK_SIZE
         var count = min(CHUNK_SIZE, num_params - base)
 
@@ -266,7 +265,7 @@ def adamw_update_cpu[
 
         vectorize[width, unroll_factor=UNROLL](count, _simd)
 
-    traced_parallelize["adamw_update", _chunk](num_chunks)
+    traced_parallelize["adamw_update"](_chunk, num_chunks)
 
 
 def adamw_update_cpu_seq[
@@ -400,7 +399,7 @@ def adamw_update[
     t: UInt32,
     config: AdamWConfig,
     ctx: DeviceContext,
-) capturing raises:
+) raises:
     # Bias-correction denominators (1 - beta**t), matching llm.c; the kernel
     # divides the moments by these to form m_hat / v_hat. `Float32(t)` is a
     # constructor promotion (not a numeric cast), the natural exponent type for
@@ -503,7 +502,7 @@ struct AdamWUpdate:
         weight_decay: Scalar[dtype],
         grad_scale: Scalar[dtype],
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
         if params.size() != grads.size():
             raise Error("params and grads must have the same length")
         if m_memory.size() != params.size():

@@ -81,8 +81,7 @@ def _merge_cpu[
     num_heads: Int,
     head_dim: Int,
 ) raises -> None:
-    @__parameter
-    def _worker(bh: Int):
+    def _worker(bh: Int) {imm}:
         for t in range(seq_len):
             _merge_cpu_tile[dtype, width, backward](
                 dst_ptr,
@@ -95,7 +94,7 @@ def _merge_cpu[
                 t,
             )
 
-    traced_parallelize["merge", _worker](batch_size * num_heads)
+    traced_parallelize["merge"](_worker, batch_size * num_heads)
 
 
 # ===----------------------------------------------------------------------=== #
@@ -357,7 +356,7 @@ struct MergeFwd:
         num_heads: Int64,
         head_dim: Int64,
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
         merge_fwd[dtype, target](
             src.unsafe_ptr(),
             dst.unsafe_ptr(),
@@ -450,7 +449,7 @@ struct MergeBwd:
         num_heads: Int64,
         head_dim: Int64,
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
         merge_bwd[dtype, target](
             d_dst.unsafe_ptr(),
             d_src.unsafe_ptr(),

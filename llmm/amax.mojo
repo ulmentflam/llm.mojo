@@ -45,7 +45,6 @@
 # failure modes this rules out).
 # ===----------------------------------------------------------------------=== #
 
-from std.memory import UnsafePointer
 from std.math import ceildiv, isnan, isinf, nan
 from std.sys import simd_width_of
 from max.gpu.host import DeviceContext, DeviceBuffer, DeviceAttribute

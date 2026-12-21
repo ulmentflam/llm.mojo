@@ -62,8 +62,7 @@ def crossentropy_ohe_fwd_cpu[
 
     var num_chunks = Int((batch_size * seq_len + CHUNK_SIZE - 1) // CHUNK_SIZE)
 
-    @__parameter
-    def _chunk(c: Int):
+    def _chunk(c: Int) {imm}:
         var base = c * CHUNK_SIZE
         var total = Int(batch_size * seq_len)  # Our B * T
         var count = min(CHUNK_SIZE, total - base)
@@ -81,7 +80,7 @@ def crossentropy_ohe_fwd_cpu[
                 vocab_size_padded,
             )
 
-    traced_parallelize["crossentropy_fwd", _chunk](num_chunks)
+    traced_parallelize["crossentropy_fwd"](_chunk, num_chunks)
 
 
 def crossentropy_ohe_fwd_gpu[
@@ -118,7 +117,7 @@ def crossentropy_ohe_fwd[
     seq_len: Int64,  # Our T
     vocab_size_padded: Int64,  # Our Vp
     ctx: DeviceContext,
-) capturing raises:
+) raises:
     comptime if is_cpu[target]():
         crossentropy_ohe_fwd_cpu[dtype](
             losses_ptr,
@@ -170,7 +169,7 @@ struct CrossEntropyOHEFwd:
         seq_len: Int64,  # Our T
         vocab_size_padded: Int64,  # Our Vp
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
         if losses.size() != Int(batch_size * seq_len):
             raise Error(
                 "losses must have the same size as batch_size * seq_len"
@@ -234,8 +233,7 @@ def crossentropy_ohe_bwd_cpu[
 ) raises -> None:
     var num_chunks = Int((batch_size * seq_len + CHUNK_SIZE - 1) // CHUNK_SIZE)
 
-    @__parameter
-    def _chunk(c: Int):
+    def _chunk(c: Int) {imm}:
         var base = c * CHUNK_SIZE
         var total = Int(batch_size * seq_len)
         var count = min(CHUNK_SIZE, total - base)
@@ -253,7 +251,7 @@ def crossentropy_ohe_bwd_cpu[
                 vocab_size_padded,
             )
 
-    traced_parallelize["crossentropy_bwd", _chunk](num_chunks)
+    traced_parallelize["crossentropy_bwd"](_chunk, num_chunks)
 
 
 def crossentropy_ohe_bwd_gpu[
@@ -293,7 +291,7 @@ def crossentropy_ohe_bwd[
     seq_len: Int64,  # Our T
     vocab_size_padded: Int64,  # Our Vp
     ctx: DeviceContext,
-) capturing raises:
+) raises:
     comptime if is_cpu[target]():
         crossentropy_ohe_bwd_cpu[dtype](
             d_losses_ptr,
@@ -346,7 +344,7 @@ struct CrossEntropyOHEBwd:
         seq_len: Int64,  # Our T
         vocab_size_padded: Int64,  # Our Vp
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
         if d_losses.size() != Int(batch_size * seq_len):
             raise Error(
                 "d_losses must have the same size as batch_size * seq_len"

@@ -570,8 +570,7 @@ def _matmul_cublaslt[
     if batch_count > 1:
         var bc = Int32(batch_count)
 
-        @__parameter
-        def _set_batch(lay: cublasLtMatrixLayout_t, stride: Int) raises:
+        def _set_batch(lay: cublasLtMatrixLayout_t, stride: Int) raises {imm}:
             check_cublas_error(
                 cublasLtMatrixLayoutSetAttribute(
                     lay,
@@ -1639,9 +1638,8 @@ def matmul_fwd[
     # this raced against neighboring kernels (CUDA_ERROR_ILLEGAL_ADDRESS) even
     # though the fast cuBLASLt path needs none (its epilogue is inside the
     # vendor GEMM itself, not a separately-launched elementwise sweep).
-    @__parameter
     @always_inline
-    def _portable_matmul() raises:
+    def _portable_matmul() raises {imm}:
         ctx.synchronize()
         comptime if has_bias:
             matmul[
@@ -1767,7 +1765,7 @@ struct MatmulFwd:
         channels: Int64,
         output_channels: Int64,
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
         if output.size() != Int(batch_size * seq_len * output_channels):
             raise Error(
                 "output must have the same size as batch_size * seq_len *"
@@ -2578,8 +2576,7 @@ def matmul_bias_bwd_cpu[
     var cols_per_worker = ceildiv(out_channels, max_workers)
     var num_workers = ceildiv(out_channels, cols_per_worker)
 
-    @__parameter
-    def _worker(w: Int):
+    def _worker(w: Int) {imm}:
         var base = w * cols_per_worker
         var count = min(cols_per_worker, out_channels - base)
 
@@ -2612,7 +2609,7 @@ def matmul_bias_bwd_cpu[
 
         vectorize[width, unroll_factor=UNROLL](count, _simd)
 
-    traced_parallelize["matmul_bias_bwd", _worker](num_workers)
+    traced_parallelize["matmul_bias_bwd"](_worker, num_workers)
 
 
 def matmul_bias_bwd[
@@ -2857,9 +2854,8 @@ def matmul_d_input_bwd[
 
     # Vendor-neutral matmul with the gelu-backward epilogue lambda: used
     # unconditionally on CPU, and on GPU whenever HAS_CUBLAS is False.
-    @__parameter
     @always_inline
-    def _portable_matmul_d_input() raises:
+    def _portable_matmul_d_input() raises {imm}:
         ctx.synchronize()
 
         @__parameter
@@ -2976,8 +2972,7 @@ def _add_into[
     var chunk = ceildiv(total, max_workers)
     var num_workers = ceildiv(total, chunk)
 
-    @__parameter
-    def _worker(w: Int):
+    def _worker(w: Int) {imm}:
         var base = w * chunk
         var count = min(chunk, total - base)
 
@@ -3000,7 +2995,7 @@ def _add_into[
 
         vectorize[width, unroll_factor=UNROLL](count, _simd)
 
-    traced_parallelize["matmul_d_input_bwd", _worker](num_workers)
+    traced_parallelize["matmul_d_input_bwd"](_worker, num_workers)
 
 
 def _gpu_transpose_kernel[
@@ -4869,7 +4864,7 @@ struct MatmulBwd:
         channels: Int64,
         output_channels: Int64,
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
         _check_bwd_sizes[has_bias=has_bias](
             d_input.size(),
             d_weight.size(),

@@ -172,8 +172,7 @@ def gelu_fwd_cpu[
     var chunk = ceildiv(num_params, max_workers)
     var num_workers = ceildiv(num_params, chunk)
 
-    @__parameter
-    def _worker(w: Int):
+    def _worker(w: Int) {imm}:
         var base = w * chunk
         var count = min(chunk, num_params - base)
 
@@ -187,7 +186,7 @@ def gelu_fwd_cpu[
 
         vectorize[width, unroll_factor=UNROLL](count, _simd)
 
-    traced_parallelize["gelu_fwd", _worker](num_workers)
+    traced_parallelize["gelu_fwd"](_worker, num_workers)
 
 
 def gelu_fwd[
@@ -388,7 +387,7 @@ struct GeluFwd:
         output: MutableInputTensor[dtype=dtype, rank=2, static_spec=...],
         x: InputTensor[dtype=dtype, rank=2, static_spec=...],
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
         if output.size() != x.size():
             raise Error("output and x must have the same size")
         gelu_fwd[dtype, target](output, x, ctx)
@@ -509,8 +508,7 @@ def gelu_bwd_cpu[
     var chunk = ceildiv(num_params, max_workers)
     var num_workers = ceildiv(num_params, chunk)
 
-    @__parameter
-    def _worker(w: Int):
+    def _worker(w: Int) {imm}:
         var base = w * chunk
         var count = min(chunk, num_params - base)
 
@@ -524,7 +522,7 @@ def gelu_bwd_cpu[
 
         vectorize[width, unroll_factor=UNROLL](count, _simd)
 
-    traced_parallelize["gelu_bwd", _worker](num_workers)
+    traced_parallelize["gelu_bwd"](_worker, num_workers)
 
 
 def gelu_bwd[
@@ -573,7 +571,7 @@ struct GeluBwd:
         output: MutableInputTensor[dtype=dtype, rank=2, static_spec=...],
         x: InputTensor[dtype=dtype, rank=2, static_spec=...],
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
         if output.size() != x.size():
             raise Error("output and x must have the same size")
         gelu_bwd[dtype, target](output, x, ctx)
@@ -592,7 +590,7 @@ struct Relu2Fwd:
         output: MutableInputTensor[dtype=dtype, rank=2, static_spec=...],
         x: InputTensor[dtype=dtype, rank=2, static_spec=...],
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
         if output.size() != x.size():
             raise Error("output and x must have the same size")
         gelu_fwd[dtype, target, True](output, x, ctx)
@@ -608,7 +606,7 @@ struct Relu2Bwd:
         output: MutableInputTensor[dtype=dtype, rank=2, static_spec=...],
         x: InputTensor[dtype=dtype, rank=2, static_spec=...],
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
         if output.size() != x.size():
             raise Error("output and x must have the same size")
         gelu_bwd[dtype, target, True](output, x, ctx)
