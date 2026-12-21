@@ -11,7 +11,7 @@ from max.gpu import thread_idx, barrier, WARP_SIZE
 from std.memory import Pointer, stack_allocation
 from std.atomic import Atomic, Ordering
 from std.sys import is_defined
-from std.sys.info import is_apple_gpu
+from std.sys.info import _accelerator_arch, is_apple_gpu
 
 comptime NUM_STAGES = 2 if is_defined["TRACE"]() else 4
 comptime ITERS = 5 if is_defined["TRACE"]() else 256
@@ -21,7 +21,16 @@ comptime ITERS = 5 if is_defined["TRACE"]() else 256
 comptime ACQREL = is_defined["ACQREL"]() or not is_apple_gpu()
 comptime ARRIVE_ORD = Ordering.release if ACQREL else Ordering.relaxed
 comptime WAIT_ORD = Ordering.acquire if ACQREL else Ordering.relaxed
-comptime ORD_NAME = "acqrel" if ACQREL else "relaxed"
+# The verdict line is printed from host code, where is_apple_gpu() is always False, so
+# ACQREL above reads True there even for the relaxed kernel. Name the ordering from the
+# host's view of the accelerator instead ("metal:..." by default, "apple-mN-metal4" when
+# --target-accelerator is given), mirroring the kernel-side rule.
+comptime _HOST_TARGETS_APPLE = _accelerator_arch().startswith(
+    "metal"
+) or _accelerator_arch().startswith("apple")
+comptime ORD_NAME = (
+    "acqrel" if is_defined["ACQREL"]() or not _HOST_TARGETS_APPLE else "relaxed"
+)
 comptime CtrPtr = Pointer[
     Int32, MutUntrackedOrigin, address_space=AddressSpace.shared
 ]
