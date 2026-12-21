@@ -242,7 +242,7 @@ def test_lm_head_tile_rows_matches_real_gpt2_method() raises:
     # tests earlier in this file compare `_tile_rows` to itself and could
     # never catch that.
     var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
-    var model = GPT2["cpu", 1](POOL_GEOM_CKPT, rank=0, zero_stage=0, ctx=ctx)
+    var model = GPT2["cpu", _, 1](POOL_GEOM_CKPT, rank=0, zero_stage=0, ctx=ctx)
 
     assert_true(
         model.config.padded_vocab_size == POOL_VP,
@@ -281,7 +281,7 @@ def test_enc_grad_pool_elems_matches_real_gpt2_method() raises:
     # from a reimplementation of the `+ wpe` pool-size formula itself, so a
     # dropped `+ wpe` in the real method is the only way to make this fail.
     var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
-    var model = GPT2["cpu", 1](POOL_GEOM_CKPT, rank=0, zero_stage=0, ctx=ctx)
+    var model = GPT2["cpu", _, 1](POOL_GEOM_CKPT, rank=0, zero_stage=0, ctx=ctx)
 
     var wpe = model.param_sizes[Parameters.wpe]
     assert_true(wpe > 0, "wpe param size must not be trivially zero")
@@ -335,7 +335,7 @@ def test_grad_pool_elems_composes_real_submethods() raises:
     # to one of the three formulas, which the tests above already cover — is
     # caught too.
     var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
-    var model = GPT2["cpu", 1](POOL_GEOM_CKPT, rank=0, zero_stage=0, ctx=ctx)
+    var model = GPT2["cpu", _, 1](POOL_GEOM_CKPT, rank=0, zero_stage=0, ctx=ctx)
 
     var lm_head = model._lm_head_tile_rows() * model.config.channels
     var per_layer = model._per_layer_pool_elems()
