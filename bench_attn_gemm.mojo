@@ -25,7 +25,7 @@ from std.sys import is_defined
 from std.time import global_perf_counter_ns
 from max.gpu.host import DeviceContext, DeviceBuffer
 
-from llmm.attention import _attn_gemm_batched
+from llmm.attention import _attn_gemm_batched, _attn_gemm_batched_hal
 from llmm.memory import MutKernelPtr, ImmutKernelPtr
 
 comptime BH = 48
@@ -42,25 +42,6 @@ def _mk[dt: DType](b: DeviceBuffer[dt]) -> MutKernelPtr[dt]:
 
 def _ik[dt: DType](b: DeviceBuffer[dt]) -> ImmutKernelPtr[dt]:
     return rebind[ImmutKernelPtr[dt]](b.unsafe_ptr().as_unsafe_any_origin())
-
-
-def _attn_gemm_batched_hal[
-    dt: DType
-](
-    ctx: DeviceContext,
-    a: DeviceBuffer[dt],
-    b: DeviceBuffer[dt],
-    c: DeviceBuffer[dt],
-    M: Int,
-    N: Int,
-    K: Int,
-    ta: Bool,
-    tb: Bool,
-    a_stride: Int,
-    b_stride: Int,
-    c_stride: Int,
-) raises:
-    raise Error("hal arm not wired yet (waits for hal-v1)")
 
 
 def _run_arm[
@@ -82,7 +63,19 @@ def _run_arm[
     comptime if arm == 2:
         comptime if USE_HAL:
             _attn_gemm_batched_hal[dt](
-                ctx, a, b, c, M, N, K, ta, tb, a_stride, b_stride, c_stride
+                _ik(a),
+                _ik(b),
+                _mk(c),
+                M,
+                N,
+                K,
+                a_stride,
+                b_stride,
+                c_stride,
+                tb,
+                BH,
+                ctx,
+                ta,
             )
     else:
         _attn_gemm_batched[dt, dt, dt](

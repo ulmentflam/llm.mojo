@@ -35,7 +35,7 @@ def _val(i: Int, seed: Int) -> Float32:
 
 
 def _mk[dt: DType](b: DeviceBuffer[dt]) -> MutKernelPtr[dt]:
-    return _mk(b)
+    return rebind[MutKernelPtr[dt]](b.unsafe_ptr().as_unsafe_any_origin())
 
 
 def _ik[dt: DType](b: DeviceBuffer[dt]) -> ImmutKernelPtr[dt]:

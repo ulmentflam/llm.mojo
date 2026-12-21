@@ -95,6 +95,7 @@ def _full_tile[
     k: Int,
 ) -> Bool:
     var ok = (Int(a.dim[1]()) % VEC == 0) and (Int(b.dim[1]()) % VEC == 0)
+    ok = ok and (Int(a.ptr) % 16 == 0) and (Int(b.ptr) % 16 == 0)
     comptime if transpose_a:
         ok = ok and (m0 + BM <= m)  # A tile [BK, BM]: columns are m
     else:
