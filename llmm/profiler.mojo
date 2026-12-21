@@ -7,6 +7,7 @@ from max.algorithm import sync_parallelize
 from max.gpu import block_idx, thread_idx
 from max.gpu.host import DeviceBuffer, DeviceContext
 from structured_kernels.trace_buf import GmemTrace, NullTrace, TraceBuf
+from llmm.hal.trace import KernelTrace, TRACE_GPU as GPU_TRACE_ON, trace_event
 from llmm.memory import heap_alloc
 
 
@@ -274,6 +275,7 @@ struct TraceProfiler(Movable):
 # Per-kernel GPU tracing
 # ===----------------------------------------------------------------------=== #
 #
+# (KernelTrace / trace_event / the globaltimer read live in llmm/hal/trace.mojo.)
 # A kernel that wants device-side timing takes one extra argument,
 # `trace: KernelTrace`, and brackets its body with `gpu_trace_begin(trace)` /
 # `gpu_trace_end(trace)`. Without `-D LLMM_TRACE_GPU=1`, `KernelTrace` is
@@ -290,8 +292,6 @@ struct TraceProfiler(Movable):
 # host `global_perf_counter_ns` are different clocks, so the GPU lane is
 # rebased to its own first event rather than aligned with the CPU lanes.
 
-comptime GPU_TRACE_ON = is_defined["LLMM_TRACE_GPU"]()
-comptime KernelTrace = GmemTrace if GPU_TRACE_ON else NullTrace
 comptime GPU_TRACE_SLOTS_PER_BLOCK = 2
 
 
@@ -300,10 +300,7 @@ def gpu_trace_begin[TraceBufT: TraceBuf](trace: TraceBufT):
     """Stamp this block's begin time (thread 0 of each block)."""
     comptime if GPU_TRACE_ON:
         if thread_idx.x == 0:
-            trace.store(
-                Int(block_idx.x) * GPU_TRACE_SLOTS_PER_BLOCK,
-                global_perf_counter_ns(),
-            )
+            trace_event(trace, Int(block_idx.x) * GPU_TRACE_SLOTS_PER_BLOCK)
 
 
 @always_inline
@@ -311,10 +308,7 @@ def gpu_trace_end[TraceBufT: TraceBuf](trace: TraceBufT):
     """Stamp this block's end time (thread 0 of each block)."""
     comptime if GPU_TRACE_ON:
         if thread_idx.x == 0:
-            trace.store(
-                Int(block_idx.x) * GPU_TRACE_SLOTS_PER_BLOCK + 1,
-                global_perf_counter_ns(),
-            )
+            trace_event(trace, Int(block_idx.x) * GPU_TRACE_SLOTS_PER_BLOCK + 1)
 
 
 struct GpuKernelTrace(Movable):
