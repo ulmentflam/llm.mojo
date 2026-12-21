@@ -241,17 +241,17 @@ baseline.
    and requires the retry to re-pass at least the failed count. The valid 1.2
    baseline is 448 collected, 424 passed, 5 failed (the TF32-helper attention
    cases); 1.3 is 429 passed / 16 skipped / 3 xfailed.
-3. **The sampler underflows into `<|endoftext|>` runs.** `llmm/sampler.mojo`
-   `sample_softmax` (llm.c semantics) takes `exp(logit)` with no max
-   subtraction. float32 `exp` returns exactly 0 below about -87.4, so when the
-   step's max logit is below that, `norm=0`, `coin < cdf` is never true and it
-   falls through to `return n - 1` = 50256 = EOT. Pretrained GPT-2 124M emits
-   such logits (the Hugging Face reference also samples EOT at token 7 with the
-   same RNG), and once EOT is in context the next logits stay near -88, giving a
-   trailing run. X7: fp32 seed 1337 gives 27/63 EOT tokens, token ids **identical
-   on 1.2 and 1.3** (fp32 seeds 1337/42, bf16 pretrained, bf16 trained: all
-   identical); `tests/test_infer_gpt2_generation_smoke.py` 6/6 on 1.3. The trained
-   checkpoint (logits near +8) shows 0 EOT. Not a migration bug.
+3. **The sampler underflows into `<|endoftext|>` runs. FIXED** (sc/s1-sampler,
+   verified by V10, follow-ups in sc/s2-sampler). `llmm/sampler.mojo`
+   `sample_softmax` (llm.c semantics) took `exp(logit)` with no max
+   subtraction. float32 `exp` returns exactly 0 below about -87.3, so when the
+   step's max logit was below that, `norm=0`, `coin < cdf` was never true and it
+   fell through to `return n - 1` = 50256 = EOT. Pretrained GPT-2 124M emits
+   such logits, and once EOT is in context the next logits stay near -88,
+   giving a trailing run (X7: fp32 seed 1337 gave 27/63 EOT tokens, identical on
+   1.2 and 1.3, so not a migration bug). The sampler now subtracts the max logit
+   and accumulates in Float64. Root cause and evidence:
+   [`sampler_softmax_underflow_eot_bug.md`](sampler_softmax_underflow_eot_bug.md).
 4. **GPU training is nondeterministic run to run, on 1.2 too.** V2 repeated the
    74-step runs: fp32 val_loss at step 74 spans 3.50228-3.50342 on 1.2 and
    3.50196-3.50271 on 1.3; step 1 is bit-identical in all six runs and every pair
@@ -507,11 +507,8 @@ the one built.
    `is_placeholder_ptr` through the same place (V2 Q1). The current equality use
    depends on `unsafe_dangling()` being `align_of[T]`, which the stdlib doc does
    not promise.
-2. **Sampler max-subtraction.** Subtracting the row max before `exp` removes the
-   EOT underflow fallback. It changes sampled tokens versus llm.c and the HF
-   reference, so the pinned prefix in `test_fp32_generation_matches_hf_reference`,
-   `tests/_sampler_reference.py`, `tests/test_sampler_equivalence.py` and
-   `max_gpt2_common.py` must change together. User decision.
+2. **Sampler max-subtraction.** DONE: see item 3 of the findings above and
+   [`sampler_softmax_underflow_eot_bug.md`](sampler_softmax_underflow_eot_bug.md).
 3. **Extend the R2 guard** to the `_lowp` / `_fp4` matmul variants and to the
    attention Metal matmul calls.
 4. **Metal / Mac run.** Nothing here was run on Apple Silicon; `make test` on a
