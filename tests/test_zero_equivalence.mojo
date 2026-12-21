@@ -1,6 +1,7 @@
 from std.testing import assert_almost_equal, assert_equal, TestSuite
 from std.sys.info import size_of
 
+from llmm.vendor import CPU_CTX_TARGET
 from max.gpu.host import DeviceContext
 from std.python import Python
 
@@ -129,7 +130,7 @@ def run_zero_equivalence_test[N: Int](stage: Int) raises:
     state_header.unsafe_free()
 
     # 2. Run baseline (zero_stage = 0, WORLD_SIZE = 1)
-    var ctx = DeviceContext(api="cpu")
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
     var baseline_params = heap_alloc[Float32](NUM_PARAMS)
 
     try:

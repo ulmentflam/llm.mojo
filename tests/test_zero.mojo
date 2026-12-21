@@ -1,5 +1,6 @@
 from std.collections import Array
 
+from llmm.vendor import CPU_CTX_TARGET
 from max.gpu.host import DeviceContext
 from std.sys.info import size_of
 from llmm.vendor import has_nvidia_gpu_accelerator
@@ -24,8 +25,8 @@ from llmm.memory import heap_alloc
 
 
 def test_single_cpu_allreduce() raises:
-    var ctx = DeviceContext(api="cpu")
-    var z_ctx = ZeroContext[target="cpu"](
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
+    var z_ctx = ZeroContext["cpu", 1, CPU_CTX_TARGET](
         rank=0,
         zero_stage=0,
         ctx=ctx,
@@ -65,8 +66,8 @@ def test_single_cpu_allreduce() raises:
 
 
 def test_single_cpu_reducescatter() raises:
-    var ctx = DeviceContext(api="cpu")
-    var z_ctx = ZeroContext[target="cpu"](
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
+    var z_ctx = ZeroContext["cpu", 1, CPU_CTX_TARGET](
         rank=0,
         zero_stage=0,
         ctx=ctx,
@@ -112,8 +113,8 @@ def test_single_cpu_reducescatter() raises:
 
 
 def test_single_cpu_allgather() raises:
-    var ctx = DeviceContext(api="cpu")
-    var z_ctx = ZeroContext[target="cpu"](
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
+    var z_ctx = ZeroContext["cpu", 1, CPU_CTX_TARGET](
         rank=0,
         zero_stage=0,
         ctx=ctx,
@@ -153,8 +154,8 @@ def test_single_cpu_allgather() raises:
 
 
 def test_sharded_parameter_gather_cpu() raises:
-    var ctx = DeviceContext(api="cpu")
-    var z_ctx = ZeroContext[target="cpu"](
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
+    var z_ctx = ZeroContext["cpu", 1, CPU_CTX_TARGET](
         rank=0,
         zero_stage=0,
         ctx=ctx,
@@ -340,7 +341,7 @@ def test_barrier_does_not_strand_parked_asyncrt_work() raises:
     per-file timeout. Checked against a build with the pump removed: it
     failed this way rather than hanging.
     """
-    var ctx = DeviceContext(api="cpu")
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
     comptime WORLD_SIZE = 4
     comptime ITERS = 500
     # Far above any legitimate wait here (a whole loaded iteration is well
@@ -380,7 +381,7 @@ def test_barrier_does_not_strand_parked_asyncrt_work() raises:
 
 
 def test_multi_cpu_allreduce() raises:
-    var ctx = DeviceContext(api="cpu")
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
     comptime WORLD_SIZE = 4
     comptime DTYPE = DType.float32
     comptime size = 64
@@ -398,7 +399,7 @@ def test_multi_cpu_allreduce() raises:
 
     def _run_rank(rank: Int) {imm}:
         try:
-            var z_ctx = ZeroContext["cpu", WORLD_SIZE](
+            var z_ctx = ZeroContext["cpu", WORLD_SIZE, CPU_CTX_TARGET](
                 rank=rank,
                 zero_stage=0,
                 ctx=ctx,
@@ -452,7 +453,7 @@ def test_multi_cpu_allreduce() raises:
 
 
 def test_multi_cpu_reducescatter() raises:
-    var ctx = DeviceContext(api="cpu")
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
     comptime WORLD_SIZE = 4
     comptime DTYPE = DType.float32
     comptime size = 64
@@ -472,7 +473,7 @@ def test_multi_cpu_reducescatter() raises:
 
     def _run_rank(rank: Int) {imm}:
         try:
-            var z_ctx = ZeroContext["cpu", WORLD_SIZE](
+            var z_ctx = ZeroContext["cpu", WORLD_SIZE, CPU_CTX_TARGET](
                 rank=rank,
                 zero_stage=0,
                 ctx=ctx,
@@ -539,7 +540,7 @@ def test_multi_cpu_reducescatter_inplace() raises:
     optimizer read its reduced gradient shard from grads_memory + rank*shard
     without a separate shard buffer.
     """
-    var ctx = DeviceContext(api="cpu")
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
     comptime WORLD_SIZE = 4
     comptime DTYPE = DType.float32
     comptime size = 64
@@ -556,7 +557,7 @@ def test_multi_cpu_reducescatter_inplace() raises:
 
     def _run_rank(rank: Int) {imm}:
         try:
-            var z_ctx = ZeroContext["cpu", WORLD_SIZE](
+            var z_ctx = ZeroContext["cpu", WORLD_SIZE, CPU_CTX_TARGET](
                 rank=rank,
                 zero_stage=2,
                 ctx=ctx,
@@ -618,7 +619,7 @@ def test_multi_cpu_reducescatter_buckets() raises:
     layer's gradient tensors sit at far-apart flat offsets but are produced
     together into one pool.
     """
-    var ctx = DeviceContext(api="cpu")
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
     comptime WORLD_SIZE = 4
     comptime DTYPE = DType.float32
     comptime opt = 16
@@ -653,7 +654,7 @@ def test_multi_cpu_reducescatter_buckets() raises:
 
     def _run_rank(rank: Int) {imm}:
         try:
-            var z_ctx = ZeroContext["cpu", WORLD_SIZE](
+            var z_ctx = ZeroContext["cpu", WORLD_SIZE, CPU_CTX_TARGET](
                 rank=rank, zero_stage=2, ctx=ctx, cpu_coord=cpu_coord_ptr
             )
             var pool = ctx.enqueue_create_buffer[DTYPE](POOL)
@@ -716,7 +717,7 @@ def test_multi_cpu_reducescatter_buckets() raises:
 
 
 def test_multi_cpu_allgather() raises:
-    var ctx = DeviceContext(api="cpu")
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
     comptime WORLD_SIZE = 4
     comptime DTYPE = DType.float32
     comptime sharded_size = 16
@@ -736,7 +737,7 @@ def test_multi_cpu_allgather() raises:
 
     def _run_rank(rank: Int) {imm}:
         try:
-            var z_ctx = ZeroContext["cpu", WORLD_SIZE](
+            var z_ctx = ZeroContext["cpu", WORLD_SIZE, CPU_CTX_TARGET](
                 rank=rank,
                 zero_stage=0,
                 ctx=ctx,
@@ -819,7 +820,7 @@ def test_multi_cpu_allgather() raises:
 
 
 def test_multi_sharded_parameter_gather_cpu() raises:
-    var ctx = DeviceContext(api="cpu")
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
     comptime WORLD_SIZE = 4
     comptime DTYPE = DType.float32
     comptime size = 64
@@ -843,7 +844,7 @@ def test_multi_sharded_parameter_gather_cpu() raises:
 
     def _run_rank(rank: Int) {imm}:
         try:
-            var z_ctx = ZeroContext["cpu", WORLD_SIZE](
+            var z_ctx = ZeroContext["cpu", WORLD_SIZE, CPU_CTX_TARGET](
                 rank=rank,
                 zero_stage=0,
                 ctx=ctx,
@@ -1263,7 +1264,7 @@ def test_multi_cpu_allgather_ranges() raises:
     exercised. Every rank must reconstruct the same window == the full vector's
     values at those indices.
     """
-    var ctx = DeviceContext(api="cpu")
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
     comptime WORLD_SIZE = 4
     comptime DTYPE = DType.float32
     comptime shard = 16
@@ -1281,7 +1282,7 @@ def test_multi_cpu_allgather_ranges() raises:
 
     def _run_rank(rank: Int) {imm}:
         try:
-            var z_ctx = ZeroContext["cpu", WORLD_SIZE](
+            var z_ctx = ZeroContext["cpu", WORLD_SIZE, CPU_CTX_TARGET](
                 rank=rank,
                 zero_stage=3,
                 ctx=ctx,
@@ -1362,7 +1363,7 @@ def test_allgather_ranges_no_coordinator_gathers_own_shard_only() raises:
     as the whole vector (`shard_base[flat_start + j]`), reading out of bounds
     and overwriting window slots that belong to other ranks.
     """
-    var ctx = DeviceContext(api="cpu")
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
     comptime WORLD_SIZE = 4
     comptime DTYPE = DType.float32
     comptime shard = 16
@@ -1371,7 +1372,9 @@ def test_allgather_ranges_no_coordinator_gathers_own_shard_only() raises:
     comptime win = lenA + lenB
     comptime SENTINEL = Float32(-1.0)
 
-    var z_ctx = ZeroContext["cpu", WORLD_SIZE](rank=1, zero_stage=3, ctx=ctx)
+    var z_ctx = ZeroContext["cpu", WORLD_SIZE, CPU_CTX_TARGET](
+        rank=1, zero_stage=3, ctx=ctx
+    )
     var shard_buf = ctx.enqueue_create_buffer[DTYPE](shard)
     var host_shard = ctx.enqueue_create_host_buffer[DTYPE](shard)
     for j in range(shard):
@@ -1417,12 +1420,14 @@ def test_allgather_ranges_self_range_is_identity() raises:
     params`) is a src == dst copy; it is skipped and the data is untouched.
     Covers N == 1 and the no-coordinator N > 1 harness.
     """
-    var ctx = DeviceContext(api="cpu")
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
     comptime DTYPE = DType.float32
     comptime shard = 16
 
     # N == 1: whole vector at offset 0, dst == shard_base.
-    var z1 = ZeroContext["cpu", 1](rank=0, zero_stage=1, ctx=ctx)
+    var z1 = ZeroContext["cpu", 1, CPU_CTX_TARGET](
+        rank=0, zero_stage=1, ctx=ctx
+    )
     var buf1 = ctx.enqueue_create_buffer[DTYPE](shard)
     var h1 = ctx.enqueue_create_host_buffer[DTYPE](shard)
     for j in range(shard):
@@ -1440,7 +1445,9 @@ def test_allgather_ranges_self_range_is_identity() raises:
     # N == 4, rank 2, no coordinator: params buffer holds the full vector and
     # the shard is its slice [2*shard, 3*shard); the gather targets params.
     comptime N = 4
-    var z4 = ZeroContext["cpu", N](rank=2, zero_stage=1, ctx=ctx)
+    var z4 = ZeroContext["cpu", N, CPU_CTX_TARGET](
+        rank=2, zero_stage=1, ctx=ctx
+    )
     var full = ctx.enqueue_create_buffer[DTYPE](N * shard)
     var h4 = ctx.enqueue_create_host_buffer[DTYPE](N * shard)
     for j in range(N * shard):
@@ -1475,7 +1482,7 @@ def test_multi_cpu_allgather_ranges_dst_aliases_shard() raises:
     either way, so this checks the result, not the skip); peers' slices are
     pulled. Elements outside every requested range keep their sentinel.
     """
-    var ctx = DeviceContext(api="cpu")
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
     comptime WORLD_SIZE = 4
     comptime DTYPE = DType.float32
     comptime shard = 16
@@ -1489,7 +1496,7 @@ def test_multi_cpu_allgather_ranges_dst_aliases_shard() raises:
 
     def _run_rank(rank: Int) {imm}:
         try:
-            var z_ctx = ZeroContext["cpu", WORLD_SIZE](
+            var z_ctx = ZeroContext["cpu", WORLD_SIZE, CPU_CTX_TARGET](
                 rank=rank, zero_stage=1, ctx=ctx, cpu_coord=cpu_coord_ptr
             )
             var buf = ctx.enqueue_create_buffer[DTYPE](total)
@@ -1546,7 +1553,7 @@ def test_multi_cpu_reducescatter_buckets_owner_space() raises:
     sharded-Muon gradient path (ZeRO-2/3) reduces into exactly this layout.
     Padding between a rank's last slot and S must stay zero.
     """
-    var ctx = DeviceContext(api="cpu")
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
     comptime WORLD_SIZE = 4
     comptime DTYPE = DType.float32
     comptime S = 24
@@ -1570,7 +1577,7 @@ def test_multi_cpu_reducescatter_buckets_owner_space() raises:
 
     def _run_rank(rank: Int) {imm}:
         try:
-            var z_ctx = ZeroContext["cpu", WORLD_SIZE](
+            var z_ctx = ZeroContext["cpu", WORLD_SIZE, CPU_CTX_TARGET](
                 rank=rank, zero_stage=2, ctx=ctx, cpu_coord=cpu_coord_ptr
             )
             var pool = ctx.enqueue_create_buffer[DTYPE](pool_total)
@@ -1634,11 +1641,11 @@ def test_reducescatter_buckets_scratch_and_bounds_checks() raises:
     message when the comm scratch is smaller than a bucket-shard overlap `S`
     (a CPU ZeroContext never ran ensure_comm_setup, so its scratch is empty).
     """
-    var ctx = DeviceContext(api="cpu")
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
     comptime DTYPE = DType.float32
     comptime N = 2
     comptime opt = 8
-    var z = ZeroContext["cpu", N](rank=0, zero_stage=2, ctx=ctx)
+    var z = ZeroContext["cpu", N, CPU_CTX_TARGET](rank=0, zero_stage=2, ctx=ctx)
     var pool = ctx.enqueue_create_buffer[DTYPE](32)
     var shard_buf = ctx.enqueue_create_buffer[DTYPE](opt)
     var pool_p = rebind[Pointer[Scalar[DTYPE], MutAnyOrigin]](
@@ -1680,7 +1687,7 @@ def test_reducescatter_buckets_scratch_and_bounds_checks() raises:
 def test_multi_cpu_allreduce_max_host() raises:
     """`allreduce_max_host` at threaded W=4: elementwise max of per-rank host
     vectors, identical on every rank, `src` untouched (QK-clip global S_max)."""
-    var ctx = DeviceContext(api="cpu")
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
     comptime WORLD_SIZE = 4
     comptime size = 24
 
@@ -1705,7 +1712,7 @@ def test_multi_cpu_allreduce_max_host() raises:
 
     def _run_rank(rank: Int) {imm}:
         try:
-            var z_ctx = ZeroContext["cpu", WORLD_SIZE](
+            var z_ctx = ZeroContext["cpu", WORLD_SIZE, CPU_CTX_TARGET](
                 rank=rank,
                 zero_stage=0,
                 ctx=ctx,
@@ -1742,9 +1749,11 @@ def test_multi_cpu_allreduce_max_host() raises:
 def test_allreduce_max_host_no_coordinator_is_copy() raises:
     """N > 1 without a coordinator (sequential-rank harness): the max over the
     one rank that exists is a copy, and `src` is left untouched."""
-    var ctx = DeviceContext(api="cpu")
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
     comptime size = 9
-    var z_ctx = ZeroContext["cpu", 4](rank=2, zero_stage=1, ctx=ctx)
+    var z_ctx = ZeroContext["cpu", 4, CPU_CTX_TARGET](
+        rank=2, zero_stage=1, ctx=ctx
+    )
     var src = heap_alloc[Scalar[DType.float32]](size)
     var dst = heap_alloc[Scalar[DType.float32]](size)
     for i in range(size):
