@@ -115,7 +115,12 @@ def _run[
     else:
         _fill[dt](ap, m * k, 1)
         _fill[dt](bp, k * n, 2)
-    _ref[dt, tb, rand](ap, bp, wp, m, n, k)
+    # NVIDIA rounds fp32 inputs to TF32 (cvt.rna) before the MMA; Apple's 8x8
+    # simdgroup MMA multiplies fp32 in full fp32, so there the reference is exact.
+    comptime if has_nvidia_gpu_accelerator():
+        _ref[dt, tb, rand](ap, bp, wp, m, n, k)
+    else:
+        _ref[dt, tb, False](ap, bp, wp, m, n, k)
     comptime if gpu:
         var ctx = shared_gpu_ctx()
         var na = m * k + 2 * pad
@@ -169,7 +174,11 @@ def _run[
                     ](at, bt, ct, bi * 64, bj * 64, m, n, k)
     var bad = 0
     var worst = Float32(0)
-    var tol = Float32(5e-4) if rand else Float32(1e-3)
+    var tol = Float32(1e-3)
+    if rand:
+        # TF32-rounded reference on NVIDIA; exact fp32 (summation order only)
+        # elsewhere
+        tol = Float32(5e-4) if has_nvidia_gpu_accelerator() else Float32(1e-4)
     for i in range(m * n):
         var e = abs(gp[unsafe_offset=i] - want[unsafe_offset=i])
         # NaN or an untouched sentinel both fail (NaN compares False, so test
@@ -237,7 +246,9 @@ def test_gpu_fp32_tf32_ragged() raises:
 
 def test_gpu_fp32_tf32_rounds_to_nearest() raises:
     """Inputs that are NOT exact in TF32: truncating the low 13 bits (the
-    pre-fix behaviour) misses the round-to-nearest reference by ~1e-3."""
+    pre-fix behaviour) misses the round-to-nearest reference by ~1e-3. On
+    Apple the MMA is full fp32, so the same inputs are checked against the exact
+    fp32 reference (tight tolerance)."""
     comptime if has_gpu():
         _run[DType.float32, False, True, True](64, 64, 64)
         _run[DType.float32, True, True, True](37, 50, 67)
