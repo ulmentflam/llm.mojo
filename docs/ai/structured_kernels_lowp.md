@@ -16,7 +16,7 @@ Only the 32x33 padded shared-memory transpose, four copies:
 | `_quantize_transpose_kernel_devscale` | lowp | NVIDIA (fp8) |
 | `_quantize_dual_kernel_devscale` | lowp | NVIDIA (fp8) |
 | `_rht_transpose_tiled_kernel` | matmul | NVIDIA (fp4 RHT) |
-| `_gpu_transpose_add_into_kernel` | matmul | Metal wgrad fold (also compiled for NVIDIA) |
+| `_gpu_transpose_add_into_kernel` | matmul | Metal wgrad fold only: its sole call is inside `comptime if HAS_METAL` (matmul.mojo), so NVIDIA never compiles or runs it |
 
 Each allocated `row_major[32, 33]` by hand and indexed `tile.ptr[r*STRIDE+c]`.
 They now call `hal.tile_io.TransposeTile.alloc/put/get`. Same SMEM layout, same
@@ -63,7 +63,7 @@ C5's request (requests/c4.md) listed the same set; `hadamard16_*` handled as abo
 
 ## Gates
 
-Baseline = mojo-1.3 `ef71064` built in the same worktree, run in the same
+Baseline = mojo-1.3 `ef71064` built in the same worktree (V6 later confirmed the same results against mojo-1.3 `ae8fa1f`, which differs only in mac scripts), run in the same
 session on the shared GB10 (tenant present, `nvidia-smi` 96% util throughout, so
 the A/A arm below matters).
 
@@ -94,9 +94,12 @@ Ratios are the median of per-round paired ratios; noise column is old2/old.
 | fp8 quantize-transpose 4096x3072 | 454.6 | 1.015 | 0.999 |
 | fp8 quantize-dual 4096x3072 | 584.2 | 1.004 | 0.971 |
 | rht transpose 4096x3072 | 582.8 | 1.000 | 0.988 |
-| transpose-add (acc) 3072x4096 | 983.0 | 0.995 | 0.949 |
-| transpose (no acc) 3072x4096 | 581.8 | 0.990 | 0.985 |
 | fp8 quantize-transpose 4096x768 | 80.5 | 0.929 | 0.926 |
+
+The `_gpu_transpose_add_into_kernel` rows (acc and no-acc, 3072x4096) of the
+original table are dropped: NVIDIA never runs that kernel, so an NVIDIA timing
+of it is not a perf result for any shipped route (its migration is covered by
+the byte-identical Metal AIR instead).
 
 All inside the A/A noise (A/A itself reached 0.926 to 1.113 on short kernels
 while a tenant held the GPU, so a sub-3% regression cannot be excluded by timing
@@ -118,13 +121,27 @@ The fp8 and fp4 kernels have no Metal path (cuBLASLt).
 
 - sm_120 (RTX PRO 6000) is not measurable from this box: the transpose
   kernels are unchanged in algorithm, but no sm_120 A/B was run.
-- verify-cpu, verify-gpu, verify-gpu-tf32 all pass on the final tree; the
-  full `make test-mojo` was not run (only the 12 owned binaries).
+- verify-cpu, verify-gpu, verify-gpu-tf32 all pass on the final tree. Full
+  `make test-mojo` was run by V6 on sc/c4 (42 files, 376 passed, 0 failed) and
+  again on the integration tree by I1 (see commit).
 - hal-v1 was not announced when this was written; the branch merges `sc/c0` at
   `aee8f1b` (`tile_io.mojo` is identical to the earlier uncommitted copy the
   kernels were first built against).
 - `layernorm.mojo` has a comment naming the deleted `matmul_bias_bwd_gpu`
   (C3's file, left).
+
+## Edge-mask tests (V6 LOW-1, I1)
+
+`tests/test_lowp_edge_masks.mojo` runs `_quantize_transpose_kernel_devscale`,
+`_quantize_dual_kernel_devscale` and `_rht_transpose_tiled_kernel` at sizes that
+are not multiples of 32 (37x53, 70x45, 33x31; RHT 48x40, 80x37, 16x33), one
+block per launch (no inter-block write race: tiles run in a fixed order, and the
+stray write of the last tile row corrupts an earlier tile's output), outputs
+SENTINEL-filled with 4096-element guards on both sides, every element and
+every guard compared exactly (fp8 bytes vs host `encode_e4m3`; RHT vs an exact
+integer Sylvester oracle). Dropping the `gor < rows` half of the store masks
+(lowp.mojo quantize-transpose and dual, matmul.mojo RHT) survived every earlier
+test and now fails; results are in the commit message.
 
 ## AI use statement
 
