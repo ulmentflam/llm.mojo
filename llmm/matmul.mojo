@@ -11,7 +11,7 @@ from std.utils.index import IndexList
 from extensibility import InputTensor
 from linalg.transpose import transpose
 from layout.layout import row_major
-from layout.tile_tensor import stack_allocation as tile_stack_allocation
+from llmm.hal.tile_io import TransposeTile
 from max.gpu.host.info import is_cpu, is_gpu
 from extensibility.managed_tensor_slice import (
     _MutableInputTensor as MutableInputTensor,
@@ -225,70 +225,6 @@ comptime USE_GELU_FUSION = not MLP_RELU2
 # ===----------------------------------------------------------------------=== #
 # Matmul Forward
 # ===----------------------------------------------------------------------=== #
-
-
-def _matmul_bias_act_gpu[
-    dtype: DType,
-    width: Int,
-    use_gelu: Bool,
-    has_bias: Bool,
-](
-    out_ptr: MutKernelPtr[dtype],
-    pre_gelu_ptr: MutKernelPtr[dtype],
-    raw_ptr: ImmutKernelPtr[dtype],
-    bias_ptr: ImmutKernelPtr[dtype],
-    out_channels: Int,
-    num_params: Int,
-) -> None:
-    # Fused post-matmul epilogue: read the plain GEMM output (raw_ptr == out_ptr),
-    # add the per-column bias in fp32, optionally store the pre-activation and the
-    # gelu. Replaces `linalg.matmul`'s `elementwise_lambda_fn`, which this backend
-    # lowers to a *separate, poorly-occupied* `elementwise` sweep (~6× off
-    # bandwidth for the small bias adds). width-aligned and out_channels is a
-    # multiple of width, so a width-block never straddles a row → bias[col] is a
-    # single contiguous load.
-    var idx = Int((block_idx.x * block_dim.x + thread_idx.x) * width)
-    if idx + width <= num_params:
-        var v = (
-            (raw_ptr.unsafe_offset(idx))
-            .unsafe_load[width=width]()
-            .cast[DType.float32]()
-        )
-        comptime if has_bias:
-            var col = idx % out_channels
-            v += (
-                (bias_ptr.unsafe_offset(col))
-                .unsafe_load[width=width]()
-                .cast[DType.float32]()
-            )
-        comptime if use_gelu:
-            (pre_gelu_ptr.unsafe_offset(idx)).unsafe_store(v.cast[dtype]())
-            (out_ptr.unsafe_offset(idx)).unsafe_store(
-                mlp_act[DType.float32, width](v).cast[dtype]()
-            )
-        else:
-            (out_ptr.unsafe_offset(idx)).unsafe_store(v.cast[dtype]())
-    elif idx < num_params:
-        for i in range(idx, num_params):
-            var v = (
-                (raw_ptr.unsafe_offset(i))
-                .unsafe_load[width=1]()
-                .cast[DType.float32]()
-            )
-            comptime if has_bias:
-                var col = i % out_channels
-                v += (
-                    (bias_ptr.unsafe_offset(col))
-                    .unsafe_load[width=1]()
-                    .cast[DType.float32]()
-                )
-            comptime if use_gelu:
-                (pre_gelu_ptr.unsafe_offset(i)).unsafe_store(v.cast[dtype]())
-                (out_ptr.unsafe_offset(i)).unsafe_store(
-                    mlp_act[DType.float32, 1](v).cast[dtype]()
-                )
-            else:
-                (out_ptr.unsafe_offset(i)).unsafe_store(v.cast[dtype]())
 
 
 def _cublaslt_workspace(
@@ -2176,103 +2112,6 @@ def matmul_fwd_fp4[
 # ===----------------------------------------------------------------------=== #
 
 
-@always_inline
-def _matmul_bias_bwd_gpu[
-    dtype: DType,
-    BLOCK_SIZE: Int,
-    accumulate: Bool,
-    width: Int,
-](
-    d_bias_ptr: MutKernelPtr[dtype],
-    d_output_ptr: ImmutKernelPtr[dtype],
-    rows: Int,
-    out_channels: Int,
-    num_tiles: Int,
-    tid: Int,
-    stride: Int,
-    block_row: Int,
-) -> None:
-    for tile in range(block_row, num_tiles, stride):
-        var base = tile * width
-        if base + width <= out_channels:
-            var accumulator = SIMD[DType.float32, width](0.0)
-            for r in range(tid, rows, BLOCK_SIZE):
-                accumulator += (
-                    d_output_ptr.unsafe_offset(r * out_channels)
-                    .unsafe_offset(base)
-                    .unsafe_load[width=width]()
-                    .cast[DType.float32]()
-                )
-            var tile_sum = SIMD[DType.float32, width](0.0)
-            comptime for i in range(width):
-                tile_sum[i] = block.sum[block_size=BLOCK_SIZE](accumulator[i])
-            if tid == 0:
-                comptime if accumulate:
-                    var previous = (
-                        (d_bias_ptr.unsafe_offset(base))
-                        .unsafe_load[width=width]()
-                        .cast[DType.float32]()
-                    )
-                    (d_bias_ptr.unsafe_offset(base)).unsafe_store(
-                        (previous + tile_sum).cast[dtype]()
-                    )
-                else:
-                    (d_bias_ptr.unsafe_offset(base)).unsafe_store(
-                        tile_sum.cast[dtype]()
-                    )
-        else:
-            # Ragged edge of the last tile, scalar steps. Loop bounds depend
-            # only on `base`, so every thread reaches block.sum uniformly.
-            for c in range(base, out_channels):
-                var accumulator = Scalar[DType.float32](0.0)
-                for r in range(tid, rows, BLOCK_SIZE):
-                    accumulator += d_output_ptr[
-                        unsafe_offset=r * out_channels + c
-                    ].cast[DType.float32]()
-                var col_sum = block.sum[block_size=BLOCK_SIZE](accumulator)
-                if tid == 0:
-                    comptime if accumulate:
-                        var previous = d_bias_ptr[unsafe_offset=c].cast[
-                            DType.float32
-                        ]()
-                        d_bias_ptr[unsafe_offset=c] = (previous + col_sum).cast[
-                            dtype
-                        ]()
-                    else:
-                        d_bias_ptr[unsafe_offset=c] = col_sum.cast[dtype]()
-
-
-def matmul_bias_bwd_gpu[
-    dtype: DType,
-    BLOCK_SIZE: Int,
-    accumulate: Bool,
-    width: Int = 4,
-](
-    d_bias_ptr: MutKernelPtr[dtype],
-    d_output_ptr: ImmutKernelPtr[dtype],
-    batch_size: Int64,
-    seq_len: Int64,
-    output_channels: Int64,
-) -> None:
-    var rows = Int(batch_size * seq_len)
-    var out_channels = Int(output_channels)
-    var num_tiles = ceildiv(out_channels, width)
-    var tid = Int(thread_idx.x)
-    var stride = Int(grid_dim.x)
-    var block_row = Int(block_idx.x)
-
-    _matmul_bias_bwd_gpu[dtype, BLOCK_SIZE, accumulate, width](
-        d_bias_ptr,
-        d_output_ptr,
-        rows,
-        out_channels,
-        num_tiles,
-        tid,
-        stride,
-        block_row,
-    )
-
-
 # Element capacity of the persistent dbias scratch (`_dbias_scratch`).
 #
 # The fused kernel indexes scratch as `by * out_channels + col` with
@@ -3081,10 +2920,7 @@ def _rht_transpose_tiled_kernel[
     var rows = Int(rows_arg)
     var cols = Int(cols_arg)
     comptime TILE = 32
-    comptime STRIDE = TILE + 1  # 33 — avoids shared-memory bank conflicts
-    var tile = tile_stack_allocation[dtype, address_space=AddressSpace.SHARED](
-        row_major[TILE, STRIDE]()
-    )
+    var tile = TransposeTile[dtype, TILE].alloc()
 
     var tiles_r = ceildiv(rows, TILE)  # tiles along src's row dimension
     var tiles_c = ceildiv(cols, TILE)  # tiles along src's col dimension
@@ -3112,7 +2948,7 @@ def _rht_transpose_tiled_kernel[
                 lv = src[unsafe_offset=gr * cols + gc]
             else:
                 lv = Scalar[dtype](0)
-            tile.ptr[unsafe_offset=r * STRIDE + tx] = lv
+            tile.put(r, tx, lv)
             r += ROW_STEP
         barrier()
 
@@ -3125,9 +2961,9 @@ def _rht_transpose_tiled_kernel[
         while r < TILE:
             var gc = tile_c + r  # dst row index (src col)
             var gr = tile_r + tx  # dst col index (src row)
-            var v = tile.ptr[unsafe_offset=tx * STRIDE + r].cast[
-                DType.float32
-            ]() * hadamard_sign(tx & 15)
+            var v = tile.get(tx, r).cast[DType.float32]() * hadamard_sign(
+                tx & 15
+            )
             var p = shuffle_xor(v, UInt32(1))
             v = (p - v) if (tx & 1) != 0 else (v + p)
             p = shuffle_xor(v, UInt32(2))
@@ -3179,8 +3015,8 @@ def _gpu_transpose_add_into_kernel[
     Metal safety: no early-returns before barrier() — all threads in the
     threadgroup reach each barrier() call. Out-of-bounds guards are placed
     inside the load/store loops so inactive threads still hit the barrier.
-    Metal fix: tile.ptr[i] is used directly to preserve AddressSpace.SHARED;
-    GENERIC address-space casts corrupt threadgroup pointers on Metal AIR.
+    Metal: hal.TransposeTile keeps the tile pointer in AddressSpace.SHARED
+    (GENERIC casts corrupt threadgroup pointers on Metal AIR).
 
     accumulate=False: dst[oc*C+c]  = src[c*OC+oc]           (overwrite)
     accumulate=True:  dst[oc*C+c] += src[c*OC+oc]  (fp32 accumulation)
@@ -3188,10 +3024,7 @@ def _gpu_transpose_add_into_kernel[
     var C_ = Int(C_arg)
     var OC_ = Int(OC_arg)
     comptime TILE = 32
-    comptime STRIDE = TILE + 1  # 33 — avoids shared-memory bank conflicts
-    var tile = tile_stack_allocation[dtype, address_space=AddressSpace.SHARED](
-        row_major[TILE, STRIDE]()
-    )
+    var tile = TransposeTile[dtype, TILE].alloc()
 
     var tiles_c = ceildiv(C_, TILE)  # tiles along C  dimension (src rows)
     var tiles_oc = ceildiv(OC_, TILE)  # tiles along OC dimension (src cols)
@@ -3216,9 +3049,7 @@ def _gpu_transpose_add_into_kernel[
             var gr = tile_c + r  # global C  index (src row)
             var goc = tile_oc + tx  # global OC index (src col)
             if gr < C_ and goc < OC_:
-                tile.ptr[unsafe_offset=r * STRIDE + tx] = src[
-                    unsafe_offset=gr * OC_ + goc
-                ]
+                tile.put(r, tx, src[unsafe_offset=gr * OC_ + goc])
             r += ROW_STEP
         barrier()
 
@@ -3230,9 +3061,7 @@ def _gpu_transpose_add_into_kernel[
             var goc = tile_oc + r  # global OC index (dst row)
             var gc = tile_c + tx  # global C  index (dst col)
             if goc < OC_ and gc < C_:
-                var v = tile.ptr[unsafe_offset=tx * STRIDE + r].cast[
-                    DType.float32
-                ]()
+                var v = tile.get(tx, r).cast[DType.float32]()
                 comptime if accumulate:
                     dst[unsafe_offset=goc * C_ + gc] = (
                         dst[unsafe_offset=goc * C_ + gc].cast[DType.float32]()

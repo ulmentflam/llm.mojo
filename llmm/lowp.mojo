@@ -16,10 +16,8 @@ from max.gpu.host import DeviceContext
 from max.gpu.host.info import is_gpu
 from max.gpu import block_dim, block_idx, grid_dim, thread_idx
 from max.gpu import barrier
-from max.gpu.memory import AddressSpace
 from std.sys import is_defined
-from layout.layout import row_major
-from layout.tile_tensor import stack_allocation as tile_stack_allocation
+from llmm.hal.tile_io import TransposeTile
 
 from llmm.memory import MutKernelPtr, ImmutKernelPtr
 
@@ -123,24 +121,6 @@ comptime FP4_SPEC = PrecisionSpec(
     True,
     True,
 )
-
-# fp32/bf16 have no low-precision GEMM transient, so their "spec" is an inert
-# placeholder: never read because call sites gate on `LOWP_ENABLED` (only True
-# for fp8/fp4) before consulting `SPEC`. Kept dtype-valid (not zero-initialized
-# garbage) so `precision_spec` is a total function over the whole `PRECISION`
-# axis and every build configuration gets a well-formed `SPEC` value.
-comptime _INERT_SPEC = PrecisionSpec(
-    DType.bfloat16,
-    DType.bfloat16,
-    DType.float32,
-    ScalingKind.PerTensor,
-    0,
-    0,
-    0,
-    False,
-    False,
-)
-
 
 # ===----------------------------------------------------------------------=== #
 # Manual fp8 encode/decode.
@@ -588,12 +568,12 @@ def quantize_devscale[
 
 # ===----------------------------------------------------------------------=== #
 # 32x32 shared-memory tile transpose so both global read and write are
-# coalesced; _QT_STRIDE = tile+1 pads the shared row to avoid bank conflicts
+# coalesced; hal.TransposeTile pads the shared row (stride tile+1) to avoid
+# bank conflicts
 # on the transposed access.
 # ===----------------------------------------------------------------------=== #
 
 comptime _QT_TILE = 32
-comptime _QT_STRIDE = _QT_TILE + 1  # +1 padding avoids shared-mem bank conflicts
 comptime _QT_BLOCK = 256  # ROW_STEP = _QT_BLOCK // _QT_TILE = 8
 
 
@@ -613,9 +593,7 @@ def _quantize_transpose_kernel_devscale[
     # than passed as a launch scalar; a broadcast read of one device fp32,
     # negligible next to the tile's own global traffic.
     var scale = scale_ptr[unsafe_offset=0]
-    var tile = tile_stack_allocation[
-        in_dtype, address_space=AddressSpace.SHARED
-    ](row_major[_QT_TILE, _QT_STRIDE]())
+    var tile = TransposeTile[in_dtype, _QT_TILE].alloc()
 
     var tiles_rows = ceildiv(rows, _QT_TILE)
     var tiles_cols = ceildiv(cols, _QT_TILE)
@@ -635,9 +613,7 @@ def _quantize_transpose_kernel_devscale[
             var gr = tile_r + r
             var gc = tile_c + tx
             if gr < rows and gc < cols:
-                tile.ptr[unsafe_offset=r * _QT_STRIDE + tx] = in_ptr[
-                    unsafe_offset=gr * cols + gc
-                ]
+                tile.put(r, tx, in_ptr[unsafe_offset=gr * cols + gc])
             r += ROW_STEP
         barrier()
 
@@ -646,12 +622,7 @@ def _quantize_transpose_kernel_devscale[
             var goc = tile_c + r
             var gor = tile_r + tx
             if goc < cols and gor < rows:
-                var v = (
-                    tile.ptr[unsafe_offset=tx * _QT_STRIDE + r].cast[
-                        DType.float32
-                    ]()
-                    * scale
-                )
+                var v = tile.get(tx, r).cast[DType.float32]() * scale
                 out_ptr[unsafe_offset=goc * rows + gor] = encode_fp8[
                     out_dtype, mode
                 ](v)
@@ -743,9 +714,7 @@ def _quantize_dual_kernel_devscale[
     var rows = Int(rows_arg)
     var cols = Int(cols_arg)
     var scale = scale_ptr[unsafe_offset=0]
-    var tile = tile_stack_allocation[
-        in_dtype, address_space=AddressSpace.SHARED
-    ](row_major[_QT_TILE, _QT_STRIDE]())
+    var tile = TransposeTile[in_dtype, _QT_TILE].alloc()
 
     var tiles_rows = ceildiv(rows, _QT_TILE)
     var tiles_cols = ceildiv(cols, _QT_TILE)
@@ -770,7 +739,7 @@ def _quantize_dual_kernel_devscale[
             var gc = tile_c + tx
             if gr < rows and gc < cols:
                 var raw = in_ptr[unsafe_offset=gr * cols + gc]
-                tile.ptr[unsafe_offset=r * _QT_STRIDE + tx] = raw
+                tile.put(r, tx, raw)
                 var v = raw.cast[DType.float32]() * scale
                 nat_out_ptr[unsafe_offset=gr * cols + gc] = encode_fp8[
                     out_dtype, mode
@@ -785,12 +754,7 @@ def _quantize_dual_kernel_devscale[
             var goc = tile_c + r
             var gor = tile_r + tx
             if goc < cols and gor < rows:
-                var v = (
-                    tile.ptr[unsafe_offset=tx * _QT_STRIDE + r].cast[
-                        DType.float32
-                    ]()
-                    * scale
-                )
+                var v = tile.get(tx, r).cast[DType.float32]() * scale
                 trans_out_ptr[unsafe_offset=goc * rows + gor] = encode_fp8[
                     out_dtype, mode
                 ](v)
@@ -846,28 +810,6 @@ def quantize_dual_devscale[
         grid_dim=(num_blocks,),
         block_dim=(_QT_BLOCK,),
     )
-
-
-def precision_spec[name: StaticString]() -> PrecisionSpec:
-    """Resolve a `LLMM_PRECISION` name ("fp32" | "bf16" | "fp8" | "fp4") to its
-    `PrecisionSpec`. "fp8" -> `FP8_SPEC`; "fp4" -> `FP4_SPEC`; "fp32"/"bf16" ->
-    an inert placeholder (never consulted — see `_INERT_SPEC`).
-
-    "fp4" resolves to `FP4_SPEC` so `-D LLMM_PRECISION=fp4` compiles; the fp4
-    GEMM call sites in `train_gpt2.mojo` dispatch on `PRECISION` directly and
-    never read `SPEC`.
-    """
-
-    comptime if name == "fp8":
-        return FP8_SPEC
-    elif name == "fp4":
-        return FP4_SPEC
-    elif name == "fp32" or name == "bf16":
-        return _INERT_SPEC
-    else:
-        comptime assert (
-            False
-        ), "unknown LLMM_PRECISION value (expected fp32 | bf16 | fp8 | fp4)"
 
 
 # ===----------------------------------------------------------------------=== #
