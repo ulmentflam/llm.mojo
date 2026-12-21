@@ -430,7 +430,12 @@ check: lint build-mojo build build-profile compile-rest
 # not compile ON PURPOSE. Gating on them would mean a red board by design.
 COMPILE_ONLY_MOJO := bench_collectives.mojo bench_gemm.mojo \
                      bench_gemm_vocab_tiles.mojo dump_grads_gpt2.mojo \
-                     infer_gpt2.mojo test_gpt2.mojo
+                     infer_gpt2.mojo test_gpt2.mojo \
+                     bench_attn_gemm.mojo bench_attn_portable.mojo
+# NVIDIA-only: bench_attn_flash forces BR=BC=64 flash tiles whose SMEM assert
+# fails on Metal (the trainer never routes flash there), and bench_hal_vs_cublas
+# uses sm_80+ mma shapes and cuBLASLt. Both build for the native NVIDIA target.
+COMPILE_ONLY_MOJO_NVIDIA := bench_attn_flash.mojo bench_hal_vs_cublas.mojo
 
 compile-rest: | $(PIXI_STAMP)
 	@fail=0; \
@@ -440,6 +445,11 @@ compile-rest: | $(PIXI_STAMP)
 			-o /dev/null "$$f" || fail=1; \
 	done; \
 	if [ "$(HAS_NVIDIA_GPU)" = 1 ]; then \
+		for f in $(COMPILE_ONLY_MOJO_NVIDIA); do \
+			echo "==> compile-only: $$f"; \
+			$(PIXI) run mojo build $(MOJO_INCLUDES) $(MOJO_LINK_FLAGS) \
+				-o /dev/null "$$f" || fail=1; \
+		done; \
 		echo "==> compile-only: calibrate_fp8_scales.mojo (-D LLMM_PRECISION=fp8)"; \
 		$(PIXI) run mojo build -D LLMM_PRECISION=fp8 $(MOJO_INCLUDES) \
 			$(MOJO_LINK_FLAGS) -o /dev/null calibrate_fp8_scales.mojo || fail=1; \
