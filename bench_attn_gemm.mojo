@@ -18,7 +18,7 @@ we report median and min/max over ROUNDS, plus A/A. Decision 1 of Swarm C: hal i
 measured in the same window) on EVERY shape and dtype.
 
 Run (shared GPU, check nvidia-smi for a heavy tenant first):
-  make bench-attn-gemm   # or: mojo build -I . bench_attn_gemm.mojo && ./bench_attn_gemm
+  mojo build -I . -D BENCH_HAL=1 bench_attn_gemm.mojo && ./bench_attn_gemm   # no Make target
 """
 
 from std.sys import is_defined
