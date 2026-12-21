@@ -46,6 +46,8 @@ from llmm.matmul import _matmul_cublaslt
 from llmm.profiler import traced_parallelize
 from llmm.memory import ImmutKernelPtr, MutKernelPtr, heap_alloc
 from llmm.vendor import HAS_CUBLAS, HAS_METAL, USE_TF32
+from llmm.vendor import ctx_target_name, as_input_tensor, as_mutable_tensor
+from extensibility import Input, MutableInput, TileTensorable
 
 
 # ===----------------------------------------------------------------------=== #
@@ -2041,22 +2043,27 @@ def attention_fwd[
 struct AttentionFwd:
     @staticmethod
     def execute[
-        dtype: DType,
-        target: StaticString,
         use_soft_exp: Bool = True,
         use_conditional_rescale: Bool = True,
     ](
-        output: MutableInputTensor[dtype=dtype, rank=4, static_spec=...],
-        q: InputTensor[dtype=dtype, rank=4, static_spec=...],
-        k: InputTensor[dtype=dtype, rank=4, static_spec=...],
-        v: InputTensor[dtype=dtype, rank=4, static_spec=...],
-        l_vec: MutableInputTensor[dtype=DType.float32, rank=3, static_spec=...],
+        output_arg: Some[MutableInput & TileTensorable],
+        q_arg: Some[Input & TileTensorable],
+        k_arg: Some[Input & TileTensorable],
+        v_arg: Some[Input & TileTensorable],
+        l_vec_arg: Some[MutableInput & TileTensorable],
         batch_size: Int64,
         num_heads: Int64,
         seq_len: Int64,
         head_dim: Int64,
         ctx: DeviceContext,
     ) raises:
+        comptime dtype = type_of(output_arg).dtype
+        var output = as_mutable_tensor[dtype, 4](output_arg)
+        var q = as_input_tensor[dtype, 4](q_arg)
+        var k = as_input_tensor[dtype, 4](k_arg)
+        var v = as_input_tensor[dtype, 4](v_arg)
+        var l_vec = as_mutable_tensor[DType.float32, 3](l_vec_arg)
+        comptime target = ctx_target_name[ctx.target]()
         if output.size() != Int(batch_size * num_heads * seq_len * head_dim):
             raise Error("output size mismatch")
         if q.size() != Int(batch_size * num_heads * seq_len * head_dim):
@@ -5360,25 +5367,34 @@ def attention_bwd[
 struct AttentionBwd:
     @staticmethod
     def execute[
-        dtype: DType,
-        target: StaticString,
         use_soft_exp: Bool = True,
     ](
-        d_q: MutableInputTensor[dtype=dtype, rank=4, static_spec=...],
-        d_k: MutableInputTensor[dtype=dtype, rank=4, static_spec=...],
-        d_v: MutableInputTensor[dtype=dtype, rank=4, static_spec=...],
-        d_output: InputTensor[dtype=dtype, rank=4, static_spec=...],
-        q: InputTensor[dtype=dtype, rank=4, static_spec=...],
-        k: InputTensor[dtype=dtype, rank=4, static_spec=...],
-        v: InputTensor[dtype=dtype, rank=4, static_spec=...],
-        output: InputTensor[dtype=dtype, rank=4, static_spec=...],
-        l_vec: InputTensor[dtype=DType.float32, rank=3, static_spec=...],
+        d_q_arg: Some[MutableInput & TileTensorable],
+        d_k_arg: Some[MutableInput & TileTensorable],
+        d_v_arg: Some[MutableInput & TileTensorable],
+        d_output_arg: Some[Input & TileTensorable],
+        q_arg: Some[Input & TileTensorable],
+        k_arg: Some[Input & TileTensorable],
+        v_arg: Some[Input & TileTensorable],
+        output_arg: Some[Input & TileTensorable],
+        l_vec_arg: Some[Input & TileTensorable],
         batch_size: Int64,
         num_heads: Int64,
         seq_len: Int64,
         head_dim: Int64,
         ctx: DeviceContext,
     ) raises:
+        comptime dtype = type_of(d_q_arg).dtype
+        var d_q = as_mutable_tensor[dtype, 4](d_q_arg)
+        var d_k = as_mutable_tensor[dtype, 4](d_k_arg)
+        var d_v = as_mutable_tensor[dtype, 4](d_v_arg)
+        var d_output = as_input_tensor[dtype, 4](d_output_arg)
+        var q = as_input_tensor[dtype, 4](q_arg)
+        var k = as_input_tensor[dtype, 4](k_arg)
+        var v = as_input_tensor[dtype, 4](v_arg)
+        var output = as_input_tensor[dtype, 4](output_arg)
+        var l_vec = as_input_tensor[DType.float32, 3](l_vec_arg)
+        comptime target = ctx_target_name[ctx.target]()
         if d_q.size() != Int(batch_size * num_heads * seq_len * head_dim):
             raise Error("d_q size mismatch")
         if d_k.size() != Int(batch_size * num_heads * seq_len * head_dim):

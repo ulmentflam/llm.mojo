@@ -13,6 +13,8 @@ from max.gpu import block_dim, block_idx, thread_idx
 from llmm.profiler import traced_parallelize
 from llmm.memory import ImmutKernelPtr, MutKernelPtr
 from llmm.rng_device import rng_step_counter, sr_cast_bf16
+from llmm.vendor import ctx_target_name, as_input_tensor, as_mutable_tensor
+from extensibility import Input, MutableInput, TileTensorable
 
 
 # ===----------------------------------------------------------------------=== #
@@ -483,18 +485,13 @@ struct AdamWUpdate:
     @staticmethod
     def execute[
         dtype: DType,
-        target: StaticString,
         width: Int = 8,
     ](
-        params: MutableInputTensor[dtype=dtype, rank=1, static_spec=...],
-        m_memory: MutableInputTensor[
-            dtype=DType.float32, rank=1, static_spec=...
-        ],
-        v_memory: MutableInputTensor[
-            dtype=DType.float32, rank=1, static_spec=...
-        ],
+        params_arg: Some[MutableInput & TileTensorable],
+        m_memory_arg: Some[MutableInput & TileTensorable],
+        v_memory_arg: Some[MutableInput & TileTensorable],
         t: UInt32,
-        grads: InputTensor[dtype=dtype, rank=1, static_spec=...],
+        grads_arg: Some[Input & TileTensorable],
         learning_rate: Scalar[dtype],
         beta1: Scalar[dtype],
         beta2: Scalar[dtype],
@@ -503,6 +500,11 @@ struct AdamWUpdate:
         grad_scale: Scalar[dtype],
         ctx: DeviceContext,
     ) raises:
+        var params = as_mutable_tensor[dtype, 1](params_arg)
+        var m_memory = as_mutable_tensor[DType.float32, 1](m_memory_arg)
+        var v_memory = as_mutable_tensor[DType.float32, 1](v_memory_arg)
+        var grads = as_input_tensor[dtype, 1](grads_arg)
+        comptime target = ctx_target_name[ctx.target]()
         if params.size() != grads.size():
             raise Error("params and grads must have the same length")
         if m_memory.size() != params.size():

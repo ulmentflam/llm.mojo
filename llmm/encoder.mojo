@@ -17,6 +17,8 @@ from max.gpu import barrier
 
 from llmm.profiler import traced_parallelize
 from llmm.memory import ImmutKernelPtr, MutKernelPtr
+from llmm.vendor import ctx_target_name, as_input_tensor, as_mutable_tensor
+from extensibility import Input, MutableInput, TileTensorable
 
 
 # ===----------------------------------------------------------------------=== #
@@ -300,19 +302,22 @@ def encoder_fwd[
 @register("encoder_fwd")
 struct EncoderFwd:
     @staticmethod
-    def execute[
-        dtype: DType,
-        target: StaticString,
-    ](
-        output: MutableInputTensor[dtype=dtype, rank=3, static_spec=...],
-        inp: InputTensor[dtype=DType.int32, rank=2, static_spec=...],
-        wte: InputTensor[dtype=dtype, rank=2, static_spec=...],
-        wpe: InputTensor[dtype=dtype, rank=2, static_spec=...],
+    def execute(
+        output_arg: Some[MutableInput & TileTensorable],
+        inp_arg: Some[Input & TileTensorable],
+        wte_arg: Some[Input & TileTensorable],
+        wpe_arg: Some[Input & TileTensorable],
         batch_size: Int64,
         seq_len: Int64,
         channels: Int64,
         ctx: DeviceContext,
     ) raises:
+        comptime dtype = type_of(output_arg).dtype
+        var output = as_mutable_tensor[dtype, 3](output_arg)
+        var inp = as_input_tensor[DType.int32, 2](inp_arg)
+        var wte = as_input_tensor[dtype, 2](wte_arg)
+        var wpe = as_input_tensor[dtype, 2](wpe_arg)
+        comptime target = ctx_target_name[ctx.target]()
         if output.size() != Int(batch_size * seq_len * channels):
             raise Error("output size mismatch")
         if inp.size() != Int(batch_size * seq_len):
@@ -1164,23 +1169,27 @@ def encoder_bwd[
 @register("encoder_bwd")
 struct EncoderBwd:
     @staticmethod
-    def execute[
-        dtype: DType,
-        target: StaticString,
-    ](
-        dwte: MutableInputTensor[dtype=dtype, rank=2, static_spec=...],
-        dwpe: MutableInputTensor[dtype=dtype, rank=2, static_spec=...],
-        bucket_info: InputTensor[dtype=DType.int32, rank=2, static_spec=...],
-        workload_indices: InputTensor[
-            dtype=DType.int32, rank=1, static_spec=...
-        ],
-        dout: InputTensor[dtype=dtype, rank=3, static_spec=...],
+    def execute(
+        dwte_arg: Some[MutableInput & TileTensorable],
+        dwpe_arg: Some[MutableInput & TileTensorable],
+        bucket_info_arg: Some[Input & TileTensorable],
+        workload_indices_arg: Some[Input & TileTensorable],
+        dout_arg: Some[Input & TileTensorable],
         num_buckets: Int64,
         batch_size: Int64,
         seq_len: Int64,
         channels: Int64,
         ctx: DeviceContext,
     ) raises:
+        comptime dtype = type_of(dwte_arg).dtype
+        var dwte = as_mutable_tensor[dtype, 2](dwte_arg)
+        var dwpe = as_mutable_tensor[dtype, 2](dwpe_arg)
+        var bucket_info = as_input_tensor[DType.int32, 2](bucket_info_arg)
+        var workload_indices = as_input_tensor[DType.int32, 1](
+            workload_indices_arg
+        )
+        var dout = as_input_tensor[dtype, 3](dout_arg)
+        comptime target = ctx_target_name[ctx.target]()
         if dwte.size() != Int(dwte.shape()[0]) * Int(channels):
             raise Error("dwte size mismatch")
         if dwpe.size() != Int(seq_len * channels):

@@ -36,6 +36,8 @@ from llmm.memory import (
 )
 from llmm.rng_device import rng_step_counter, sr_cast_bf16
 from llmm.vendor import HAS_CUBLAS
+from llmm.vendor import ctx_target_name, as_input_tensor, as_mutable_tensor
+from extensibility import Input, MutableInput, TileTensorable
 from llmm.matmul import _matmul_cublaslt
 
 # Quintic Newton-Schulz coefficients (Jordan et al.).
@@ -852,18 +854,21 @@ struct MuonUpdate:
     @staticmethod
     def execute[
         dtype: DType,
-        target: StaticString,
     ](
-        params: MutableInputTensor[dtype=dtype, rank=2, static_spec=...],
-        m: MutableInputTensor[dtype=DType.float32, rank=2, static_spec=...],
+        params_arg: Some[MutableInput & TileTensorable],
+        m_arg: Some[MutableInput & TileTensorable],
         t: UInt32,
-        grads: InputTensor[dtype=dtype, rank=2, static_spec=...],
+        grads_arg: Some[Input & TileTensorable],
         learning_rate: Scalar[dtype],
         momentum: Scalar[dtype],
         weight_decay: Scalar[dtype],
         grad_scale: Scalar[dtype],
         ctx: DeviceContext,
     ) raises:
+        var params = as_mutable_tensor[dtype, 2](params_arg)
+        var m = as_mutable_tensor[DType.float32, 2](m_arg)
+        var grads = as_input_tensor[dtype, 2](grads_arg)
+        comptime target = ctx_target_name[ctx.target]()
         var rows = Int(params.shape()[0])
         var cols = Int(params.shape()[1])
         if Int(grads.shape()[0]) != rows or Int(grads.shape()[1]) != cols:

@@ -2,6 +2,13 @@ from max.gpu.host import DeviceContext
 from std.sys import CompilationTarget
 from std.sys import is_defined
 from std.sys.info import _accelerator_arch
+from std.utils import IndexList
+from extensibility import Input, MutableInput, TileTensorable
+from extensibility.managed_tensor_slice import (
+    IOSpec,
+    ManagedTensorSlice,
+    StaticTensorSpec,
+)
 
 
 # Mojo 1.2 dropped std.sys.has_{nvidia,apple}_gpu_accelerator(); the host
@@ -72,3 +79,57 @@ comptime USE_TF32 = not _DISABLE_TF32
 # one of these; a plain `ctx: DeviceContext` argument stays generic as before.
 comptime CPU_CTX_TARGET = CompilationTarget()
 comptime GPU_CTX_TARGET = DeviceContext[].target
+
+
+# MAX custom-op `execute` no longer receives a `target` parameter (26.8); the
+# kernels still branch on the "cpu"/"gpu" strings MAX 26.7 passed, so derive
+# them from the context's CompilationTarget. MAX only ever passed "cpu" or
+# "gpu" (any accelerator, Apple Metal included: Metal is selected separately
+# by HAS_METAL from the accelerator arch string), so this is the same mapping.
+def ctx_target_name[CT: CompilationTarget]() -> StaticString:
+    return "gpu" if CT.is_gpu() else "cpu"
+
+
+# MAX 26.8 `execute` accepts tensor arguments only as trait-bound `Some[...]`
+# types (the ManagedTensorSlice aliases InputTensor/MutableInputTensor are
+# rejected at graph build). The kernels below `execute` still take the legacy
+# aliases, so each execute rebuilds the legacy view from the trait argument:
+# same pointer, same (dense, row-major) shape, unknown static layout.
+comptime _LegacyIn[dtype: DType, rank: Int] = ManagedTensorSlice[
+    io_spec=IOSpec.Input,
+    static_spec=StaticTensorSpec[dtype, rank, ...].get_unknown(),
+]
+comptime _LegacyMutIn[dtype: DType, rank: Int] = ManagedTensorSlice[
+    io_spec=IOSpec.MutableInput,
+    static_spec=StaticTensorSpec[dtype, rank, ...].get_unknown(),
+]
+
+
+def as_input_tensor[
+    dtype: DType, rank: Int
+](t: Some[Input & TileTensorable]) -> _LegacyIn[dtype, rank]:
+    comptime assert type_of(t).dtype == dtype, "tensor dtype mismatch"
+    comptime assert type_of(t).rank == rank, "tensor rank mismatch"
+    var tt = t.to_tile_tensor[dtype]()
+    var shape = IndexList[rank]()
+    comptime for i in range(rank):
+        shape[i] = Int(tt.dim[i]())
+    return _LegacyIn[dtype, rank](
+        tt.ptr.unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin](),
+        shape,
+    )
+
+
+def as_mutable_tensor[
+    dtype: DType, rank: Int
+](t: Some[MutableInput & TileTensorable]) -> _LegacyMutIn[dtype, rank]:
+    comptime assert type_of(t).dtype == dtype, "tensor dtype mismatch"
+    comptime assert type_of(t).rank == rank, "tensor rank mismatch"
+    var tt = t.to_tile_tensor[dtype]()
+    var shape = IndexList[rank]()
+    comptime for i in range(rank):
+        shape[i] = Int(tt.dim[i]())
+    return _LegacyMutIn[dtype, rank](
+        tt.ptr.unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin](),
+        shape,
+    )

@@ -16,6 +16,8 @@ from max.gpu import barrier
 from max.gpu.primitives import block
 
 from llmm.vendor import HAS_CUBLAS
+from llmm.vendor import ctx_target_name, as_input_tensor, as_mutable_tensor
+from extensibility import Input, MutableInput, TileTensorable
 from llmm.profiler import traced_parallelize
 from llmm.memory import ImmutKernelPtr, MutKernelPtr
 from llmm.softmax import softmax_phase_1_and_2_cpu, softmax_phase_1_and_2_gpu
@@ -846,22 +848,23 @@ def chunked_ce_pass2[
 @register("fused_classifier")
 struct FusedClassifier:
     @staticmethod
-    def execute[
-        dtype: DType,
-        target: StaticString,
-    ](
-        logits: MutableInputTensor[dtype=dtype, rank=1, static_spec=...],
-        losses: MutableInputTensor[
-            dtype=DType.float32, rank=1, static_spec=...
-        ],
-        d_losses: InputTensor[dtype=DType.float32, rank=1, static_spec=...],
-        targets: InputTensor[dtype=DType.int32, rank=1, static_spec=...],
+    def execute(
+        logits_arg: Some[MutableInput & TileTensorable],
+        losses_arg: Some[MutableInput & TileTensorable],
+        d_losses_arg: Some[Input & TileTensorable],
+        targets_arg: Some[Input & TileTensorable],
         batch_size: Int64,  # Our B
         seq_len: Int64,  # Our T
         vocab_size: Int64,  # Our V
         vocab_size_padded: Int64,  # Our Vp
         ctx: DeviceContext,
     ) raises:
+        comptime dtype = type_of(logits_arg).dtype
+        var logits = as_mutable_tensor[dtype, 1](logits_arg)
+        var losses = as_mutable_tensor[DType.float32, 1](losses_arg)
+        var d_losses = as_input_tensor[DType.float32, 1](d_losses_arg)
+        var targets = as_input_tensor[DType.int32, 1](targets_arg)
+        comptime target = ctx_target_name[ctx.target]()
         if vocab_size > vocab_size_padded:
             raise Error("vocab_size must not exceed vocab_size_padded")
         if logits.size() != Int(batch_size * seq_len * vocab_size_padded):
@@ -897,21 +900,21 @@ struct FusedClassifier:
 @register("fused_classifier_fwd")
 struct FusedClassifierFwd:
     @staticmethod
-    def execute[
-        dtype: DType,
-        target: StaticString,
-    ](
-        losses: MutableInputTensor[
-            dtype=DType.float32, rank=1, static_spec=...
-        ],
-        logits: InputTensor[dtype=dtype, rank=1, static_spec=...],
-        targets: InputTensor[dtype=DType.int32, rank=1, static_spec=...],
+    def execute(
+        losses_arg: Some[MutableInput & TileTensorable],
+        logits_arg: Some[Input & TileTensorable],
+        targets_arg: Some[Input & TileTensorable],
         batch_size: Int64,  # Our B
         seq_len: Int64,  # Our T
         vocab_size: Int64,  # Our V
         vocab_size_padded: Int64,  # Our Vp
         ctx: DeviceContext,
     ) raises:
+        comptime dtype = type_of(logits_arg).dtype
+        var losses = as_mutable_tensor[DType.float32, 1](losses_arg)
+        var logits = as_input_tensor[dtype, 1](logits_arg)
+        var targets = as_input_tensor[DType.int32, 1](targets_arg)
+        comptime target = ctx_target_name[ctx.target]()
         if vocab_size > vocab_size_padded:
             raise Error("vocab_size must not exceed vocab_size_padded")
         if logits.size() != Int(batch_size * seq_len * vocab_size_padded):

@@ -156,6 +156,8 @@ from llmm.memory import (
     heap_alloc,
 )
 from llmm.vendor import HAS_CUBLAS, HAS_METAL, USE_TF32
+from llmm.vendor import ctx_target_name, as_input_tensor, as_mutable_tensor
+from extensibility import Input, MutableInput, TileTensorable
 from max.gpu.primitives.warp import shuffle_xor
 
 from llmm.hadamard import hadamard_sign
@@ -1739,22 +1741,27 @@ def matmul_fwd[
 struct MatmulFwd:
     @staticmethod
     def execute[
-        dtype: DType,
-        target: StaticString,
         use_gelu: Bool = False,
         has_bias: Bool = True,
     ](
-        output: MutableInputTensor[dtype=dtype, rank=2, static_spec=...],
-        pre_gelu: MutableInputTensor[dtype=dtype, rank=2, static_spec=...],
-        x: InputTensor[dtype=dtype, rank=2, static_spec=...],
-        weight: InputTensor[dtype=dtype, rank=2, static_spec=...],
-        bias: InputTensor[dtype=dtype, rank=1, static_spec=...],
+        output_arg: Some[MutableInput & TileTensorable],
+        pre_gelu_arg: Some[MutableInput & TileTensorable],
+        x_arg: Some[Input & TileTensorable],
+        weight_arg: Some[Input & TileTensorable],
+        bias_arg: Some[Input & TileTensorable],
         batch_size: Int64,
         seq_len: Int64,
         channels: Int64,
         output_channels: Int64,
         ctx: DeviceContext,
     ) raises:
+        comptime dtype = type_of(output_arg).dtype
+        var output = as_mutable_tensor[dtype, 2](output_arg)
+        var pre_gelu = as_mutable_tensor[dtype, 2](pre_gelu_arg)
+        var x = as_input_tensor[dtype, 2](x_arg)
+        var weight = as_input_tensor[dtype, 2](weight_arg)
+        var bias = as_input_tensor[dtype, 1](bias_arg)
+        comptime target = ctx_target_name[ctx.target]()
         if output.size() != Int(batch_size * seq_len * output_channels):
             raise Error(
                 "output must have the same size as batch_size * seq_len *"
@@ -4825,26 +4832,34 @@ def _check_bwd_sizes[
 struct MatmulBwd:
     @staticmethod
     def execute[
-        dtype: DType,
-        target: StaticString,
         use_gelu: Bool = False,
         accumulate: Bool = True,
         has_bias: Bool = True,
     ](
-        d_input: MutableInputTensor[dtype=dtype, rank=2, static_spec=...],
-        d_weight: MutableInputTensor[dtype=dtype, rank=2, static_spec=...],
-        d_bias: MutableInputTensor[dtype=dtype, rank=1, static_spec=...],
-        scratch: MutableInputTensor[dtype=dtype, rank=2, static_spec=...],
-        d_output: InputTensor[dtype=dtype, rank=2, static_spec=...],
-        x: InputTensor[dtype=dtype, rank=2, static_spec=...],
-        weight: InputTensor[dtype=dtype, rank=2, static_spec=...],
-        pre_gelu: InputTensor[dtype=dtype, rank=2, static_spec=...],
+        d_input_arg: Some[MutableInput & TileTensorable],
+        d_weight_arg: Some[MutableInput & TileTensorable],
+        d_bias_arg: Some[MutableInput & TileTensorable],
+        scratch_arg: Some[MutableInput & TileTensorable],
+        d_output_arg: Some[Input & TileTensorable],
+        x_arg: Some[Input & TileTensorable],
+        weight_arg: Some[Input & TileTensorable],
+        pre_gelu_arg: Some[Input & TileTensorable],
         batch_size: Int64,
         seq_len: Int64,
         channels: Int64,
         output_channels: Int64,
         ctx: DeviceContext,
     ) raises:
+        comptime dtype = type_of(d_input_arg).dtype
+        var d_input = as_mutable_tensor[dtype, 2](d_input_arg)
+        var d_weight = as_mutable_tensor[dtype, 2](d_weight_arg)
+        var d_bias = as_mutable_tensor[dtype, 1](d_bias_arg)
+        var scratch = as_mutable_tensor[dtype, 2](scratch_arg)
+        var d_output = as_input_tensor[dtype, 2](d_output_arg)
+        var x = as_input_tensor[dtype, 2](x_arg)
+        var weight = as_input_tensor[dtype, 2](weight_arg)
+        var pre_gelu = as_input_tensor[dtype, 2](pre_gelu_arg)
+        comptime target = ctx_target_name[ctx.target]()
         _check_bwd_sizes[has_bias=has_bias](
             d_input.size(),
             d_weight.size(),

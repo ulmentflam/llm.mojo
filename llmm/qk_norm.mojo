@@ -36,6 +36,8 @@ from max.gpu.primitives import warp
 from llmm.memory import ImmutKernelPtr, MutKernelPtr
 from llmm.head_layout import null_immut_ptr
 from llmm.rotary import rotate_y1, rotate_y2
+from llmm.vendor import ctx_target_name, as_input_tensor, as_mutable_tensor
+from extensibility import Input, MutableInput, TileTensorable
 
 comptime QK_NORM_EPS = Float32(1e-6)
 comptime _ROWS_PER_BLOCK = 4  # one warp per row, 128 threads per block
@@ -497,12 +499,10 @@ def qk_rows_bwd[
 struct QkRowsFwd:
     @staticmethod
     def execute[
-        dtype: DType,
-        target: StaticString,
         do_norm: Bool = True,
     ](
-        q: MutableInputTensor[dtype=dtype, rank=4, static_spec=...],
-        k: MutableInputTensor[dtype=dtype, rank=4, static_spec=...],
+        q_arg: Some[MutableInput & TileTensorable],
+        k_arg: Some[MutableInput & TileTensorable],
         batch_size: Int64,
         num_heads: Int64,
         seq_len: Int64,
@@ -510,6 +510,10 @@ struct QkRowsFwd:
         q_mul: Float32,
         ctx: DeviceContext,
     ) raises:
+        comptime dtype = type_of(q_arg).dtype
+        var q = as_mutable_tensor[dtype, 4](q_arg)
+        var k = as_mutable_tensor[dtype, 4](k_arg)
+        comptime target = ctx_target_name[ctx.target]()
         qk_rows_fwd[dtype, target, do_norm](
             q.unsafe_ptr(),
             k.unsafe_ptr(),
@@ -526,13 +530,11 @@ struct QkRowsFwd:
 struct QkRowsBwd:
     @staticmethod
     def execute[
-        dtype: DType,
-        target: StaticString,
         do_norm: Bool = True,
     ](
-        dq: MutableInputTensor[dtype=dtype, rank=4, static_spec=...],
-        dk: MutableInputTensor[dtype=dtype, rank=4, static_spec=...],
-        qkv: InputTensor[dtype=dtype, rank=3, static_spec=...],
+        dq_arg: Some[MutableInput & TileTensorable],
+        dk_arg: Some[MutableInput & TileTensorable],
+        qkv_arg: Some[Input & TileTensorable],
         batch_size: Int64,
         num_heads: Int64,
         seq_len: Int64,
@@ -540,6 +542,11 @@ struct QkRowsBwd:
         q_mul: Float32,
         ctx: DeviceContext,
     ) raises:
+        comptime dtype = type_of(dq_arg).dtype
+        var dq = as_mutable_tensor[dtype, 4](dq_arg)
+        var dk = as_mutable_tensor[dtype, 4](dk_arg)
+        var qkv = as_input_tensor[dtype, 3](qkv_arg)
+        comptime target = ctx_target_name[ctx.target]()
         qk_rows_bwd[dtype, target, do_norm](
             dq.unsafe_ptr(),
             dk.unsafe_ptr(),

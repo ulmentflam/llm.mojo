@@ -18,6 +18,8 @@ from llmm.head_layout import (
     vectorize_layout_copy,
 )
 from llmm.memory import ImmutKernelPtr, MutKernelPtr
+from llmm.vendor import ctx_target_name, as_input_tensor, as_mutable_tensor
+from extensibility import Input, MutableInput, TileTensorable
 
 
 # ===----------------------------------------------------------------------=== #
@@ -345,18 +347,19 @@ def merge_fwd[
 @register("merge_fwd")
 struct MergeFwd:
     @staticmethod
-    def execute[
-        dtype: DType,
-        target: StaticString,
-    ](
-        dst: MutableInputTensor[dtype=dtype, rank=1, static_spec=...],
-        src: InputTensor[dtype=dtype, rank=1, static_spec=...],
+    def execute(
+        dst_arg: Some[MutableInput & TileTensorable],
+        src_arg: Some[Input & TileTensorable],
         batch_size: Int64,
         seq_len: Int64,
         num_heads: Int64,
         head_dim: Int64,
         ctx: DeviceContext,
     ) raises:
+        comptime dtype = type_of(dst_arg).dtype
+        var dst = as_mutable_tensor[dtype, 1](dst_arg)
+        var src = as_input_tensor[dtype, 1](src_arg)
+        comptime target = ctx_target_name[ctx.target]()
         merge_fwd[dtype, target](
             src.unsafe_ptr(),
             dst.unsafe_ptr(),
@@ -438,18 +441,19 @@ def merge_bwd[
 @register("merge_bwd")
 struct MergeBwd:
     @staticmethod
-    def execute[
-        dtype: DType,
-        target: StaticString,
-    ](
-        d_src: MutableInputTensor[dtype=dtype, rank=1, static_spec=...],
-        d_dst: InputTensor[dtype=dtype, rank=1, static_spec=...],
+    def execute(
+        d_src_arg: Some[MutableInput & TileTensorable],
+        d_dst_arg: Some[Input & TileTensorable],
         batch_size: Int64,
         seq_len: Int64,
         num_heads: Int64,
         head_dim: Int64,
         ctx: DeviceContext,
     ) raises:
+        comptime dtype = type_of(d_src_arg).dtype
+        var d_src = as_mutable_tensor[dtype, 1](d_src_arg)
+        var d_dst = as_input_tensor[dtype, 1](d_dst_arg)
+        comptime target = ctx_target_name[ctx.target]()
         merge_bwd[dtype, target](
             d_dst.unsafe_ptr(),
             d_src.unsafe_ptr(),
