@@ -26,7 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   target string agrees with the context type; `scripts/test_log.py` parses the
   Mojo 1.3 lowercase `TestSuite` lines (the old parser counted failures as 0);
   attention equivalence tests choose TF32 tolerances from MAX's
-  `Accelerator().api`.
+  `Accelerator().api`; `make test-python` warms the MAX kernel cache first and no
+  longer lets its `--last-failed` retry mask a collection error (the old gate
+  could pass having run 17 of ~440 tests; now 448 collected).
 
 ## [Unreleased] - 2026-09-28
 

@@ -236,9 +236,11 @@ baseline.
 2. **`make test-python`'s `--last-failed` retry masked a collection error.**
    The 1.2 baseline "17 passed, 3 xfailed, exit 0" ran **17 of roughly 440
    tests**: a collection error failed the first pass and the retry reran only
-   `--last-failed`. The real 1.2 count is about 427 passed. (A Makefile fix and a
-   valid 1.2 baseline were in flight when this was written: see "Open
-   follow-ups".)
+   `--last-failed`. The Makefile fix is merged (`69b8427`): it warms the MAX kernel
+   cache serially first, retries only on pytest exit 1 with no collection errors,
+   and requires the retry to re-pass at least the failed count. The valid 1.2
+   baseline is 448 collected, 424 passed, 5 failed (the TF32-helper attention
+   cases); 1.3 is 429 passed / 16 skipped / 3 xfailed.
 3. **The sampler underflows into `<|endoftext|>` runs.** `llmm/sampler.mojo`
    `sample_softmax` (llm.c semantics) takes `exp(logit)` with no max
    subtraction. float32 `exp` returns exactly 0 below about -87.4, so when the
@@ -283,41 +285,117 @@ Baseline = `main` `c1f83d3` on Mojo 1.2 (logs captured before the swarm). 1.3 =
 | 74-step `make train` (fp32) val_loss | 3.503417 (r0); 3.50228-3.50342 over 3 runs | 3.5027106 (r0); 3.50196-3.50271 over 3 runs | inside 1.2 spread |
 | 74-step `make train-bf16` val_loss | 3.5054305 (r0); trajectories A/B | 3.5068514; trajectories A/B/C | each 1.2 trajectory reproduced bit-exact on 1.3 |
 | ZeRO CPU, WORLD_SIZE=2, z1/z2/z3, 5 steps | per-step losses | per-step losses identical to 1.2 (diffed from the X4 logs) | bit-identical |
-| `test-python` (full, `make test-python`) | 12 failed, 427 passed, 6 skipped, 3 xfailed (accelerator run; the 12 are the attention TF32 tolerance bug, below) | 429 passed, 16 skipped, 3 xfailed (`46bb80d`); accelerator run 439 passed, 6 skipped, 3 xfailed | 1.3 fixes a test bug present on both |
+| `test-python` (full, `make test-python`) | 424 passed, 5 failed (valid run, 448 collected; the 5 are the attention TF32-helper tolerance failures, below) | 429 passed, 16 skipped, 3 xfailed of 448 collected (gate fix merged, `69b8427`) | 1.3 fixes a test bug present on both |
 | infer_gpt2 generation | fp32/bf16 token ids | identical token ids, smoke 6/6 | same |
-| Performance (`profile-ncu`, 74-step tok/s, SASS) | see section 5 | see section 5 | **pending** |
+| Performance (GPU B=4 T=1024, fp32/bf16/fp8/fp4) | 653.4 / 326.2 / 361.3 / 374.8 ms | 652.8 / 325.8 / 362.3 / 371.1 ms | within 2% each (shared GPU, ratios only; section 5) |
+| Performance (CPU) | 1 rank 977 ms; 2-rank ZeRO 877 ms | 1 rank 979 ms; 2-rank ZeRO 964 ms | 1 rank equal; **2-rank 6-10% slower, open** |
 
 Notes on the table:
 
-- The 12 test-python failures (5 default-env, 7 accelerator) were
+- The test-python failures (5 on the valid 1.2 default-env run; an earlier invalid-baseline accelerator run showed 12) were
   `prefer_accelerator` attention equivalence cases that got the strict fp32
   tolerance because the test asked CPU-only `torch.cuda` whether the box had a
   TF32 accelerator. `59f7eed` asks MAX's `Accelerator().api` instead; the same
-  12 failed on 1.2. `-W error::DeprecationWarning` is clean on our Python.
+  cases failed on 1.2. `-W error::DeprecationWarning` is clean on our Python.
 - test-mojo extra tests: 10 new (5 `test_matmul_epilogues_cpu`, 2
   `test_cublas_strided_batched`, 3 `test_split_planes`) plus 1 in
   `test_dataloader`, which accounts for 325 + 11 = 336.
 - `test_zero` skips 1 case at 1 GPU ("requires >=3 GPUs, found 1") on both.
-- A ZeRO CPU run of 5 steps printed 33-56 tok/s on 1.2 and 325-366 on 1.3. The
-  box was busy and the runs were not interleaved, so this is **not** a performance
-  claim; the perf gate below owns it.
+- A ZeRO CPU run of 5 steps once printed 33-56 tok/s on 1.2 and 325-366 on 1.3.
+  Those runs were not interleaved and are an ordering/load artifact, **not** a
+  performance claim; section 5.2 has the interleaved result (1.3 is 6-10% slower).
 
 ---
 
 ## 5. Performance
 
-> **TODO (coordinator): the perf gate is still running; fill this section.**
-> Per the plan's G1: `profile-ncu` per-kernel table 1.2 vs 1.3 (interleaved, same
-> window, `nvidia-smi` checked first; unified-memory contention from the other
-> tenant is ~1.3x on GB10), 74-step fp32/bf16 tok/s, SASS diff on hot kernels.
+Gate G1P (agent g1-perf), `mojo-1.3` @ `1e32014` vs the 1.2 baseline `c1f83d3`.
+No source edits were made for it. Raw logs and drivers are in the session
+scratchpad (`g1p/`), not committed.
 
-| Measurement | 1.2 | 1.3 | Notes |
-| --- | --- | --- | --- |
-| `make train` fp32 tok/s | TODO | TODO | |
-| `make train-bf16` tok/s | TODO | TODO | |
-| `profile-ncu` top kernels | TODO | TODO | |
-| SASS diff, hot kernels | TODO | TODO | |
-| Cold build time (`x10_old_cold` / `x10_new_cold`) | TODO | TODO | |
+**Verdict: no GPU regression (all four precisions within 2%); CPU single-rank
+equal; CPU ZeRO with 2 ranks is 6-10% slower on 1.3 (open, section 7);
+`-D WORLD_SIZE=16` compiles.**
+
+**Caveat: the GPU was shared.** A stratum tenant (pid 3961456, about 33 GB,
+94-96% GPU utilization) was present in every run; `nvidia-smi` samples before,
+after and every second during each run showed no other foreign pid. Absolute
+speed is therefore about 2.4x worse than on a quiet box (bf16 326 ms/step here
+against 134 ms). **Only the 1.2/1.3 ratios are meaningful; do not quote the
+absolute ms or tok/s as 1.3 performance.** Because the tenant sometimes went idle
+for individual runs, the best-5-steps column is included as a less-contended view.
+
+### 5.1 GPU training
+
+Setup: `-i tiny_shakespeare_train -j val -b 4 -t 1024 -x 25 -v 0 -s 0 -g 0`
+(fp32 `-e gpt2_124M.bin`; bf16/fp8/fp4 `-e gpt2_124M_bf16.bin`). 6 interleaved
+1.2/1.3 pairs per config, order flipped each repetition, each run inside the GPU
+slot; steps 1-3 excluded, the median of steps 4-25 is the trainer's own
+step ms. Binary mtimes were checked against the last source change. "Range" is
+the spread of the per-run medians.
+
+| Config | 1.2 median ms (range) | 1.3 median ms (range) | Delta (median) | Delta (best 5 steps) | Verdict |
+| --- | --- | --- | --- | --- | --- |
+| fp32 | 653.4 (650-658) | 652.8 (647-655) | -0.1% | -1.3% | within 2% |
+| bf16 | 326.2 (305-329) | 325.8 (306-327) | -0.1% | +0.7% | within 2% |
+| fp8 | 361.3 (340-365) | 362.3 (361-365) | +0.3% | -0.8% | within 2% |
+| fp4 | 374.8 (369-378) | 371.1 (370-373) | -1.0% | -1.2% | within 2% (noise) |
+
+An earlier 12-step batch (4 pairs per config) agreed: bf16 -0.4%, fp8 +0.5%;
+fp32 and fp4 were noisier because the tenant idled for some runs. The best
+near-uncontended bf16 steps were 192-193 ms on 1.2 and 193-194 ms on 1.3.
+0 runs were discarded for real contamination (the driver logged 18 false-positive
+discards from its own filter flagging the run's own binary or teardown pid; those
+runs completed rc=0 and are kept).
+
+Not run: a separate long-seqlen configuration (the benchmarks doc defines none;
+its parity-with-llm.c config is the B=4 T=1024 bf16 row, and `wpe` is 1024 so
+T>1024 is impossible with this checkpoint). No `ncu`/`nsys`/SASS comparison was
+made because no GPU configuration moved by more than 2%.
+
+### 5.2 CPU
+
+`LLMM_USE_CPU=1`, fp32, `-e gpt2_124M.bin -b 2 -t 64 -d 256 -x 7`; median of steps
+3-7, 10 interleaved pairs, box load 8-10 from other agents on both sides.
+
+| Config | 1.2 median ms (range) | 1.3 median ms (range) | Delta | Verdict |
+| --- | --- | --- | --- | --- |
+| 1 rank (`build/train_gpt2`) | 977 (930-1020) | 979 (948-1057) | +0.2% | equal, within noise |
+| 2-rank ZeRO z1 (`-z 1 -pn 2`) | 877 (823-989) | 964 (881-1002) | +9.9% | 1.3 slower |
+
+A second 2-rank batch (4 pairs, under `/usr/bin/time`) gave 917 vs 973 ms (+6%).
+In that batch user+sys CPU time was equal (about 73 s on both) while voluntary
+context switches were about 51k on 1.3 vs 46k on 1.2 (+12%); whole-process wall
+was equal (9.2 vs 9.3 s) because start-up differs.
+
+**This is an open regression under investigation; no root cause is claimed.**
+Facts only: single-rank is equal, only the 2-rank path is slower, and the 1.3 run
+does more voluntary context switches for the same CPU time. No thread trace has
+been taken yet (section 7, item 10).
+
+**Earlier "1.3 is ~10x faster on CPU ZeRO" claim (X4) is refuted.** That number
+(33-56 tok/s on 1.2 vs 325-366 on 1.3) came from non-interleaved runs: the file
+mtimes show every 1.3 run (22:38:44-22:39:01) finished before the 1.2 runs
+(22:39:42-22:41:46, 60 s each, at box load ~36). Re-run interleaved, the same
+binaries do about 0.9 s/step on both sides. Ignore the old tok/s figures.
+
+### 5.3 Compile
+
+`mojo build -D WORLD_SIZE=16 ... train_gpt2.mojo` on 1.3 succeeds: 65.6 s wall,
+2.3 GB max RSS, 0 errors (only the `MIN_FINITE` deprecation note every build
+prints), using the Makefile's exact flags with an alternate `-o`.
+
+`-D WORLD_SIZE=2` is not a distinct compile in practice: the 1.3 `WORLD_SIZE=2`
+binary is the same size as the default one (4,780,112 B), and
+`train_gpt2.mojo` selects the rank count at run time from {1, 2, 4, 8} (see the
+"Supported values: 1, 2, 4, 8, or the compile-time WORLD_SIZE" message). Only
+sizes outside that set (such as 16) need their own compile, which is why 16 was
+the one built.
+
+| Measurement | Status |
+| --- | --- |
+| `profile-ncu` top kernels, SASS diff | not run (no GPU config moved >2%) |
+| Cold build time (`x10_old_cold` / `x10_new_cold`) | not measured by G1P; no figure is claimed here |
 
 ---
 
@@ -375,16 +453,19 @@ Notes on the table:
    skip above).
 6. **Deprecation warnings** (positional `p[i]` -> `p[unsafe_offset=i]`,
    `ImmutAnyOrigin`, AnyOrigin captures) were recorded, not fixed.
-7. **`make test-python` gate fix.** The `--last-failed` retry loop should not mask
-   a collection error (a Makefile fix and a valid 1.2 full baseline were in
-   flight in X10; confirm it landed). Related: verify-fp8-grads stays red on
-   `main` until its thresholds or the underlying fp8 gradient quality are
-   addressed.
+7. **`make test-python` gate fix: done** (`69b8427`). Remaining related item:
+   verify-fp8-grads stays red on `main` until its thresholds or the underlying fp8
+   gradient quality are addressed.
 8. **Swarm C** (`llmm/hal/` structured kernels) has not started; the design is in
-   `structured_kernels_hal_design.md`. It starts only after the perf gate above
-   is filled and 1.3 is on `main`.
+   `structured_kernels_hal_design.md`. It starts only after 1.3 is on `main` (the perf gate
+   in section 5 is filled).
 9. **`infer_gpt2_max_graph.py` scaffold review**, and removal of any remaining
    dependence on `max.nn.legacy` before MAX 27.1.
+10. **CPU ZeRO 2-rank slowdown on 1.3** (6-10%, section 5.2). Not root-caused.
+    Next step: `make profile-threads-cpu` on both toolchains to compare the
+    barrier/park-wake behaviour behind the +12% voluntary context switches. Also
+    check why the `WORLD_SIZE=2` build is the same size as the default build
+    (section 5.3).
 
 ## AI use statement
 
