@@ -58,7 +58,10 @@ through `MutKernelPtr`; out of scope.
 `gpu_trace_begin/end` (kernel side, thread 0 of each block) on top of `hal.trace`'s
 `KernelTrace` / `trace_event`. Host side emits one Perfetto "X" event per block
 (`pid=1`, `tid=block`) into the existing `TraceProfiler`. `globaltimer` and the host perf
-counter are different clocks, so the GPU lane is rebased to its own first event.
+counter are different clocks, so the GPU lane has its own origin: `TraceProfiler.complete(gpu_clock=True)`
+rebases to the first GPU event (`gpu_t0_ns`), separate from the host `t0_ns`. (The first version passed raw
+`globaltimer` values through the host origin, which underflowed UInt64 when host events were present; V4 M1,
+fixed in I2 and covered by a mixed host+GPU check in the test.) The `process_name` metadata is emitted once.
 
 Off by default (`-D LLMM_TRACE_GPU=1` turns it on). Proof that the ABI/PTX is unchanged when off
 (sm_121, `probe_c5/trace_ptx.mojo`, `--target-accelerator sm_121 --emit asm`): the kernel

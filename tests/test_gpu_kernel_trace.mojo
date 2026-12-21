@@ -8,6 +8,8 @@
 #     process-name event plus one X event per block.
 # ===----------------------------------------------------------------------=== #
 
+from std.tempfile import mkdtemp
+from std.time import global_perf_counter_ns
 from std.testing import assert_equal, assert_true, TestSuite
 
 from max.gpu.host import DeviceContext
@@ -41,14 +43,28 @@ def test_traced_kernel_result_and_events() raises:
     ctx.synchronize()
     for i in range(N):
         assert_equal(host[i], Float32(i) * 2.0 + 1.0)
-    var prof = TraceProfiler(String("/tmp/llmm_gpu_trace_test.json"))
+    # A non-empty path enables the profiler; the test never calls close(), and the
+    # path is a fresh mkdtemp dir, not a fixed /tmp file.
+    var prof = TraceProfiler(mkdtemp(prefix="llmm_gpu_trace_") + "/trace.json")
+    # A host event first, so the profiler already has a host t0 (V4 M1: the GPU
+    # stamps used to be rebased against it and wrapped UInt64).
+    var h0 = global_perf_counter_ns()
+    prof.complete("host_step", "cpu", h0, h0 + 1000)
     var ev = tr.emit(ctx, prof, "affine")
     comptime if GPU_TRACE_ON:
         assert_equal(ev, nblk)
-        assert_equal(prof.n_events, nblk + 1)
+        assert_equal(prof.n_events, nblk + 2)
+        # Every ts must be a small, non-negative microsecond offset (< 1 hour);
+        # an underflow shows up as ~1.8e16.
+        var parts = prof.body.split('"ts":')
+        assert_equal(len(parts), nblk + 2)
+        for i in range(1, len(parts)):
+            var num = String(parts[i].split(",")[0])
+            var v = atof(num)
+            assert_true(v >= 0.0 and v < 3.6e9)
     else:
         assert_equal(ev, 0)
-        assert_equal(prof.n_events, 0)
+        assert_equal(prof.n_events, 1)
 
 
 def main() raises:
