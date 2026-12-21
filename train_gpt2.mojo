@@ -2039,7 +2039,7 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
             )
             model_header.unsafe_free()
 
-            self.allocate_parameters(model_file)
+            self.allocate_parameters(model_file^)
         elif self.checkpoint_path.endswith(".safetensors"):
             # HuggingFace-exported checkpoint (see scripts/export_to_hf.py).
             # Config lives in a sibling config.json, not in the safetensors
@@ -2630,7 +2630,7 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
             self.optimizer_num_parameters = self.num_parameters
             self.padded_num_parameters = self.num_parameters
 
-    def allocate_parameters(mut self, mut model_file: FileHandle) raises:
+    def allocate_parameters(mut self, var model_file: FileHandle) raises:
         # Alloc space for all the parameters then read them in.
         self._compute_param_sizes()
 
