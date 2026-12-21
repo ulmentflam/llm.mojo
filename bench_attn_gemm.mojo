@@ -11,9 +11,10 @@ ARMS (all in ONE process so a shared tenant's load cancels in the ratios):
   1  the same call again          -> A/A noise floor (arm 0 vs arm 1)
   2.. hal.gemm batched route, one arm per tile config in NCFG (-D BENCH_HAL=1)
 
-Each round runs arm0, arm1 (and arm2) back to back, ITERS launches each, timed
+Each round runs arm0, arm1 and the hal arms back to back, ITERS launches each, timed
 by wall clock around a synchronize. The paired ratio is arm_k / arm_0 per round;
-we report median and min/max over ROUNDS, plus A/A. Decision 1 of Swarm C: hal is
+we report median [min,max] over ROUNDS, plus A/A. The arm order alternates
+every round (0,1,hal... on even rounds, hal...,1,0 on odd ones). Decision 1 of Swarm C: hal is
 "not slower" iff median(arm2/arm0) <= 1 + |median(arm1/arm0) - 1| (the A/A noise
 measured in the same window) on EVERY shape and dtype.
 
@@ -194,6 +195,20 @@ def _median(mut v: List[Float64]) -> Float64:
     return v[len(v) // 2]
 
 
+def _min(v: List[Float64]) -> Float64:
+    var m = v[0]
+    for x in v:
+        m = min(m, x)
+    return m
+
+
+def _max(v: List[Float64]) -> Float64:
+    var m = v[0]
+    for x in v:
+        m = max(m, x)
+    return m
+
+
 def _bench_shape[
     dt: DType
 ](
@@ -229,22 +244,67 @@ def _bench_shape[
             _ = _time_arm[dt, 2 + k](
                 ctx, a, b, c, M, N, K, ta, tb, a_stride, b_stride, c_stride
             )
-    for _ in range(ROUNDS):
-        var t0 = _time_arm[dt, 0](
-            ctx, a, b, c, M, N, K, ta, tb, a_stride, b_stride, c_stride
-        )
-        var t1 = _time_arm[dt, 1](
-            ctx, a, b, c, M, N, K, ta, tb, a_stride, b_stride, c_stride
-        )
+    var t1s = List[Float64]()
+    var tt = List[Float64](length=NCFG, fill=0)
+    for rnd in range(ROUNDS):
+        var t0 = Float64(0)
+        var t1 = Float64(0)
+        # Alternate the arm order every round (0,1,hal... / hal...,1,0) so a
+        # drifting tenant load or clock cannot favour one arm.
+        if rnd % 2 == 0:
+            t0 = _time_arm[dt, 0](
+                ctx, a, b, c, M, N, K, ta, tb, a_stride, b_stride, c_stride
+            )
+            t1 = _time_arm[dt, 1](
+                ctx, a, b, c, M, N, K, ta, tb, a_stride, b_stride, c_stride
+            )
+            comptime if USE_HAL:
+                comptime for k in range(NCFG):
+                    tt[k] = _time_arm[dt, 2 + k](
+                        ctx,
+                        a,
+                        b,
+                        c,
+                        M,
+                        N,
+                        K,
+                        ta,
+                        tb,
+                        a_stride,
+                        b_stride,
+                        c_stride,
+                    )
+        else:
+            comptime if USE_HAL:
+                comptime for kk in range(NCFG):
+                    comptime k = NCFG - 1 - kk
+                    tt[k] = _time_arm[dt, 2 + k](
+                        ctx,
+                        a,
+                        b,
+                        c,
+                        M,
+                        N,
+                        K,
+                        ta,
+                        tb,
+                        a_stride,
+                        b_stride,
+                        c_stride,
+                    )
+            t1 = _time_arm[dt, 1](
+                ctx, a, b, c, M, N, K, ta, tb, a_stride, b_stride, c_stride
+            )
+            t0 = _time_arm[dt, 0](
+                ctx, a, b, c, M, N, K, ta, tb, a_stride, b_stride, c_stride
+            )
         t0s.append(t0)
+        t1s.append(t1)
         r1.append(t1 / t0)
         comptime if USE_HAL:
-            comptime for k in range(NCFG):
-                var tk = _time_arm[dt, 2 + k](
-                    ctx, a, b, c, M, N, K, ta, tb, a_stride, b_stride, c_stride
-                )
-                th[k].append(tk)
-                rh[k].append(tk / t0)
+            for k in range(NCFG):
+                th[k].append(tt[k])
+                rh[k].append(tt[k] / t0)
     var flops = 2.0 * Float64(M) * Float64(N) * Float64(K) * Float64(BH)
     var m0 = _median(t0s)
     print(
@@ -254,10 +314,19 @@ def _bench_shape[
         dt,
         " base_ms=",
         m0,
-        " base_tflops=",
+        " [",
+        _min(t0s),
+        ",",
+        _max(t0s),
+        "] base_tflops=",
         flops / (m0 * 1e-3) / 1e12,
         " aa_ratio=",
         _median(r1),
+        " [",
+        _min(r1),
+        ",",
+        _max(r1),
+        "]",
         sep="",
     )
     comptime if USE_HAL:
@@ -267,8 +336,17 @@ def _bench_shape[
                 k,
                 " hal_ms=",
                 _median(th[k]),
-                " hal_ratio=",
+                " [",
+                _min(th[k]),
+                ",",
+                _max(th[k]),
+                "] hal_ratio=",
                 _median(rh[k]),
+                " [",
+                _min(rh[k]),
+                ",",
+                _max(rh[k]),
+                "]",
                 sep="",
             )
 
