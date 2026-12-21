@@ -36,7 +36,7 @@ def thread_trace_begin(path: String) raises:
         return
     var f = open(path, "w")
     f.write("[\n")
-    f.close()
+    f^.close()
 
 
 def thread_trace_end(path: String) raises:
@@ -46,7 +46,7 @@ def thread_trace_end(path: String) raises:
         return
     var f = open(path, "a")
     f.write('{"name":"trace_end","ph":"M","pid":0,"tid":0,"args":{}}\n]\n')
-    f.close()
+    f^.close()
 
 
 @always_inline
@@ -74,7 +74,7 @@ def thread_trace_span(
         return
     var f = open(path, "a")
     f.write(_trace_event(name, start_ns, end_ns, tid))
-    f.close()
+    f^.close()
 
 
 @always_inline
@@ -133,7 +133,7 @@ def traced_parallelize[
                     tids[unsafe_offset=i],
                 )
             )
-        f.close()
+        f^.close()
 
         starts.unsafe_free()
         ends.unsafe_free()
@@ -263,7 +263,7 @@ struct TraceProfiler(Movable):
         )
         var f = open(self.path, "w")
         f.write(doc)
-        f.close()
+        f^.close()
         print(
             "[profiler] wrote "
             + String(self.n_events)
