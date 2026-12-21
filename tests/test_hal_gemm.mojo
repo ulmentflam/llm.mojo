@@ -236,7 +236,7 @@ def test_gpu_bf16_ragged() raises:
 
 def test_gpu_bf16_transpose_b_ragged() raises:
     comptime if has_gpu():
-        _run[DType.bfloat16, True, True](130, 70, 96)
+        _run[DType.bfloat16, True, True](130, 70, 90)  # k % 32 != 0: B K-mask
 
 
 def test_gpu_fp32_tf32_ragged() raises:
