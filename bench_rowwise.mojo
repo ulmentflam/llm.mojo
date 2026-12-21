@@ -8,14 +8,14 @@ comparison old vs new) and 5 timed blocks (us/launch, back to back enqueue,
 one sync per block).
 
   gpu_slot.sh ./bench_rowwise   (shared GPU lock), A/B via the interleave script in the swarm scratchpad
-  ./bench_rowwise [ROWS_SMALL] [ROWS_VOCAB]
+  ./bench_rowwise [ROWS_SMALL] [ROWS_VOCAB] [all|ln|enc|vocab|adamw]
 
 Output lines: `case name=<n> dt=<d> us=<a,b,c,d,e> hash=<h> sum=<s>`.
 Deterministic kernels must give identical `hash` across builds; atomic ones
 (layernorm dparams when atomic) are listed with `det=0`.
 """
 
-from std.sys import argv
+from std.sys import argv, get_defined_int
 from std.time import perf_counter_ns
 from std.math import ceildiv
 from max.gpu.host import DeviceContext, DeviceBuffer
@@ -33,9 +33,9 @@ from llmm.fused_classifier import fused_classifier
 from llmm.adamw import adamw_update, AdamWConfig
 
 comptime TGT = "gpu"
-comptime REPS = 200
-comptime BLOCKS = 5
-comptime WARM = 20
+comptime REPS = get_defined_int["BENCH_REPS", 200]()
+comptime BLOCKS = get_defined_int["BENCH_BLOCKS", 5]()
+comptime WARM = get_defined_int["BENCH_WARM", 20]()
 
 
 def _mut[dt: DType](b: DeviceBuffer[dt]) -> MutKernelPtr[dt]:
@@ -271,7 +271,7 @@ def bench_vocab[dt: DType](ctx: DeviceContext, rows: Int, V: Int, Vp: Int) raise
         for _ in range(WARM):
             softmax_fwd[dt, TGT](_mut(probs), _imm(logits0), Int64(B), Int64(T), Int64(V), Int64(Vp), ctx)
         tm.start(ctx)
-        for _ in range(REPS // 4):
+        for _ in range(max(REPS // 4, 1)):
             softmax_fwd[dt, TGT](_mut(probs), _imm(logits0), Int64(B), Int64(T), Int64(V), Int64(Vp), ctx)
         tm.stop(ctx)
     report("softmax_fwd", name, tm, h)
@@ -284,7 +284,7 @@ def bench_vocab[dt: DType](ctx: DeviceContext, rows: Int, V: Int, Vp: Int) raise
         for _ in range(WARM):
             softmax_bwd[dt, TGT](_mut(dlog), _imm(dprobs), _imm(probs), Int64(B), Int64(T), Int64(V), Int64(Vp), ctx)
         tm2.start(ctx)
-        for _ in range(REPS // 4):
+        for _ in range(max(REPS // 4, 1)):
             softmax_bwd[dt, TGT](_mut(dlog), _imm(dprobs), _imm(probs), Int64(B), Int64(T), Int64(V), Int64(Vp), ctx)
         tm2.stop(ctx)
     report("softmax_bwd", name, tm2, h2)
@@ -324,7 +324,7 @@ def bench_vocab[dt: DType](ctx: DeviceContext, rows: Int, V: Int, Vp: Int) raise
         for _ in range(WARM):
             fused_classifier[dt, TGT, True](_mut(lg), _mut(losses), _imm(dloss), _imm(tk), Int64(B), Int64(T), Int64(V), Int64(Vp), ctx)
         tm5.start(ctx)
-        for _ in range(REPS // 4):
+        for _ in range(max(REPS // 4, 1)):
             fused_classifier[dt, TGT, True](_mut(lg), _mut(losses), _imm(dloss), _imm(tk), Int64(B), Int64(T), Int64(V), Int64(Vp), ctx)
         tm5.stop(ctx)
     report("fused_classifier", name, tm5, h5)
@@ -361,12 +361,20 @@ def main() raises:
         rows_v = Int(args[2])
     var ctx = DeviceContext()
     print("bench_rowwise rows=" + String(rows) + " rows_vocab=" + String(rows_v))
-    bench_ln[DType.bfloat16](ctx, rows, 768)
-    bench_ln[DType.float32](ctx, rows, 768)
-    bench_encoder[DType.bfloat16](ctx, rows, 768, 50257)
-    bench_encoder[DType.float32](ctx, rows, 768, 50257)
-    bench_vocab[DType.bfloat16](ctx, rows_v, 50257, 50304)
-    bench_vocab[DType.float32](ctx, rows_v, 50257, 50304)
-    bench_adamw[DType.bfloat16](ctx, 124_000_000)
-    bench_adamw[DType.float32](ctx, 124_000_000)
+    var grp = String("all")
+    if len(args) > 3:
+        grp = String(args[3])
+    var all = grp == "all"
+    if all or grp == "ln":
+        bench_ln[DType.bfloat16](ctx, rows, 768)
+        bench_ln[DType.float32](ctx, rows, 768)
+    if all or grp == "enc":
+        bench_encoder[DType.bfloat16](ctx, rows, 768, 50257)
+        bench_encoder[DType.float32](ctx, rows, 768, 50257)
+    if all or grp == "vocab":
+        bench_vocab[DType.bfloat16](ctx, rows_v, 50257, 50304)
+        bench_vocab[DType.float32](ctx, rows_v, 50257, 50304)
+    if all or grp == "adamw":
+        bench_adamw[DType.bfloat16](ctx, 124_000_000)
+        bench_adamw[DType.float32](ctx, 124_000_000)
     print("bench_rowwise done")
