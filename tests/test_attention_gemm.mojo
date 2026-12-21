@@ -15,6 +15,7 @@
 # non-transposed product.
 # ===----------------------------------------------------------------------=== #
 
+from std.math import nan
 from std.testing import assert_true, assert_equal, TestSuite
 from max.gpu.host import DeviceContext, DeviceBuffer
 
@@ -28,6 +29,9 @@ from llmm.attention import (
 from llmm.memory import MutKernelPtr, ImmutKernelPtr
 from llmm.vendor import CPU_CTX_TARGET, HAS_CUBLAS, USE_TF32
 from _gpu_test_common import shared_gpu_ctx
+
+
+comptime GUARD = 16384  # NaN guard elements around every device buffer
 
 
 def _val(i: Int, seed: Int) -> Float32:
@@ -70,26 +74,46 @@ def _check[
     var a_stride = M * K + pad
     var b_stride = K * N + pad
     var c_stride = M * N + pad
-    var ha = List[Scalar[dt]](length=BH * a_stride, fill=0)
-    var hb = List[Scalar[dt]](length=BH * b_stride, fill=0)
-    for i in range(len(ha)):
-        ha[i] = _fine(i, 1).cast[dt]() if fine else _val(i, 1).cast[dt]()
-    for i in range(len(hb)):
-        hb[i] = _fine(i, 2).cast[dt]() if fine else _val(i, 2).cast[dt]()
+    # Every device buffer is a NaN-filled allocation with GUARD elements on
+    # both sides, and the per-batch padding is NaN too. A masked-out operand
+    # element that is read anyway multiplies NaN into the sum (0 * NaN), so a
+    # missing K/M/N mask fails instead of being hidden by finite garbage. C is
+    # NOT pre-zeroed: an element the kernel never writes stays NaN and fails.
+    var qnan = nan[dt]()
+    var na = BH * a_stride
+    var nb = BH * b_stride
+    var nc = BH * c_stride
+    var ha = List[Scalar[dt]](length=na + 2 * GUARD, fill=qnan)
+    var hb = List[Scalar[dt]](length=nb + 2 * GUARD, fill=qnan)
+    for bi in range(BH):
+        for i in range(M * K):
+            var j = bi * a_stride + i
+            ha[GUARD + j] = (
+                _fine(j, 1).cast[dt]() if fine else _val(j, 1).cast[dt]()
+            )
+        for i in range(K * N):
+            var j = bi * b_stride + i
+            hb[GUARD + j] = (
+                _fine(j, 2).cast[dt]() if fine else _val(j, 2).cast[dt]()
+            )
     var da = ctx.enqueue_create_buffer[dt](len(ha))
     var db = ctx.enqueue_create_buffer[dt](len(hb))
-    var dc = ctx.enqueue_create_buffer[dt](BH * c_stride)
-    var hc = ctx.enqueue_create_host_buffer[dt](BH * c_stride)
+    var dc = ctx.enqueue_create_buffer[dt](nc + 2 * GUARD)
+    var hc = ctx.enqueue_create_host_buffer[dt](nc + 2 * GUARD)
+    var hc_in = List[Scalar[dt]](length=nc + 2 * GUARD, fill=qnan)
     ctx.enqueue_copy(da, ha.unsafe_ptr())
     ctx.enqueue_copy(db, hb.unsafe_ptr())
-    ctx.enqueue_memset(dc, Scalar[dt](0))
+    ctx.enqueue_copy(dc, hc_in.unsafe_ptr())
     ctx.synchronize()
+    var pa = _ik(da) + GUARD
+    var pb = _ik(db) + GUARD
+    var pc = _mk(dc) + GUARD
 
     comptime if use_hal:
         _attn_gemm_batched_hal[dt, stages](
-            _ik(da),
-            _ik(db),
-            _mk(dc),
+            pa,
+            pb,
+            pc,
             M,
             N,
             K,
@@ -103,9 +127,9 @@ def _check[
         )
     elif use_metal_fn:
         _attn_gemm_batched_metal[dt](
-            _ik(da),
-            _ik(db),
-            _mk(dc),
+            pa,
+            pb,
+            pc,
             M,
             N,
             K,
@@ -119,9 +143,9 @@ def _check[
         )
     else:
         _attn_gemm_batched[dt, dt, dt](
-            _ik(da),
-            _ik(db),
-            _mk(dc),
+            pa,
+            pb,
+            pc,
             M,
             N,
             K,
@@ -139,21 +163,28 @@ def _check[
 
     var max_ref = Float64(0)
     var max_err = Float64(0)
+    var nan_out = 0
     for bi in range(BH):
         for r in range(M):
             for c in range(N):
                 var want = Float64(0)
                 for k in range(K):
-                    var ai = bi * a_stride + (k * M + r if ta else r * K + k)
-                    var bi_ = bi * b_stride + (c * K + k if tb else k * N + c)
+                    var ai = (
+                        GUARD + bi * a_stride + (k * M + r if ta else r * K + k)
+                    )
+                    var bi_ = (
+                        GUARD + bi * b_stride + (c * K + k if tb else k * N + c)
+                    )
                     want += Float64(ha[ai].cast[DType.float32]()) * Float64(
                         hb[bi_].cast[DType.float32]()
                     )
                 var got = Float64(
                     hc.unsafe_ptr()[
-                        unsafe_offset=bi * c_stride + r * N + c
+                        unsafe_offset=GUARD + bi * c_stride + r * N + c
                     ].cast[DType.float32]()
                 )
+                if got != got:
+                    nan_out += 1
                 var d = got - want
                 if d < 0:
                     d = -d
@@ -163,17 +194,28 @@ def _check[
                 if aw > max_ref:
                     max_ref = aw
     assert_true(max_ref > 0.5, "reference trivially small")
+    assert_true(nan_out == 0, "GEMM output has NaN (unwritten or NaN read)")
     assert_true(
         max_err <= rel_tol * max_ref,
         "batched GEMM mismatch (ta/tb/shape in the test name)",
     )
-    # Padding between batches must stay untouched (zero).
+    # Inter-batch padding and both guard bands of C must stay untouched (NaN),
+    # including the guard after the last batch.
+    var cp = hc.unsafe_ptr()
+    for i in range(GUARD):
+        assert_true(
+            cp[unsafe_offset=i] != cp[unsafe_offset=i],
+            "GEMM wrote before C",
+        )
+        assert_true(
+            cp[unsafe_offset=GUARD + nc + i]
+            != cp[unsafe_offset=GUARD + nc + i],
+            "GEMM wrote after the last batch of C",
+        )
     for bi in range(BH):
         for p in range(pad):
-            var v = hc.unsafe_ptr()[
-                unsafe_offset=bi * c_stride + M * N + p
-            ].cast[DType.float32]()
-            assert_true(v == 0, "GEMM wrote into the inter-batch padding")
+            var v = cp[unsafe_offset=GUARD + bi * c_stride + M * N + p]
+            assert_true(v != v, "GEMM wrote into the inter-batch padding")
 
 
 # --- GPU: the attention shapes (hd=64; T deliberately not a tile multiple) --
@@ -340,6 +382,25 @@ def test_metal_fn_ta_false_f32() raises:
     _check[DType.float32, True](
         ctx, T_ODD, T_ODD, HD, False, True, 2, 3, TOL_F32
     )
+
+
+def test_hal_k_tails() raises:
+    # ragged K (not a multiple of any BK): bf16 transpose_b (K2), plain, and
+    # transpose_a with m a tile multiple (the cp.async TN fast path with a K tail)
+    var c = shared_gpu_ctx()
+    comptime for st in range(1, 4):
+        _check[DType.bfloat16, False, True, st](
+            c, T_ODD, T_ODD, 100, False, True, 2, 3, TOL_BF16
+        )
+        _check[DType.bfloat16, False, True, st](
+            c, 128, 64, 100, True, False, 2, 3, TOL_BF16
+        )
+        _check[DType.bfloat16, False, True, st](
+            c, 64, 64, 100, False, False, 2, 3, TOL_BF16
+        )
+        _check[DType.float32, False, True, st](
+            c, 128, 64, 100, True, False, 2, 3, TOL_F32
+        )
 
 
 def test_hal_all_shapes_f32() raises:
