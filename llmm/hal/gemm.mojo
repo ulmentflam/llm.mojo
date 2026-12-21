@@ -136,7 +136,11 @@ def _full_tile[
     k: Int,
 ) -> Bool:
     var ok = (Int(a.dim[1]()) % VEC == 0) and (Int(b.dim[1]()) % VEC == 0)
-    ok = ok and (Int(a.ptr) % 16 == 0) and (Int(b.ptr) % 16 == 0)
+    ok = (
+        ok
+        and (Int(a.unsafe_ptr()) % 16 == 0)
+        and (Int(b.unsafe_ptr()) % 16 == 0)
+    )
     comptime if transpose_a:
         ok = ok and (m0 + BM <= m)  # A tile [BK, BM]: columns are m
     else:
@@ -483,7 +487,7 @@ def _mainloop_cpu[
                 var k0 = 0
                 while k0 < k:
                     comptime if transpose_a:
-                        var a_view = TileTensor(a.ptr, col_major(m, k))
+                        var a_view = TileTensor(a.unsafe_ptr(), col_major(m, k))
                         var av = a_view.tile[WM, BK](r0 // WM, k0 // BK)
                         comptime if transpose_b:
                             var bv = b.tile[WN, BK](c0 // WN, k0 // BK)
@@ -628,7 +632,7 @@ def gemm_tile[
         var rows_valid = min(BM, m - m0)
         var cols_valid = min(BN, n - n0)
         var ldc = Int(c.dim[1]())
-        var cbase = c.ptr.unsafe_offset(m0 * ldc + n0)
+        var cbase = c.unsafe_ptr().unsafe_offset(m0 * ldc + n0)
         var sbase = smem.unsafe_bitcast[Float32]()
         comptime VO = 16 // size_of[out_type]()
         if (
