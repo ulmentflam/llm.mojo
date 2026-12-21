@@ -26,12 +26,18 @@ from llmm.attention import (
     _attention_bmm_headout,
 )
 from llmm.memory import MutKernelPtr, ImmutKernelPtr
-from llmm.vendor import CPU_CTX_TARGET
+from llmm.vendor import CPU_CTX_TARGET, HAS_CUBLAS, USE_TF32
 from _gpu_test_common import shared_gpu_ctx
 
 
 def _val(i: Int, seed: Int) -> Float32:
     return Float32((i * 37 + seed * 11 + 3) % 29 - 14) * 0.0625
+
+
+def _fine(i: Int, seed: Int) -> Float32:
+    # Full-mantissa values (not exactly representable in TF32's 10 bits), so a
+    # TF32 product differs from a strict fp32 one by ~1e-4 relative.
+    return Float32((i * 7919 + seed * 104729) % 1999 - 999) * 0.0010173 + 0.3217
 
 
 def _mk[dt: DType](b: DeviceBuffer[dt]) -> MutKernelPtr[dt]:
@@ -47,6 +53,7 @@ def _check[
     use_metal_fn: Bool = False,
     use_hal: Bool = False,
     stages: Int = 3,
+    fine: Bool = False,
 ](
     ctx: DeviceContext,
     M: Int,
@@ -66,9 +73,9 @@ def _check[
     var ha = List[Scalar[dt]](length=BH * a_stride, fill=0)
     var hb = List[Scalar[dt]](length=BH * b_stride, fill=0)
     for i in range(len(ha)):
-        ha[i] = _val(i, 1).cast[dt]()
+        ha[i] = _fine(i, 1).cast[dt]() if fine else _val(i, 1).cast[dt]()
     for i in range(len(hb)):
-        hb[i] = _val(i, 2).cast[dt]()
+        hb[i] = _fine(i, 2).cast[dt]() if fine else _val(i, 2).cast[dt]()
     var da = ctx.enqueue_create_buffer[dt](len(ha))
     var db = ctx.enqueue_create_buffer[dt](len(hb))
     var dc = ctx.enqueue_create_buffer[dt](BH * c_stride)
@@ -385,6 +392,27 @@ def test_hal_all_shapes_bf16() raises:
         )
         _check[DType.bfloat16, False, True, st](
             c, 256, 128, 192, True, True, 2, 0, TOL_BF16
+        )
+
+
+def test_notf32_default_route_is_strict_fp32() raises:
+    # LLMM_NO_TF32 means strict IEEE fp32 on NVIDIA. The default route
+    # (_attn_gemm_batched, with or without -D LLMM_HAL_ATTN_GEMM=1) must honour
+    # it: hal.gemm's fp32 is always TF32 (~1e-4 relative error on these inputs),
+    # so a 1e-5 bound only passes when fp32 went to cuBLAS COMPUTE_32F. Odd T
+    # only: for 16-aligned shapes cuBLAS itself may pick a TF32 kernel under
+    # COMPUTE_32F (the global handle enables TF32 math; measured 2.4e-4 at
+    # 128x64x128 with no hal involved), which is outside this fix.
+    comptime if HAS_CUBLAS and not USE_TF32:
+        var c = shared_gpu_ctx()
+        _check[DType.float32, False, False, 3, True](
+            c, T_ODD, T_ODD, HD, False, True, 3, 5, 1e-5
+        )
+        _check[DType.float32, False, False, 3, True](
+            c, T_ODD, HD, T_ODD, False, False, 3, 5, 1e-5
+        )
+        _check[DType.float32, False, False, 3, True](
+            c, T_ODD, HD, T_ODD, True, False, 3, 5, 1e-5
         )
 
 

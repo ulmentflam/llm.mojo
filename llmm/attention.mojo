@@ -1290,6 +1290,15 @@ comptime HAL_ATTN_GEMM = is_defined["LLMM_HAL_ATTN_GEMM"]() or not (
 )
 comptime LEGACY_METAL_GEMM = HAS_METAL and not HAL_ATTN_GEMM
 
+
+def _hal_attn_fp32_strict[dt: DType]() -> Bool:
+    # hal.gemm's fp32 path is always TF32 (mma m16n8k8); it has no strict-fp32
+    # mode. With LLMM_NO_TF32 on NVIDIA the opt-in route therefore hands fp32 to
+    # cuBLAS (COMPUTE_32F), so the flag keeps meaning "strict IEEE fp32" for the
+    # attention GEMMs too. Metal has no cuBLAS, so it keeps hal.gemm.
+    return HAS_CUBLAS and dt == DType.float32 and not USE_TF32
+
+
 # Softmax-forward vectorized-load A/B (item 3): width=1 is the original
 # scalar-per-thread-per-iteration load (bit-identical baseline); True switches
 # to simd_width_of[dtype]()-wide chunked loads (llm.c kernel5's 4-wide
@@ -5018,7 +5027,7 @@ def _attn_gemm_batched[
     ctx: DeviceContext,
     transpose_a: Bool = False,
 ) raises:
-    comptime if HAL_ATTN_GEMM:
+    comptime if HAL_ATTN_GEMM and not _hal_attn_fp32_strict[a_dt]():
         # All three operands share a dtype on every GEMM-attention path.
         _attn_gemm_batched_hal_tuned[a_dt](
             a_ptr,
