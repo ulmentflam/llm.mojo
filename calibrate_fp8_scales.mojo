@@ -61,6 +61,7 @@ from max.gpu.host import DeviceContext
 
 from llmm.lowp import FP8_SPEC
 from llmm.amax import AmaxState
+from llmm.vendor import GPU_CTX_TARGET
 
 from train_gpt2 import GPT2, PRECISION
 from llmm.dataloader import DataLoader
@@ -159,7 +160,7 @@ def main() raises:
     )
 
     var ctx = DeviceContext()
-    var model = GPT2["gpu", 1, False](
+    var model = GPT2["gpu", GPU_CTX_TARGET, 1, False](
         checkpoint,
         rank=0,
         zero_stage=0,
