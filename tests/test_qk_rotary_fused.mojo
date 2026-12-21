@@ -27,6 +27,7 @@ from std.testing import assert_true, TestSuite
 
 from max.gpu.host import DeviceContext
 
+from llmm.vendor import CPU_CTX_TARGET
 from llmm.memory import MutMemPtr, as_mut_kernel, as_immut_kernel_from_mut
 from llmm.qk_norm import qk_rows_fwd, qk_rows_bwd
 from llmm.rotary import rotary_qk_rows, rotary_table_host
@@ -82,19 +83,14 @@ def _merge(dq: List[Float32], dk: List[Float32]) -> List[Float32]:
 # --- runners: every one takes/returns plain lists, target picks the context --- #
 
 
-def _with_ctx[target: StaticString]() raises -> DeviceContext[]:
-    comptime if target == "cpu":
-        return DeviceContext(api="cpu")
-    else:
-        return shared_gpu_ctx()
-
-
-def _fwd[
+def _fwd_impl[
     target: StaticString, do_norm: Bool, do_rot: Bool, E: DType = DType.float32
-](q: List[Float32], k: List[Float32], tbl: List[Float32]) raises -> Tuple[
-    List[Float32], List[Float32]
-]:
-    var ctx = _with_ctx[target]()
+](
+    ctx: DeviceContext,
+    q: List[Float32],
+    k: List[Float32],
+    tbl: List[Float32],
+) raises -> Tuple[List[Float32], List[Float32]]:
     var hq = ctx.enqueue_create_host_buffer[E](NH_ELEMS)
     var hk = ctx.enqueue_create_host_buffer[E](NH_ELEMS)
     var ht = ctx.enqueue_create_host_buffer[DType.float32](len(tbl))
@@ -140,15 +136,15 @@ def _fwd[
     return (oq^, ok^)
 
 
-def _bwd[
+def _bwd_impl[
     target: StaticString, do_norm: Bool, do_rot: Bool, E: DType = DType.float32
 ](
+    ctx: DeviceContext,
     gq: List[Float32],
     gk: List[Float32],
     qkv: List[Float32],
     tbl: List[Float32],
 ) raises -> Tuple[List[Float32], List[Float32]]:
-    var ctx = _with_ctx[target]()
     var hq = ctx.enqueue_create_host_buffer[E](NH_ELEMS)
     var hk = ctx.enqueue_create_host_buffer[E](NH_ELEMS)
     var hx = ctx.enqueue_create_host_buffer[E](NQKV)
@@ -202,11 +198,44 @@ def _bwd[
     return (oq^, ok^)
 
 
+def _fwd[
+    target: StaticString, do_norm: Bool, do_rot: Bool, E: DType = DType.float32
+](q: List[Float32], k: List[Float32], tbl: List[Float32]) raises -> Tuple[
+    List[Float32], List[Float32]
+]:
+    # A context's type is parametric on its target: the CPU and GPU paths each
+    # build their own typed context, the impl takes it generically.
+    comptime if target == "cpu":
+        var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
+        return _fwd_impl[target, do_norm, do_rot, E](ctx, q, k, tbl)
+    else:
+        return _fwd_impl[target, do_norm, do_rot, E](
+            shared_gpu_ctx(), q, k, tbl
+        )
+
+
+def _bwd[
+    target: StaticString, do_norm: Bool, do_rot: Bool, E: DType = DType.float32
+](
+    gq: List[Float32],
+    gk: List[Float32],
+    qkv: List[Float32],
+    tbl: List[Float32],
+) raises -> Tuple[List[Float32], List[Float32]]:
+    comptime if target == "cpu":
+        var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
+        return _bwd_impl[target, do_norm, do_rot, E](ctx, gq, gk, qkv, tbl)
+    else:
+        return _bwd_impl[target, do_norm, do_rot, E](
+            shared_gpu_ctx(), gq, gk, qkv, tbl
+        )
+
+
 def _rotary_tokens[
     inverse: Bool
 ](qkv: List[Float32], tbl: List[Float32]) raises -> List[Float32]:
     """The pre-W10 token-layout rotary kernel (CPU), for the composition."""
-    var ctx = DeviceContext(api="cpu")
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
     var buf = ctx.enqueue_create_host_buffer[DType.float32](NQKV)
     var tb = ctx.enqueue_create_host_buffer[DType.float32](len(tbl))
     ctx.synchronize()
