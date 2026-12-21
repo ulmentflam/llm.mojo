@@ -88,15 +88,19 @@ def test_generation_does_not_crash(seed: int) -> None:
 # see that -- it only checks the exit code.
 #
 # Reference: Hugging Face `gpt2` (transformers, CPU fp32), sampled with the
-# same xorshift* RNG (seed 1337) and llm.c sample_softmax semantics as
+# same xorshift* RNG (seed 1337) and the max-subtracted sample_softmax of
 # max_gpt2_common.py, starting from <|endoftext|>. Its first 8 tokens are
-# [51, 615, 396, 735, 5451, 198, 50256, 3260]. Only 8 are pinned: at token 9
-# the coin lands close enough to a CDF boundary that TF32-vs-fp32 GEMM
-# differences pick a different token, after which the two runs legitimately
-# diverge. Pre-fix, llm.mojo's fp32 output started "ToughTough things all".
+# [51, 615, 396, 735, 5451, 198, 198, 1899]. Only the first 7 are pinned
+# ("Tavistock Island\n\n"): at token 8 the coin lands close enough to a CDF
+# boundary that TF32-vs-fp32 GEMM differences pick a different token (Mojo
+# gives "For", HF "60"), after which the runs legitimately diverge. The
+# earlier pin ("...Island\n<|endoftext|>After") was a sampler artifact: the
+# raw-expf sampler's n-1 fallback returned <|endoftext|> whenever it
+# underflowed, in the HF reference run and in llm.mojo alike. Pre-fix of the
+# stale-upper-triangle bug, llm.mojo's fp32 output started "ToughTough things".
 _FP32_BIN = "build/infer_gpt2"
 _FP32_CHECKPOINT = "gpt2_124M.bin"
-_HF_REFERENCE_PREFIX = "Tavistock Island\n<|endoftext|>After"
+_HF_REFERENCE_PREFIX = "Tavistock Island\n\n"
 
 
 def test_fp32_generation_matches_hf_reference() -> None:

@@ -273,19 +273,20 @@ def random_f32(state: int) -> tuple[float, int]:
 
 
 def sample_softmax(logits: np.ndarray, coin: float) -> int:
-    """Sample from softmax(logits) with the C reference's float semantics.
+    """Sample from softmax(logits) with the stabilised llm.c draw.
 
-    Matches llmm.sampler.sample_softmax and tests/_sampler_reference.py:
-    exp in float32, normalizer accumulated sequentially in float64, CDF
-    accumulated sequentially in float32. It skips the usual max-subtraction
-    because llm.c does and the draw must round exactly as llm.c's; exp only
-    overflows float32 for logits above ~88.
+    Matches llmm.sampler.sample_softmax and tests/_sampler_reference.py: the
+    max logit is subtracted in float32 before exp (llm.c's raw exp underflows
+    to 0 below ~-87.3, and GPT-2 logits at <|endoftext|> positions are -90..-222,
+    so every term was 0 and the n-1 fallback fired every time), then norm and
+    CDF are accumulated sequentially in float64 over the same float32 terms.
+    The final CDF equals norm exactly, so the fallback is only reachable for
+    NaN logits.
     """
-    with np.errstate(over="ignore"):
-        e = np.exp(np.asarray(logits, dtype=np.float32))
-    norm = np.cumsum(e.astype(np.float64))[-1]
-    scaled_coin = np.float32(np.float64(np.float32(coin)) * norm)
-    cdf = np.cumsum(e, dtype=np.float32)
+    x = np.asarray(logits, dtype=np.float32)
+    e = np.exp(x - x.max())
+    cdf = np.cumsum(e.astype(np.float64))
+    scaled_coin = np.float64(np.float32(coin)) * cdf[-1]
     hits = np.nonzero(scaled_coin < cdf)[0]
     return int(hits[0]) if hits.size else int(e.shape[0] - 1)
 
