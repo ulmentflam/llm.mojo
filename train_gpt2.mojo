@@ -79,7 +79,13 @@ from llmm.layernorm import (
     layernorm_fused_residual_bwd,
     residual_grad_broadcast,
 )
-from llmm.attention import attention_fwd, attention_bwd, KVCache, KVCachePtr
+from llmm.attention import (
+    attention_fwd,
+    attention_bwd,
+    KVCache,
+    KVCachePtr,
+    hal_flash_skips_att_probs,
+)
 from llmm.rotary import rotary_table_host
 from llmm.qk_clip import (
     qk_clip_apply,
@@ -3711,7 +3717,16 @@ struct GPT2[
         self.act_sizes[Activations.k] = L * B * T * C
         self.act_sizes[Activations.v] = L * B * T * C
         self.act_sizes[Activations.attn_merged] = L * B * T * C
-        self.act_sizes[Activations.att_probs] = L * B * NH * T * T
+        # The stored softmax probabilities [L, B, NH, T, T] are never read or
+        # written when attention takes the hal flash route (fwd and bwd both,
+        # same predicate as the dispatch); skip the allocation (1.21 GB bf16 /
+        # 2.42 GB fp32 at B=4 T=1024).
+        if hal_flash_skips_att_probs[GPT2_DTYPE, Self.target](
+            self.config.channels // NH
+        ):
+            self.act_sizes[Activations.att_probs] = 0
+        else:
+            self.act_sizes[Activations.att_probs] = L * B * NH * T * T
 
         var num_activations = 0
         for i in range(NUM_ACTIVATION_TENSORS):
@@ -4346,7 +4361,9 @@ struct GPT2[
             # saves. Flip these two assignments to `if not HAS_METAL` /
             # att_probs_addr=0 to trade that 3.5% for ~2.4 GB (fp32) less memory
             # if T-scaling (att_probs grows as T²) ever makes the store dominate.
-            self.kv_cache.att_probs_addr = Int(self.acts.att_probs)
+            self.kv_cache.att_probs_addr = 0 if self.act_sizes[
+                Activations.att_probs
+            ] == 0 else Int(self.acts.att_probs)
             self.kv_cache.att_probs_layer = layer
             self.kv_cache.att_probs_stride = (
                 batch_size * num_heads * seq_len * seq_len
@@ -5770,7 +5787,9 @@ struct GPT2[
             # Attention backward — read the forward-stored probs P from
             # acts.att_probs[layer] (see the forward store note; recompute is
             # correct but a net perf loss with the current Metal GEMM kernels).
-            self.kv_cache.att_probs_addr = Int(self.acts.att_probs)
+            self.kv_cache.att_probs_addr = 0 if self.act_sizes[
+                Activations.att_probs
+            ] == 0 else Int(self.acts.att_probs)
             self.kv_cache.att_probs_layer = layer
             self.kv_cache.att_probs_stride = (
                 batch_size * num_heads * seq_len * seq_len
