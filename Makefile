@@ -1467,17 +1467,49 @@ test-mojo: | $(PIXI_STAMP)
 # CPU custom-op execute SIGSEGVs while another MAX process (a trainer) runs on
 # the box — upstream bug, see docs/ai/max_cpu_custom_op_crash_2026-07-24.md.
 # Warn up front; retry failures twice to absorb one-off flakes on a quiet box.
+#
+# Collection errors must NEVER be masked. On a cold env the first parallel run
+# used to die at collection (xdist "Different tests were collected between gwN
+# and gwM": workers race to compile max/_kv_cache_ops/__mojocache__), and the
+# --last-failed retry then re-ran pytest's tiny last-failed set and exited 0 --
+# ~400 tests never ran and the gate was green. So: (1) warm the MAX kernel
+# cache serially first; (2) only plain test FAILURES (pytest exit 1, no
+# "error" in the summary) are retried; (3) the retry must re-pass at least as
+# many tests as failed, and the verdict reports the first run's collected
+# count. Logs: build/test-python/{run1,retry}.log.
 test-python: build-mojo
 	@if pgrep -f 'build/train_gpt2' >/dev/null 2>&1; then \
 		echo "WARNING: a train_gpt2 process is running — CPU custom-op tests"; \
 		echo "  will segfault until it exits (docs/ai/max_cpu_custom_op_crash_2026-07-24.md)"; \
 	fi; \
-	$(PIXI) run pytest tests/ -v -n auto && exit 0; \
+	$(PIXI) run python -c "import max._kv_cache_ops" || { echo "test-python FAIL: cannot warm MAX kernel cache"; exit 1; }; \
+	tmp=build/test-python; mkdir -p $$tmp; \
+	{ $(PIXI) run pytest tests/ -v -n auto; echo $$? > $$tmp/rc; } 2>&1 | tee $$tmp/run1.log; \
+	rc=$$(cat $$tmp/rc); \
+	collected=$$(sed -n 's/.*workers \[\([0-9]*\) items\].*/\1/p; s/^collected \([0-9]*\) items.*/\1/p' $$tmp/run1.log | head -1); \
+	summary=$$(grep -E '^=+ .*(passed|failed|error).* in [0-9.]+s' $$tmp/run1.log | tail -1); \
+	if [ -z "$$collected" ] || [ "$$collected" -eq 0 ]; then \
+		echo "test-python FAIL: no tests collected (pytest exit $$rc)"; exit 1; \
+	fi; \
+	if [ "$$rc" -eq 0 ]; then \
+		echo "test-python OK: collected=$$collected :: $$summary"; exit 0; \
+	fi; \
+	if [ "$$rc" -ne 1 ] || echo "$$summary" | grep -qE '[0-9]+ errors?'; then \
+		echo "test-python FAIL: pytest exit $$rc with collection/session errors (collected=$$collected :: $$summary); not retrying"; exit 1; \
+	fi; \
+	nfail=$$(echo "$$summary" | sed -n 's/.*\b\([0-9]\+\) failed.*/\1/p'); \
+	[ -n "$$nfail" ] || { echo "test-python FAIL: exit $$rc but no failure count parsed"; exit 1; }; \
 	for i in 1 2; do \
-		echo "== test-python retry $$i (--last-failed) =="; \
-		if $(PIXI) run pytest tests/ -v -n auto --last-failed --last-failed-no-failures none; then exit 0; fi; \
+		echo "== test-python retry $$i: re-running the $$nfail failed test(s) of $$collected collected =="; \
+		$(PIXI) run pytest tests/ -v -n auto --last-failed --last-failed-no-failures none > $$tmp/retry.log 2>&1; rrc=$$?; \
+		tail -3 $$tmp/retry.log; \
+		rsum=$$(grep -E '^=+ .*in [0-9.]+s' $$tmp/retry.log | tail -1); \
+		rpass=$$(echo "$$rsum" | sed -n 's/.*\b\([0-9]\+\) passed.*/\1/p'); \
+		if [ "$$rrc" -eq 0 ] && [ "$${rpass:-0}" -ge "$$nfail" ]; then \
+			echo "test-python OK after retry: collected=$$collected, $$nfail flaky failure(s) re-passed (retry: $$rsum)"; exit 0; \
+		fi; \
 	done; \
-	exit 1
+	echo "test-python FAIL: failures persist after retries (collected=$$collected :: $$summary)"; exit 1
 
 test-python-cuda: build-mojo
 	MAX_USE_ACCELERATOR=1 $(PIXI) run -e cuda pytest tests/ -v
