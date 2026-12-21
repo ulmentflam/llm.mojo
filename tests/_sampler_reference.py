@@ -1,7 +1,15 @@
-"""Faithful Python transcription of llmc/sampler.h (Karpathy llm.c).
+"""Python transcription of llmm/sampler.mojo (the stabilised llmc/sampler.h).
 
 Used by tests/test_sampler.mojo to verify llmm.sampler.sample_softmax matches
 the stabilised sampler (max-subtracted expf, float64 norm and cdf).
+sample_softmax_llmc_original keeps the unmodified llm.c algorithm for comparison.
+
+Numerics caveat: the algorithm is identical in Mojo and Python, but the float32
+exp primitive is not. Mojo's CPU float32 exp differs from numpy's expf by -1 to
++4 ulp (V10 measured 22% bit-equal on normal-range inputs) and flushes to 0
+below about -87.3, where numpy returns denormals down to about -103.9. So Mojo
+and Python may differ only when a coin lands within ~2e-7 (relative) of a cdf
+boundary, or at coin == 0 with logits[0] - max in (-103.9, -87.3).
 """
 
 from __future__ import annotations
@@ -22,7 +30,8 @@ def sample_softmax_c(logits: Sequence[float] | np.ndarray, coin: float) -> int:
 
     Differs from llm.c deliberately: the max logit is subtracted (in float32)
     before expf, and norm and cdf are both float64 sums in the same order, so
-    the final cdf == norm and the n-1 fallback is unreachable except for NaN.
+    the final cdf == norm and the n-1 fallback is unreachable for finite logits
+    (NaN, all -inf or any +inf still reach it).
     """
     logits_f32 = np.asarray(logits, dtype=np.float32)
     n = int(logits_f32.shape[0])
