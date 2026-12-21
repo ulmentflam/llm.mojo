@@ -21,7 +21,8 @@ on a Mac); sm_120 is unmeasured.
 | NVIDIA GB10 (`sm_121*`) | hal flash (default) | hal flash (default) | measured, below |
 | NVIDIA other (sm_120, ...) | cuBLAS GEMM attention | cuBLAS GEMM attention | cannot be measured from GB10 (decision 2); opt in with `-D LLMM_HAL_FLASH_FWD=1 -D LLMM_HAL_FLASH_BWD=1` |
 | Metal | legacy scalar GEMM attention (or hal.gemm with `-D LLMM_HAL_ATTN_GEMM=1`) | same | hal flash is compile-verified only; opt in with the two flags above after a Mac run |
-| Portable GPU (AMD, `-D LLMM_FORCE_PORTABLE_GPU=1`) | hal flash (default) | hal flash (default) | the replaced kernels are scalar; `-D LLMM_LEGACY_PORTABLE_ATTN=1` keeps them |
+| Portable GPU on NVIDIA/Apple hardware (`-D LLMM_FORCE_PORTABLE_GPU=1`) | hal flash (default) | hal flash (default) | the replaced kernels are scalar; `-D LLMM_LEGACY_PORTABLE_ATTN=1` keeps them |
+| Any other GPU (AMD, ...) | legacy kernels | legacy kernels | `_FLASH_ARCH_OK` (NVIDIA or Apple accelerator) gates every `HAL_FLASH_*` flag, opt-ins included: Mma has no register accumulator there (the kernels read `acc.g`) and the kernels assume 32-wide warps; both are also comptime-asserted in `_flash_smem_bytes_ok` |
 | CPU | unchanged (`attention_fwd_cpu`, vectorized row kernel) | unchanged | see "CPU" |
 
 Escape hatches: `-D LLMM_GEMM_ATTENTION=1` restores the GEMM attention on GB10
@@ -84,7 +85,13 @@ moves it through DRAM in every phase (QK^T write, softmax read, P write, P.V rea
 
 ## Tests
 
-`tests/test_attention_flash.mojo`, 11 tests, run on GB10:
+`tests/test_attention_flash.mojo`, 13 tests (11 + two backward tests fed the flash
+forward's own O and lse, bf16 and fp32), run on GB10. Every device buffer is the
+middle of a NaN-filled allocation with 16K-element guard bands, outputs start
+all-NaN, and the harness asserts that the guards and all inputs are untouched and
+that no result is NaN; this is what makes the tail-row zero-fill of
+`_flash_load_tile` testable (without it, out-of-range rows were finite
+neighbouring-head data times P = 0). The original 11:
 fwd bf16 (ragged T=197 with 3 heads, T=37, T=128, alternate tile), fwd fp32
 (T=197, T=37), bwd bf16 (T=197, T=37, alternate tile), bwd fp32 (T=197, T=37).
 Reference is float64 on the host, built from the dtype-rounded inputs; checks O
@@ -94,11 +101,16 @@ multiple of the tile except in one case, and T > BR, T > BC so the mask is
 exercised off the diagonal. Tolerances: fp32 (TF32) 6e-3 and bf16 2.5e-2 of the
 largest reference element.
 
-Mutation check (the tests can fail): with the causal mask removed from the
+Mutation check (the tests can fail). C1: with the causal mask removed from the
 forward, the D term dropped from dS in dQ and the dK scale dropped, a build of
-the same test file failed 11/11 (`flash fwd O mismatch` x6, `flash bwd dQ
-mismatch` x5). The dK-scale mutation is not separately demonstrated: the dQ
-assertion fires first in the same test.
+the same test file failed 11/11. V9 added single mutants: dK scale alone, D in
+dK/dV alone, lse in log2 units, lse without log l, dK/dV causal mask: all fail;
+removing the online-softmax rescale failed only 4/6 forward tests (the T=37 cases
+fit one KV tile); removing the `_flash_load_tile` row mask (`valid_rows` -> `R`)
+survived 11/11. After the guard bands (F1, mutants built from copies of the tree,
+each run via gpu_slot): `valid_rows` -> `R` fails 12/13, forward causal mask
+removed 8 fail, D dropped in dQ 7 fail, D dropped in dK/dV 7 fail, lse in log2
+units 8 fail (both fwd-stats tests included), dK/dV causal mask removed 7 fail.
 
 ## Measurements (GB10, tenant resident: nvidia-smi showed a ~39 GB process at 95-96%)
 
@@ -195,14 +207,21 @@ every row, so no A/A column was needed to call it).
   one file at a time): 0 failed; per-file counts equal C5's mojo-1.3 run for every
   file it covers; new files here: test_attention_flash 11, test_attention_gemm 13,
   test_hal_* (gemm 8, launch 5, mma 9, pipeline 4, reduce 11, tile_io 3, trace 2).
-- `tests/test_attention_flash`: 11/11.
+- `tests/test_attention_flash`: 13/13 (F1; 11/11 when C1 wrote this).
 - verify-gpu-tf32 (fp32 default path, now flash): loss 5.2695193, steps 0.37800196
   (tol 0.02) pass; baseline built from the same tree with `-D LLMM_GEMM_ATTENTION=1`
   in the same window: 5.269666, 0.3783733.
 - verify-gpu (`-D LLMM_NO_TF32=1`, still GEMM): 5.2700114, 0.37649578 pass (C5's
   mojo-1.3 run: 5.2700114, 0.37649518).
 - verify-gpu-qknorm-scale (QK-norm, q_mul != 1, hence the `head_max`/q_mul paths):
-  pass, loss 6.63881, steps 2.1792474 (ref 2.1817412, tol 0.01).
+  pass, loss 6.63881, steps 2.1792474 (ref 2.1817412, tol 0.01). CORRECTION (V9):
+  this gate builds with `-D LLMM_NO_TF32=1`, so the fp32 attention takes the
+  legacy GEMM route and it does NOT exercise flash. V9 ran the same QK-norm
+  (attn_scale 0.5) case with TF32 by hand: step-0 loss and 16/16 grads pass for
+  both routes; the 7-step trajectory fails for both (logit range 32), flash at
+  5/7 steps (step 6 2.2968 vs reference 2.1817), GEMM at 2/7 (2.1500), each
+  bit-reproducible. Flash's TF32 rounding of P and dS is further from torch in
+  that regime. Not a Makefile gate.
 - verify-cpu: loss 5.2700706, steps 0.37700075, pass; identical to C5's mojo-1.3 run
   (CPU attention untouched).
 - Metal 4 (`--target-accelerator apple-m4-metal4`): `train_gpt2.mojo` with the
@@ -245,11 +264,76 @@ and would be slower, which decision 1 forbids. The shared logic already lives in
 `attention_fwd` (both overloads) and `attention_bwd` (both overloads) with C2's
 import line. One small edit in a C2 section: `attention_bwd_gemm` ignores the
 stored P (`use_stored = False`) when `HAL_FLASH_FWD` is on for hd=64 (the forward
-stores none). Requests to the coordinator: Mac probe entry for
-`test_attention_flash`; skip the `acts.att_probs` allocation under flash (about
-1.2 GB bf16 / 2.4 GB fp32 per run).
+stores none). Request to the coordinator: Mac probe entry for
+`test_attention_flash`. The `acts.att_probs` skip was done by F1 (next section).
+
+## V9 verification and F1 follow-ups
+
+Verifier V9 (sc/c1 @ bca9f88) reviewed the kernels and the routing and found the
+math and barriers correct (verdict: merge with follow-ups; flash should be the
+GB10 default). Its numbers, which supersede the C1 A/B above:
+
+- Step time, 7 interleaved rounds in one gpu_slot call, order alternated, B=4
+  T=1024, GPU tenant ~10 GB at 65-93%: flash/GEMM **0.718x bf16** [0.69, 0.75]
+  (A/A GEMM 1.0015, A/A flash 1.0042) and **0.712x fp32** [0.68, 0.73] (A/A
+  1.0038). C1's 0.668 / 0.696 were measured against a heavier tenant.
+- 74-step val loss: bf16 flash 3.50413 (bit-identical in 3/3 runs, 14/14 at step
+  20) vs GEMM 3.50519-3.50561; flash is deterministic. The shift is visible at
+  step 1 (forward only): GEMM rounds the score plane to bf16 before softmax,
+  flash keeps S/P statistics in fp32, so flash's step-1 loss (4.285117) is 2.1e-3
+  from fp32's 4.2873 and GEMM's (4.279026) is 8.2e-3 away. fp32: flash
+  3.50257-3.50286 vs GEMM 3.50225-3.50268 (both nondeterministic from step 2-4,
+  outside attention): within noise.
+- Routing probe per build config: default sm_121a flash fwd and bwd; `-D
+  LLMM_GEMM_ATTENTION=1` and sm_120a GEMM; NO_TF32 fp32 GEMM; FORCE_PORTABLE flash.
+  nsys of the default bf16 and fp32 trainers shows 3 flash kernels x 24 layers
+  and no softmax / attention_bwd kernels.
+
+F1 changes after V9:
+
+- `data/.fineweb10B` and `data/.hellaswag` symlinks committed by mistake were removed.
+- Test guard bands and forward-produced-lse backward tests (Tests section).
+- Flash restricted to NVIDIA and Apple (`_FLASH_ARCH_OK`); the forward kernel now
+  asserts its SMEM like the backward kernels; the "light tiles first" comment fixed
+  (kv tile 0 is the heaviest and is dispatched first).
+- `acts.att_probs` is no longer allocated on the flash route. One shared set of
+  predicates in attention.mojo (`hal_flash_fwd_route`, `hal_flash_bwd_route`,
+  `hal_flash_skips_att_probs`) is used by both dispatch sites, by
+  `attention_bwd_gemm`'s `use_stored`, and by `allocate_activations`, so the
+  allocation cannot drift from the dispatch (compile-time flags, dtype/TF32,
+  runtime head_dim == 64, GPU target, forward AND backward on flash). Forward-only
+  opt-in, `-D LLMM_GEMM_ATTENTION=1`, NO_TF32 fp32 and head_dim != 64 keep it.
+  GB10, 74 steps, nvidia-smi per-pid peak: bf16 7907 -> 6755 MiB (-1152) with val
+  3.5041301 identical; fp32 12369 -> 10065 MiB (-2304), val 3.5026329 vs
+  3.5030575 / 3.503009 before (fp32 run-to-run noise). The kept-allocation builds
+  still run (bf16 GEMM 8591 MiB val 3.5060065; fp32 GEMM 13529 MiB; NO_TF32 13531
+  MiB; bf16 forward-only flash 10292 MiB val 3.5106418, the pre-existing
+  forward-only route).
+
+### Wanted hal-v2 accessors
+
+attention.mojo still imports two privates because hal on mojo-1.3 has no public
+equivalent: `hal.gemm._slow_load` (zero-filling element loader for the non-NVIDIA
+path of `_flash_load_tile`) and `Mma._apple_rc` (the lane's (row, column) in the
+Apple 8x8 accumulator, used by `_frag_lane`). Ask for public `TileIO.load_masked`
+for non-cp.async targets and `Mma.acc_lane_rc()` (plus the row-sharing lane
+group) in hal-v2; until then a layout change in either breaks flash silently on
+Metal, which only the Mac probe can detect.
 
 ## Open items and risks
+
+- fp8 (open item for the fp8 owner): with the flash route in an fp8 trainer the
+  74-step val loss is 3.5195887 (flash) vs 3.5360622 (GEMM attention, equal to the
+  mojo-1.3 base), both deterministic: -1.65e-2, about 8x the bf16 shift and in the
+  favourable direction, but unexplained (val@60 is close, 3.53588 vs 3.53489; the
+  gap opens in the last 14 steps). `verify-fp8-grads` (a pre-existing FAIL) changes
+  its table under flash: cos min .7545 med .9871, relL2 med .1648 max .9667, 10
+  below floor, 4 depth violations, vs GEMM's .7550 / .9784 / .2451 / .6611, 5 below
+  floor, 4 violations (GEMM reproduces mojo-1.3's table exactly). fp8-static: 5
+  below floor (relL2 med .1791 max 1.0048) vs 2 (med .1625 max .5119). fp4: 3.525595
+  flash vs 3.5234268. Needs an owner to decide whether the fp8 calibration or
+  quantization interacts with attention's fp32 statistics.
+- QK-norm with a fixed attention scale and TF32 (see the correction in Gates).
 
 - sm_120 (RTX PRO 6000) is unmeasured: flash is OFF there. `bench_attn_flash`
   and a trainer A/B on that box would decide. Expect a smaller win (more memory
