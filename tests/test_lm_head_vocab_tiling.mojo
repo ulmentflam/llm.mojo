@@ -37,6 +37,7 @@ from std.testing import assert_almost_equal, assert_true, TestSuite
 
 from std.math import ceildiv
 from max.gpu.host import DeviceContext
+from llmm.vendor import CPU_CTX_TARGET
 from std.python import Python
 
 from llmm.memory import (
@@ -240,7 +241,7 @@ def test_lm_head_tile_rows_matches_real_gpt2_method() raises:
     # left side only, so the two would disagree and this fails; the geometry
     # tests earlier in this file compare `_tile_rows` to itself and could
     # never catch that.
-    var ctx = DeviceContext(api="cpu")
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
     var model = GPT2["cpu", 1](POOL_GEOM_CKPT, rank=0, zero_stage=0, ctx=ctx)
 
     assert_true(
@@ -279,7 +280,7 @@ def test_enc_grad_pool_elems_matches_real_gpt2_method() raises:
     # `_enc_chunk_rows()` plus a raw data lookup (`param_sizes[wpe]`) — never
     # from a reimplementation of the `+ wpe` pool-size formula itself, so a
     # dropped `+ wpe` in the real method is the only way to make this fail.
-    var ctx = DeviceContext(api="cpu")
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
     var model = GPT2["cpu", 1](POOL_GEOM_CKPT, rank=0, zero_stage=0, ctx=ctx)
 
     var wpe = model.param_sizes[Parameters.wpe]
@@ -333,7 +334,7 @@ def test_grad_pool_elems_composes_real_submethods() raises:
     # any of their formulas), so a change to how it composes them — not just
     # to one of the three formulas, which the tests above already cover — is
     # caught too.
-    var ctx = DeviceContext(api="cpu")
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
     var model = GPT2["cpu", 1](POOL_GEOM_CKPT, rank=0, zero_stage=0, ctx=ctx)
 
     var lm_head = model._lm_head_tile_rows() * model.config.channels
@@ -352,7 +353,7 @@ def test_grad_pool_elems_composes_real_submethods() raises:
 
 
 def test_fwd_tiled_matches_dense() raises:
-    var ctx = DeviceContext(api="cpu")
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
 
     var inp = _alloc(ROWS * C)
     var wte = _alloc(V_P * C)
@@ -413,7 +414,7 @@ def test_fwd_tiled_writes_every_column() raises:
     # A tile loop that dropped the ragged last tile, or that wrote at the wrong
     # stride, would leave poison behind. Pre-poison the output and assert every
     # element was overwritten.
-    var ctx = DeviceContext(api="cpu")
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
     var inp = _alloc(ROWS * C)
     var wte = _alloc(V_P * C)
     _fill(inp, ROWS * C, 3)
@@ -457,7 +458,7 @@ def test_fwd_tiled_writes_every_column() raises:
 
 
 def test_bwd_tiled_matches_dense() raises:
-    var ctx = DeviceContext(api="cpu")
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
 
     var inp = _alloc(ROWS * C)  # ln_f
     var wte = _alloc(V_P * C)
@@ -551,7 +552,7 @@ def test_bwd_d_input_accumulates_across_tiles() raises:
     # refactor could plausibly get backwards. If every tile overwrote instead of
     # accumulating, d_input would equal the LAST tile's contribution alone —
     # assert it does not, so a stuck-at-overwrite bug cannot pass silently.
-    var ctx = DeviceContext(api="cpu")
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
 
     var inp = _alloc(ROWS * C)
     var wte = _alloc(V_P * C)
@@ -668,7 +669,7 @@ comptime BIG_ROWS = 128
 
 
 def test_fwd_tiled_matches_dense_at_vocab_scale() raises:
-    var ctx = DeviceContext(api="cpu")
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
 
     var inp = _alloc(BIG_ROWS * C)
     var wte = _alloc(BIG_V_P * C)
@@ -727,7 +728,7 @@ def test_fwd_tiled_matches_dense_at_vocab_scale() raises:
 
 
 def test_bwd_tiled_matches_dense_at_vocab_scale() raises:
-    var ctx = DeviceContext(api="cpu")
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
 
     var inp = _alloc(BIG_ROWS * C)
     var wte = _alloc(BIG_V_P * C)
@@ -1010,7 +1011,7 @@ def test_bwd_tiled_matches_dense_at_vocab_scale() raises:
 
 
 def test_multiple_tile_counts_at_vocab_scale() raises:
-    var ctx = DeviceContext(api="cpu")
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
 
     var inp = _alloc(BIG_ROWS * C)
     var wte = _alloc(BIG_V_P * C)
