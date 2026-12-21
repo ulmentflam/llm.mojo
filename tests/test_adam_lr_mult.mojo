@@ -20,6 +20,7 @@ from std.testing import assert_equal, assert_true, TestSuite
 from std.python import Python
 
 from max.algorithm import sync_parallelize
+from llmm.vendor import CPU_CTX_TARGET
 from max.gpu.host import DeviceContext
 
 from llmm.memory import MutMemPtr, heap_alloc
@@ -94,7 +95,7 @@ def _run[
 
     def _run_rank(rank: Int) {imm}:
         try:
-            var ctx = DeviceContext(api="cpu")
+            var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
             var model = GPT2["cpu", W](
                 path,
                 rank,
