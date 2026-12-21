@@ -18,7 +18,10 @@ def has_nvidia_gpu_accelerator() -> Bool:
 
 
 def has_apple_gpu_accelerator() -> Bool:
-    return _accelerator_arch().startswith("metal")
+    # "metal:N" (plain Metal target) or "apple-mN[-metal4]" (--target-accelerator
+    # apple-m4-metal4, the only Metal 4 deployment target: release/acquire atomics).
+    var arch = _accelerator_arch()
+    return arch.startswith("metal") or arch.startswith("apple-")
 
 
 # ===----------------------------------------------------------------------=== #

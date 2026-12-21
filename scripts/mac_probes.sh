@@ -39,17 +39,34 @@ mkdir -p "$LOGDIR"
 export LLMM_LOG=llm
 
 # name | source | extra mojo build flags
+# @XFAIL in the flags: failure is the documented outcome on Apple (relaxed atomics are
+# wrong on all lanes there); it is reported as status=xfail and does not fail the pack.
+# An unexpected pass is reported as status=xpass, also without failing.
 PROBES=(
-  "pa_mma_apple|tests/mac/pa_mma_apple.mojo|"
+  "pa_mma_apple|tests/mac/pa_mma_apple.mojo|-I ."
   "pc_reduce|tests/mac/pc_reduce.mojo|"
   "pd_tileio|tests/mac/pd_tileio.mojo|"
   "pd_tileio_masked|tests/mac/pd_tileio_masked.mojo|"
-  "pb_pipe_own_relaxed|tests/mac/pb_pipe_own.mojo|"
+  "pb_pipe_own_relaxed|tests/mac/pb_pipe_own.mojo|@XFAIL"
   "pb_pipe_own_acqrel|tests/mac/pb_pipe_own.mojo|-D ACQREL=1 @METAL4"
 )
 # Extra entries (hal tests, kernel checks) are appended below by later versions:
 #   "t:<name>|<tests/test_hal_x.mojo>|<flags>" builds with -I . and runs as a test file.
-EXTRA_PROBES=()
+EXTRA_PROBES=(
+  "t:test_hal_mma|tests/test_hal_mma.mojo|-I tests"
+  "t:test_hal_gemm|tests/test_hal_gemm.mojo|-I tests"
+  "t:test_hal_tile_io|tests/test_hal_tile_io.mojo|-I tests"
+  "t:test_hal_reduce|tests/test_hal_reduce.mojo|-I tests"
+  "t:test_hal_pipeline|tests/test_hal_pipeline.mojo|-I tests @METAL4"
+  "t:test_hal_launch|tests/test_hal_launch.mojo|-I tests"
+)
+
+# CROSS mode also builds every hal kernel for real through tests/mac/hal_xc.mojo (a
+# host program that instantiates each kernel via ctx.compile_function, so cross builds of
+# it contain GPU code), once for the Metal 4 target and once for sm_120a.
+if [ "$CROSS" = 1 ]; then
+  EXTRA_PROBES+=("t:hal_xc|tests/mac/hal_xc.mojo|-I tests")
+fi
 
 # ---- helpers --------------------------------------------------------------
 
@@ -89,12 +106,14 @@ oneline() { tr '\n\r' '  ' | sed -e 's/  */ /g' -e 's/^ //' -e 's/ $//' | cut -c
 passed=0
 failed=0
 hung=0
+xfail=0
 FAIL_LOGS=()
 
 record() { # record <name> <status> <detail> <logfile>
   echo "probe=$1 status=$2 detail=$3"
   case "$2" in
     pass) passed=$((passed + 1)) ;;
+    xfail | xpass) xfail=$((xfail + 1)) ;;
     hang) hung=$((hung + 1)); FAIL_LOGS+=("$1|$4") ;;
     *) failed=$((failed + 1)); FAIL_LOGS+=("$1|$4") ;;
   esac
@@ -102,7 +121,11 @@ record() { # record <name> <status> <detail> <logfile>
 
 run_probe() { # run_probe <name> <src> <flags>
   local name=$1 src=$2 flags=$3 bin="$LOGDIR/$1.bin" blog="$LOGDIR/$1.build.log" rlog="$LOGDIR/$1.run.log"
-  local kind=probe
+  local kind=probe xf=0
+  if [[ "$flags" == *@XFAIL* ]]; then
+    xf=1
+    flags=${flags//@XFAIL/}
+  fi
   case "$name" in t:*) kind='test'; name=${name#t:}; bin="$LOGDIR/$name.bin"; blog="$LOGDIR/$name.build.log"; rlog="$LOGDIR/$name.run.log" ;; esac
   if [[ "$flags" == *@METAL4* ]]; then
     flags=${flags//@METAL4/--target-accelerator $METAL4_TARGET}
@@ -168,6 +191,12 @@ run_probe() { # run_probe <name> <src> <flags>
     st=$(echo "$line" | sed -n 's/.*status=\([a-z]*\).*/\1/p')
     detail=$(echo "$line" | sed -n 's/.*detail=//p')
     [ "$rrc" -ne 0 ] && st=fail && detail="rc=$rrc $detail"
+    if [ "$xf" = 1 ]; then
+      case "${st:-fail}" in
+        fail) st=xfail; detail="expected_on_apple(informational) $detail" ;;
+        pass) st=xpass; detail="unexpected_pass(informational) $detail" ;;
+      esac
+    fi
     record "$name" "${st:-fail}" "$note$detail" "$rlog"
   else
     record "$name" fail "no_probe_line rc=$rrc: $(tail -n 3 "$rlog" | oneline)" "$rlog"
@@ -178,7 +207,7 @@ run_probe() { # run_probe <name> <src> <flags>
 
 os=$(uname -s)
 if [ "$os" != Darwin ] && [ "${MAC_PROBES_ALLOW_NONMAC:-0}" != 1 ] && [ "$CROSS" != 1 ]; then
-  echo "mac_probes result=fail passed=0 failed=0 hung=0 detail=not_macos(uname=$os); this pack must run on the Apple-Silicon Mac"
+  echo "mac_probes result=fail passed=0 failed=0 xfail=0 hung=0 detail=not_macos(uname=$os); this pack must run on the Apple-Silicon Mac"
   exit 2
 fi
 
@@ -216,6 +245,11 @@ for entry in "${PROBES[@]}" ${EXTRA_PROBES[@]+"${EXTRA_PROBES[@]}"}; do
   run_probe "$name" "$src" "$flags"
 done
 
+if [ "$CROSS" = 1 ]; then
+  CROSS_TARGET=sm_120a
+  run_probe "t:hal_xc_sm120a" "tests/mac/hal_xc.mojo" "-I tests"
+fi
+
 # ---- summary --------------------------------------------------------------
 
 if [ "$failed" -eq 0 ] && [ "$hung" -eq 0 ] && [ "$passed" -gt 0 ]; then result=pass; else result=fail; fi
@@ -224,6 +258,6 @@ for fl in ${FAIL_LOGS[@]+"${FAIL_LOGS[@]}"}; do
   echo "--- log tail: $n ($f) ---"
   tail -n 15 "$f" 2>/dev/null
 done
-echo "mac_probes result=$result passed=$passed failed=$failed hung=$hung"
+echo "mac_probes result=$result passed=$passed failed=$failed xfail=$xfail hung=$hung"
 echo "=== END mac_probes ==="
 [ "$result" = pass ]
