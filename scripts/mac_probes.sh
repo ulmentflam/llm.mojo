@@ -7,7 +7,8 @@
 # blocking the run. Output is LLM-mode key=value lines (see AGENTS.md).
 #
 # Environment (all optional):
-#   PIXI                    pixi binary (default: pixi)
+#   PIXI                    pixi command, may carry flags (default: pixi; the Makefile
+#                           passes "pixi -q")
 #   MAC_PROBES_ONLY         space-separated probe names to run (default: all)
 #   MAC_PROBES_BUILD_TIMEOUT / MAC_PROBES_RUN_TIMEOUT   seconds (default 900 / 60)
 #   MAC_PROBES_ALLOW_NONMAC=1   run on a non-Darwin host (script-logic testing only)
@@ -25,6 +26,9 @@ set -u
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$ROOT" || exit 2
 PIXI=${PIXI:-pixi}
+# The Makefile hands us PIXI="pixi -q": split it into words once, so every call runs
+# `pixi -q ...` and not a program literally named "pixi -q".
+read -ra PIXI_CMD <<<"$PIXI"
 BUILD_TIMEOUT=${MAC_PROBES_BUILD_TIMEOUT:-900}
 RUN_TIMEOUT=${MAC_PROBES_RUN_TIMEOUT:-60}
 RUN_PREFIX=${MAC_PROBES_RUN_PREFIX:-}   # e.g. a lock wrapper on shared machines
@@ -99,7 +103,7 @@ record() { # record <name> <status> <detail> <logfile>
 run_probe() { # run_probe <name> <src> <flags>
   local name=$1 src=$2 flags=$3 bin="$LOGDIR/$1.bin" blog="$LOGDIR/$1.build.log" rlog="$LOGDIR/$1.run.log"
   local kind=probe
-  case "$name" in t:*) kind=test; name=${name#t:}; bin="$LOGDIR/$name.bin"; blog="$LOGDIR/$name.build.log"; rlog="$LOGDIR/$name.run.log" ;; esac
+  case "$name" in t:*) kind='test'; name=${name#t:}; bin="$LOGDIR/$name.bin"; blog="$LOGDIR/$name.build.log"; rlog="$LOGDIR/$name.run.log" ;; esac
   if [[ "$flags" == *@METAL4* ]]; then
     flags=${flags//@METAL4/--target-accelerator $METAL4_TARGET}
   fi
@@ -112,7 +116,7 @@ run_probe() { # run_probe <name> <src> <flags>
   fi
   if [ "$CROSS" = 1 ]; then
     # shellcheck disable=SC2086
-    if run_timed "$BUILD_TIMEOUT" "$blog" "$PIXI" run -q mojo build --target-accelerator $CROSS_TARGET --emit asm $inc $flags -o "$LOGDIR/$name.s" "$src"; then
+    if run_timed "$BUILD_TIMEOUT" "$blog" "${PIXI_CMD[@]}" run -q mojo build --target-accelerator $CROSS_TARGET --emit asm $inc $flags -o "$LOGDIR/$name.s" "$src"; then
       record "$name" pass "cross_compile_only=$CROSS_TARGET (not run)" "$blog"
     else
       record "$name" fail "cross_compile_failed: $(tail -n 3 "$blog" | oneline)" "$blog"
@@ -120,20 +124,29 @@ run_probe() { # run_probe <name> <src> <flags>
     return
   fi
   # shellcheck disable=SC2086
-  run_timed "$BUILD_TIMEOUT" "$blog" "$PIXI" run -q mojo build $inc $flags -o "$bin" "$src"
+  run_timed "$BUILD_TIMEOUT" "$blog" "${PIXI_CMD[@]}" run -q mojo build $inc $flags -o "$bin" "$src"
   local brc=$? note=""
   if [ "$brc" -ne 0 ] && [[ "$flags" == *--target-accelerator* ]]; then
     # The explicit Metal 4 target may not be accepted for a host executable build:
     # retry with the default target and say so.
     cp "$blog" "$blog.first_try"
-    run_timed "$BUILD_TIMEOUT" "$blog" "$PIXI" run -q mojo build $inc ${flags/--target-accelerator $METAL4_TARGET/} -o "$bin" "$src"
+    # shellcheck disable=SC2086
+    run_timed "$BUILD_TIMEOUT" "$blog" "${PIXI_CMD[@]}" run -q mojo build $inc ${flags/--target-accelerator $METAL4_TARGET/} -o "$bin" "$src"
     brc=$?
     note="[retried_without_target_flag] "
+    if [ "$brc" -ne 0 ]; then
+      # Both attempts failed. The retry drops the target the probe needs, so its error
+      # (e.g. "release ordering only with a Metal 4 deployment target") is a symptom of
+      # the retry, not the cause: report the first attempt and keep the retry's log aside.
+      mv "$blog" "$blog.retry"
+      mv "$blog.first_try" "$blog"
+      note="[first_try_error; retry_without_target_also_failed, see $(basename "$blog").retry] "
+    fi
   fi
   if [ "$brc" -ne 0 ] || [ ! -x "$bin" ]; then
     local why=build_failed
     [ "$brc" = 124 ] && why=build_timeout
-    record "$name" fail "$why rc=$brc: $(grep -iE 'error' "$blog" | head -n 2 | oneline)" "$blog"
+    record "$name" fail "$note$why rc=$brc: $(grep -iE 'error' "$blog" | head -n 2 | oneline)" "$blog"
     return
   fi
   # shellcheck disable=SC2086
@@ -190,7 +203,7 @@ METAL4_TARGET=${MAC_PROBES_METAL4_TARGET:-apple-m${chipgen:-4}-metal4}
 echo "host os=$os macos=$macos arch=$arch chip=\"$chip\" metal4=$metal4 metal_compiler=$metal_cc metal4_target=$METAL4_TARGET"
 echo "host gpu=\"$gpu\""
 echo "repo commit=$(git rev-parse --short HEAD 2>/dev/null) branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null) dirty=$(git status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
-echo "toolchain pixi=\"$($PIXI --version 2>&1 | head -n 1)\" mojo=\"$($PIXI run -q mojo --version 2>&1 | tail -n 1)\" max=\"$($PIXI list -q max 2>/dev/null | grep -E '^max ' | head -n 1 | awk '{print $2}')\""
+echo "toolchain pixi=\"$("${PIXI_CMD[@]}" --version 2>&1 | head -n 1)\" mojo=\"$("${PIXI_CMD[@]}" run -q mojo --version 2>&1 | tail -n 1)\" max=\"$("${PIXI_CMD[@]}" list -q max 2>/dev/null | grep -E '^max ' | head -n 1 | awk '{print $2}')\""
 echo "settings build_timeout=${BUILD_TIMEOUT}s run_timeout=${RUN_TIMEOUT}s cross_only=$CROSS logdir=$LOGDIR"
 
 # ---- run ------------------------------------------------------------------
