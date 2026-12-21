@@ -38,7 +38,7 @@ def rng_u32_kernel(
 
 def sr_cast_kernel(
     out_ptr: Pointer[UInt16, MutAnyOrigin],
-    x_ptr: Pointer[Float32, ImmutAnyOrigin],
+    x_ptr: Pointer[Float32, ImmAnyOrigin],
     seed: UInt64,
     stream: UInt64,
     n_arg: Int64,

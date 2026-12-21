@@ -2226,7 +2226,7 @@ struct GPT2[
                     dst_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], MutAnyOrigin]](
                         self.params_memory.as_unsafe_any_origin()
                     ),
-                    src_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], ImmutAnyOrigin]](
+                    src_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], ImmAnyOrigin]](
                         (host_full.unsafe_offset(off)).as_unsafe_any_origin()
                     ),
                     size=ln,
@@ -2236,7 +2236,7 @@ struct GPT2[
                 dst_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], MutAnyOrigin]](
                     self.params_memory.as_unsafe_any_origin()
                 ),
-                src_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], ImmutAnyOrigin]](
+                src_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], ImmAnyOrigin]](
                     host_full.as_unsafe_any_origin()
                 ),
                 size=self.num_parameters,
@@ -3603,7 +3603,7 @@ struct GPT2[
                 dst_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], MutAnyOrigin]](
                     host_p.unsafe_ptr().as_unsafe_any_origin()
                 ),
-                src_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], ImmutAnyOrigin]](
+                src_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], ImmAnyOrigin]](
                     (
                         self.params_memory.unsafe_offset(master_src_offset)
                     ).as_unsafe_any_origin()
@@ -3617,7 +3617,7 @@ struct GPT2[
                 dst_ptr=rebind[Pointer[Scalar[MASTER_DTYPE], MutAnyOrigin]](
                     self.master_memory.as_unsafe_any_origin()
                 ),
-                src_ptr=rebind[Pointer[Scalar[MASTER_DTYPE], ImmutAnyOrigin]](
+                src_ptr=rebind[Pointer[Scalar[MASTER_DTYPE], ImmAnyOrigin]](
                     host_m.unsafe_ptr().as_unsafe_any_origin()
                 ),
                 size=n,
@@ -3633,7 +3633,7 @@ struct GPT2[
         comptime if is_gpu[Self.target]():
             comptime BLOCK_SIZE = 512
             comptime RESIDENT_THREADS = 2048
-            var num_sm = self.ctx.get_attribute(
+            var num_sm = self.ctx.device().get_attribute(
                 DeviceAttribute.MULTIPROCESSOR_COUNT
             )
             self.grad_norm_grid_x = ceildiv(
@@ -4041,7 +4041,7 @@ struct GPT2[
                 dst_ptr=rebind[Pointer[Scalar[DType.int32], MutAnyOrigin]](
                     self.inputs_dev.as_unsafe_any_origin()
                 ),
-                src_ptr=rebind[Pointer[Scalar[DType.int32], ImmutAnyOrigin]](
+                src_ptr=rebind[Pointer[Scalar[DType.int32], ImmAnyOrigin]](
                     self.inputs.as_unsafe_any_origin()
                 ),
                 size=batch_size * seq_len,
@@ -4052,9 +4052,9 @@ struct GPT2[
                     dst_ptr=rebind[Pointer[Scalar[DType.int32], MutAnyOrigin]](
                         self.targets_dev.as_unsafe_any_origin()
                     ),
-                    src_ptr=rebind[
-                        Pointer[Scalar[DType.int32], ImmutAnyOrigin]
-                    ](self.targets.as_unsafe_any_origin()),
+                    src_ptr=rebind[Pointer[Scalar[DType.int32], ImmAnyOrigin]](
+                        self.targets.as_unsafe_any_origin()
+                    ),
                     size=batch_size * seq_len,
                 )
                 cls_targets = self.targets_dev
@@ -4075,7 +4075,7 @@ struct GPT2[
                 dst_ptr=rebind[Pointer[Scalar[DType.int32], MutAnyOrigin]](
                     self.bucket_info_dev.as_unsafe_any_origin()
                 ),
-                src_ptr=rebind[Pointer[Scalar[DType.int32], ImmutAnyOrigin]](
+                src_ptr=rebind[Pointer[Scalar[DType.int32], ImmAnyOrigin]](
                     self.bucket_info.as_unsafe_any_origin()
                 ),
                 size=self.num_wte_buckets * 4,
@@ -4084,7 +4084,7 @@ struct GPT2[
                 dst_ptr=rebind[Pointer[Scalar[DType.int32], MutAnyOrigin]](
                     self.workload_indices_dev.as_unsafe_any_origin()
                 ),
-                src_ptr=rebind[Pointer[Scalar[DType.int32], ImmutAnyOrigin]](
+                src_ptr=rebind[Pointer[Scalar[DType.int32], ImmAnyOrigin]](
                     self.workload_indices.as_unsafe_any_origin()
                 ),
                 size=batch_size * seq_len,
@@ -4712,7 +4712,7 @@ struct GPT2[
                 dst_ptr=rebind[Pointer[Scalar[StatsDType], MutAnyOrigin]](
                     self.grad_acts.losses.as_unsafe_any_origin()
                 ),
-                src_ptr=rebind[Pointer[Scalar[StatsDType], ImmutAnyOrigin]](
+                src_ptr=rebind[Pointer[Scalar[StatsDType], ImmAnyOrigin]](
                     self.losses_host_buf.unsafe_ptr().as_unsafe_any_origin()
                 ),
                 size=batch_size * seq_len,
@@ -4789,7 +4789,7 @@ struct GPT2[
                 dst_ptr=rebind[Pointer[Scalar[StatsDType], MutAnyOrigin]](
                     self.losses_host_buf.unsafe_ptr().as_unsafe_any_origin()
                 ),
-                src_ptr=rebind[Pointer[Scalar[StatsDType], ImmutAnyOrigin]](
+                src_ptr=rebind[Pointer[Scalar[StatsDType], ImmAnyOrigin]](
                     self.acts.losses.as_unsafe_any_origin()
                 ),
                 size=count,
@@ -4820,7 +4820,7 @@ struct GPT2[
             dst_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], MutAnyOrigin]](
                 self.logits_host_buf.unsafe_ptr().as_unsafe_any_origin()
             ),
-            src_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], ImmutAnyOrigin]](
+            src_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], ImmAnyOrigin]](
                 dev_logits_ptr.as_unsafe_any_origin()
             ),
             size=vocab_size,
@@ -6423,7 +6423,7 @@ struct GPT2[
                             Pointer[Scalar[GPT2_DTYPE], MutAnyOrigin]
                         ](self.muon_p_memory.as_unsafe_any_origin()),
                         src_ptr=rebind[
-                            Pointer[Scalar[GPT2_DTYPE], ImmutAnyOrigin]
+                            Pointer[Scalar[GPT2_DTYPE], ImmAnyOrigin]
                         ](sp.as_unsafe_any_origin()),
                         size=self.muon_owned_elems,
                     )
@@ -6440,7 +6440,7 @@ struct GPT2[
                             sl.local_off
                         ).as_unsafe_any_origin()
                     ),
-                    src_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], ImmutAnyOrigin]](
+                    src_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], ImmAnyOrigin]](
                         self.params_memory.unsafe_offset(
                             sl.flat_off
                         ).as_unsafe_any_origin()
@@ -6619,7 +6619,7 @@ struct GPT2[
                         dst_local
                     ).as_unsafe_any_origin()
                 ),
-                src_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], ImmutAnyOrigin]](
+                src_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], ImmAnyOrigin]](
                     src.unsafe_offset(src_off).as_unsafe_any_origin()
                 ),
                 size=m,
@@ -6707,7 +6707,7 @@ struct GPT2[
                             h_off
                         ).as_unsafe_any_origin()
                     ),
-                    src_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], ImmutAnyOrigin]](
+                    src_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], ImmAnyOrigin]](
                         self.params_memory.unsafe_offset(
                             w_off
                         ).as_unsafe_any_origin()
@@ -6889,7 +6889,7 @@ struct GPT2[
                             sl.local_off
                         ).as_unsafe_any_origin()
                     ),
-                    src_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], ImmutAnyOrigin]](
+                    src_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], ImmAnyOrigin]](
                         self.grads_memory.unsafe_offset(
                             sl.flat_off
                         ).as_unsafe_any_origin()
@@ -7358,7 +7358,7 @@ struct GPT2[
                 dst_ptr=rebind[Pointer[Scalar[DType.float32], MutAnyOrigin]](
                     self.grad_norm_host_buf.unsafe_ptr().as_unsafe_any_origin()
                 ),
-                src_ptr=rebind[Pointer[Scalar[DType.float32], ImmutAnyOrigin]](
+                src_ptr=rebind[Pointer[Scalar[DType.float32], ImmAnyOrigin]](
                     out_ptr.as_unsafe_any_origin()
                 ),
                 size=1,
@@ -7595,7 +7595,7 @@ struct GPT2[
             dst_ptr=rebind[Pointer[Scalar[dtype], MutAnyOrigin]](
                 host.unsafe_ptr().as_unsafe_any_origin()
             ),
-            src_ptr=rebind[Pointer[Scalar[dtype], ImmutAnyOrigin]](
+            src_ptr=rebind[Pointer[Scalar[dtype], ImmAnyOrigin]](
                 src.as_unsafe_any_origin()
             ),
             size=n,
@@ -7608,7 +7608,7 @@ struct GPT2[
             dst_ptr=rebind[Pointer[Scalar[dtype], MutAnyOrigin]](
                 dst.as_unsafe_any_origin()
             ),
-            src_ptr=rebind[Pointer[Scalar[dtype], ImmutAnyOrigin]](
+            src_ptr=rebind[Pointer[Scalar[dtype], ImmAnyOrigin]](
                 host.unsafe_ptr().as_unsafe_any_origin()
             ),
             size=n,
@@ -7824,7 +7824,7 @@ struct GPT2[
                     dst_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], MutAnyOrigin]](
                         self.params_memory.as_unsafe_any_origin()
                     ),
-                    src_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], ImmutAnyOrigin]](
+                    src_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], ImmAnyOrigin]](
                         (
                             host_params.unsafe_ptr().unsafe_offset(off)
                         ).as_unsafe_any_origin()
@@ -7993,7 +7993,7 @@ struct GPT2[
                         sl.local_off
                     ).as_unsafe_any_origin()
                 ),
-                src_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], ImmutAnyOrigin]](
+                src_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], ImmAnyOrigin]](
                     (
                         host_params.unsafe_ptr().unsafe_offset(sl.flat_off)
                     ).as_unsafe_any_origin()
@@ -8935,7 +8935,7 @@ def _train[
     # Device name drives the MFU peak-FLOPs lookup; CPU has no entry => "n/a".
     var device_name = String("cpu")
     comptime if is_gpu[target]():
-        device_name = ctx.name()
+        device_name = ctx.device().get_name()
 
     # Model label and MFU count the tied-equivalent parameters (flops_params):
     # the LM-head GEMM is one V_p*C matmul whether its weight is wte (tied)

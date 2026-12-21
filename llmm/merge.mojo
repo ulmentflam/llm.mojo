@@ -27,7 +27,6 @@ from extensibility import Input, MutableInput, TileTensorable
 # ===----------------------------------------------------------------------=== #
 
 comptime MERGE_GPU_WIDTH = 1
-comptime MERGE_GPU_STREAMING = False
 
 
 # ===----------------------------------------------------------------------=== #
@@ -125,7 +124,6 @@ def merge_gpu[
     BLOCK_SIZE: Int,
     backward: Bool,
     width: Int = 1,
-    streaming: Bool = False,
 ](
     dst_ptr: MutKernelPtr[dtype],
     src_ptr: ImmutKernelPtr[dtype],
@@ -135,7 +133,7 @@ def merge_gpu[
     head_dim: Int64,
     channels: Int64,
 ) -> None:
-    # width=1/streaming=False: one element per thread (already coalesced, max
+    # width=1: one element per thread (already coalesced, max
     # parallelism — vectorizing to width=8 was measured slower; see
     # split.mojo::split_gpu). width>1 threads each own a `width`-wide
     # head_dim-contiguous chunk instead (item 4 experiment) — safe because
@@ -156,7 +154,7 @@ def merge_gpu[
                 Int(channels),
             )
         )
-        layout_copy[dtype, width, backward, streaming](
+        layout_copy[dtype, width, backward](
             dst_ptr,
             src_ptr,
             token_layout_dst_flat_index,
@@ -181,7 +179,6 @@ def merge_fwd_gpu[
         BLOCK_SIZE,
         backward=False,
         width=MERGE_GPU_WIDTH,
-        streaming=MERGE_GPU_STREAMING,
     ](
         dst_ptr,
         src_ptr,
@@ -256,7 +253,6 @@ def merge_bwd_gpu[
         BLOCK_SIZE,
         backward=True,
         width=MERGE_GPU_WIDTH,
-        streaming=MERGE_GPU_STREAMING,
     ](
         d_src_ptr,
         d_dst_ptr,

@@ -100,7 +100,7 @@ def check_tensor[
             dst_ptr=rebind[Pointer[Scalar[dtype], MutAnyOrigin]](
                 host_buf.unsafe_ptr().as_unsafe_any_origin()
             ),
-            src_ptr=rebind[Pointer[Scalar[dtype], ImmutAnyOrigin]](
+            src_ptr=rebind[Pointer[Scalar[dtype], ImmAnyOrigin]](
                 device_ptr.as_unsafe_any_origin()
             ),
             size=n,
@@ -728,7 +728,7 @@ def run_test[
                 dst_ptr=rebind[Pointer[Scalar[DType.float32], MutAnyOrigin]](
                     host_logits.unsafe_ptr().as_unsafe_any_origin()
                 ),
-                src_ptr=rebind[Pointer[Scalar[DType.float32], ImmutAnyOrigin]](
+                src_ptr=rebind[Pointer[Scalar[DType.float32], ImmAnyOrigin]](
                     model.acts.logits.as_unsafe_any_origin()
                 ),
                 size=B * T * V_p,
