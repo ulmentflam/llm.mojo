@@ -15,6 +15,8 @@ from max.gpu.primitives import block
 
 from llmm.profiler import traced_parallelize
 from llmm.memory import ImmutKernelPtr, MutKernelPtr, heap_alloc
+from llmm.vendor import ctx_target_name, as_input_tensor, as_mutable_tensor
+from extensibility import Input, MutableInput, TileTensorable
 
 # ===----------------------------------------------------------------------=== #
 # Constants and Comptime Variables
@@ -284,20 +286,19 @@ def global_norm_squared[
 @register("global_norm_squared")
 struct GlobalNormSquared:
     @staticmethod
-    def execute[
-        dtype: DType,
-        target: StaticString,
-    ](
-        output: MutableInputTensor[
-            dtype=DType.float32, rank=1, static_spec=...
-        ],
-        data: InputTensor[dtype=dtype, rank=2, static_spec=...],
+    def execute(
+        output_arg: Some[MutableInput & TileTensorable],
+        data_arg: Some[Input & TileTensorable],
         stride: Int64,
         num_slices: Int64,
         max_num_block_sums: Int64,
         reset: UInt32,
         ctx: DeviceContext,
     ) raises:
+        comptime dtype = type_of(data_arg).dtype
+        var output = as_mutable_tensor[DType.float32, 1](output_arg)
+        var data = as_input_tensor[dtype, 2](data_arg)
+        comptime target = ctx_target_name[ctx.target]()
         if output.size() < 1:
             raise Error("output must have at least size 1")
         if data.size() != Int(num_slices) * Int(stride):

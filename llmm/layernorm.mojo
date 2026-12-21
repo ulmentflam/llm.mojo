@@ -29,6 +29,8 @@ from llmm.memory import (
     persistent_device_buffer,
     heap_alloc,
 )
+from llmm.vendor import ctx_target_name, as_input_tensor, as_mutable_tensor
+from extensibility import Input, MutableInput, TileTensorable
 
 # ===----------------------------------------------------------------------=== #
 # Constants and Comptime Variables
@@ -427,22 +429,27 @@ def layernorm_fwd[
 @register("layernorm_fwd")
 struct LayerNormFwd:
     @staticmethod
-    def execute[
-        dtype: DType,
-        target: StaticString,
-    ](
-        output: MutableInputTensor[dtype=dtype, rank=2, static_spec=...],
-        x: InputTensor[dtype=dtype, rank=2, static_spec=...],
-        gamma: InputTensor[dtype=dtype, rank=1, static_spec=...],
-        beta: InputTensor[dtype=dtype, rank=1, static_spec=...],
+    def execute(
+        output_arg: Some[MutableInput & TileTensorable],
+        x_arg: Some[Input & TileTensorable],
+        gamma_arg: Some[Input & TileTensorable],
+        beta_arg: Some[Input & TileTensorable],
         epsilon: Scalar[DType.float32],
-        mean: MutableInputTensor[dtype=DType.float32, rank=1, static_spec=...],
-        rstd: MutableInputTensor[dtype=DType.float32, rank=1, static_spec=...],
+        mean_arg: Some[MutableInput & TileTensorable],
+        rstd_arg: Some[MutableInput & TileTensorable],
         batch_size: Int64,  # Our B
         seq_len: Int64,  # Our T
         channels: Int64,  # Our C
         ctx: DeviceContext,
     ) raises:
+        comptime dtype = type_of(output_arg).dtype
+        var output = as_mutable_tensor[dtype, 2](output_arg)
+        var x = as_input_tensor[dtype, 2](x_arg)
+        var gamma = as_input_tensor[dtype, 1](gamma_arg)
+        var beta = as_input_tensor[dtype, 1](beta_arg)
+        var mean = as_mutable_tensor[DType.float32, 1](mean_arg)
+        var rstd = as_mutable_tensor[DType.float32, 1](rstd_arg)
+        comptime target = ctx_target_name[ctx.target]()
         if output.size() != Int(batch_size * seq_len * channels):
             raise Error("output size mismatch")
         if x.size() != Int(batch_size * seq_len * channels):
@@ -1086,24 +1093,31 @@ def layernorm_fused_residual_fwd[
 @register("layernorm_fused_residual_fwd")
 struct LayerNormFusedResidualFwd:
     @staticmethod
-    def execute[
-        dtype: DType,
-        target: StaticString,
-    ](
-        residual: MutableInputTensor[dtype=dtype, rank=2, static_spec=...],
-        normed: MutableInputTensor[dtype=dtype, rank=2, static_spec=...],
-        x1: InputTensor[dtype=dtype, rank=2, static_spec=...],
-        x2: InputTensor[dtype=dtype, rank=2, static_spec=...],
-        gamma: InputTensor[dtype=dtype, rank=1, static_spec=...],
-        beta: InputTensor[dtype=dtype, rank=1, static_spec=...],
+    def execute(
+        residual_arg: Some[MutableInput & TileTensorable],
+        normed_arg: Some[MutableInput & TileTensorable],
+        x1_arg: Some[Input & TileTensorable],
+        x2_arg: Some[Input & TileTensorable],
+        gamma_arg: Some[Input & TileTensorable],
+        beta_arg: Some[Input & TileTensorable],
         epsilon: Scalar[DType.float32],
-        mean: MutableInputTensor[dtype=DType.float32, rank=1, static_spec=...],
-        rstd: MutableInputTensor[dtype=DType.float32, rank=1, static_spec=...],
+        mean_arg: Some[MutableInput & TileTensorable],
+        rstd_arg: Some[MutableInput & TileTensorable],
         batch_size: Int64,  # Our B
         seq_len: Int64,  # Our T
         channels: Int64,  # Our C
         ctx: DeviceContext,
     ) raises:
+        comptime dtype = type_of(residual_arg).dtype
+        var residual = as_mutable_tensor[dtype, 2](residual_arg)
+        var normed = as_mutable_tensor[dtype, 2](normed_arg)
+        var x1 = as_input_tensor[dtype, 2](x1_arg)
+        var x2 = as_input_tensor[dtype, 2](x2_arg)
+        var gamma = as_input_tensor[dtype, 1](gamma_arg)
+        var beta = as_input_tensor[dtype, 1](beta_arg)
+        var mean = as_mutable_tensor[DType.float32, 1](mean_arg)
+        var rstd = as_mutable_tensor[DType.float32, 1](rstd_arg)
+        comptime target = ctx_target_name[ctx.target]()
         if residual.size() != Int(batch_size * seq_len * channels):
             raise Error("residual size mismatch")
         if normed.size() != Int(batch_size * seq_len * channels):
@@ -2603,31 +2617,34 @@ def layernorm_fused_residual_bwd[
 @register("layernorm_bwd")
 struct LayerNormBwd:
     @staticmethod
-    def execute[
-        dtype: DType,
-        target: StaticString,
-    ](
-        d_output: InputTensor[dtype=dtype, rank=2, static_spec=...],
-        x: InputTensor[dtype=dtype, rank=2, static_spec=...],
-        gamma: InputTensor[dtype=dtype, rank=1, static_spec=...],
-        mean: InputTensor[dtype=DType.float32, rank=1, static_spec=...],
-        rstd: InputTensor[dtype=DType.float32, rank=1, static_spec=...],
-        d_x: MutableInputTensor[dtype=dtype, rank=2, static_spec=...],
+    def execute(
+        d_output_arg: Some[Input & TileTensorable],
+        x_arg: Some[Input & TileTensorable],
+        gamma_arg: Some[Input & TileTensorable],
+        mean_arg: Some[Input & TileTensorable],
+        rstd_arg: Some[Input & TileTensorable],
+        d_x_arg: Some[MutableInput & TileTensorable],
         # The pytest harness accumulates parameter grads in fp32 for every
         # kernel dtype (see tests/kernels/layernorm.py), so the registered op
         # takes fp32 here and forwards pdtype=float32. Production training
         # calls layernorm_bwd directly with pdtype == dtype.
-        d_gamma: MutableInputTensor[
-            dtype=DType.float32, rank=1, static_spec=...
-        ],
-        d_beta: MutableInputTensor[
-            dtype=DType.float32, rank=1, static_spec=...
-        ],
+        d_gamma_arg: Some[MutableInput & TileTensorable],
+        d_beta_arg: Some[MutableInput & TileTensorable],
         batch_size: Int64,  # Our B
         seq_len: Int64,  # Our T
         channels: Int64,  # Our C
         ctx: DeviceContext,
     ) raises:
+        comptime dtype = type_of(d_output_arg).dtype
+        var d_output = as_input_tensor[dtype, 2](d_output_arg)
+        var x = as_input_tensor[dtype, 2](x_arg)
+        var gamma = as_input_tensor[dtype, 1](gamma_arg)
+        var mean = as_input_tensor[DType.float32, 1](mean_arg)
+        var rstd = as_input_tensor[DType.float32, 1](rstd_arg)
+        var d_x = as_mutable_tensor[dtype, 2](d_x_arg)
+        var d_gamma = as_mutable_tensor[DType.float32, 1](d_gamma_arg)
+        var d_beta = as_mutable_tensor[DType.float32, 1](d_beta_arg)
+        comptime target = ctx_target_name[ctx.target]()
         if d_output.size() != Int(batch_size * seq_len * channels):
             raise Error("d_output size mismatch")
         if x.size() != Int(batch_size * seq_len * channels):
@@ -2664,30 +2681,35 @@ struct LayerNormBwd:
 @register("layernorm_fused_residual_bwd")
 struct LayerNormFusedResidualBwd:
     @staticmethod
-    def execute[
-        dtype: DType,
-        target: StaticString,
-    ](
-        d_inp1: MutableInputTensor[dtype=dtype, rank=2, static_spec=...],
-        d_inp2: MutableInputTensor[dtype=dtype, rank=2, static_spec=...],
-        d_output: InputTensor[dtype=dtype, rank=2, static_spec=...],
-        residual: InputTensor[dtype=dtype, rank=2, static_spec=...],
-        gamma: InputTensor[dtype=dtype, rank=1, static_spec=...],
-        mean: InputTensor[dtype=DType.float32, rank=1, static_spec=...],
-        rstd: InputTensor[dtype=DType.float32, rank=1, static_spec=...],
+    def execute(
+        d_inp1_arg: Some[MutableInput & TileTensorable],
+        d_inp2_arg: Some[MutableInput & TileTensorable],
+        d_output_arg: Some[Input & TileTensorable],
+        residual_arg: Some[Input & TileTensorable],
+        gamma_arg: Some[Input & TileTensorable],
+        mean_arg: Some[Input & TileTensorable],
+        rstd_arg: Some[Input & TileTensorable],
         # fp32 parameter grads for the pytest harness; see LayerNormBwd.
-        d_gamma: MutableInputTensor[
-            dtype=DType.float32, rank=1, static_spec=...
-        ],
-        d_beta: MutableInputTensor[
-            dtype=DType.float32, rank=1, static_spec=...
-        ],
-        d_residual: MutableInputTensor[dtype=dtype, rank=2, static_spec=...],
+        d_gamma_arg: Some[MutableInput & TileTensorable],
+        d_beta_arg: Some[MutableInput & TileTensorable],
+        d_residual_arg: Some[MutableInput & TileTensorable],
         batch_size: Int64,  # Our B
         seq_len: Int64,  # Our T
         channels: Int64,  # Our C
         ctx: DeviceContext,
     ) raises:
+        comptime dtype = type_of(d_inp1_arg).dtype
+        var d_inp1 = as_mutable_tensor[dtype, 2](d_inp1_arg)
+        var d_inp2 = as_mutable_tensor[dtype, 2](d_inp2_arg)
+        var d_output = as_input_tensor[dtype, 2](d_output_arg)
+        var residual = as_input_tensor[dtype, 2](residual_arg)
+        var gamma = as_input_tensor[dtype, 1](gamma_arg)
+        var mean = as_input_tensor[DType.float32, 1](mean_arg)
+        var rstd = as_input_tensor[DType.float32, 1](rstd_arg)
+        var d_gamma = as_mutable_tensor[DType.float32, 1](d_gamma_arg)
+        var d_beta = as_mutable_tensor[DType.float32, 1](d_beta_arg)
+        var d_residual = as_mutable_tensor[dtype, 2](d_residual_arg)
+        comptime target = ctx_target_name[ctx.target]()
         var row_elems = Int(batch_size * seq_len * channels)
         if d_inp1.size() != row_elems:
             raise Error("d_inp1 size mismatch")

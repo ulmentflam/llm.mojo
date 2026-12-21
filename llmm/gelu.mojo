@@ -13,6 +13,8 @@ from max.gpu import block_dim, block_idx, grid_dim, thread_idx
 
 from llmm.profiler import traced_parallelize
 from llmm.memory import ImmutKernelPtr, MutKernelPtr
+from llmm.vendor import ctx_target_name, as_input_tensor, as_mutable_tensor
+from extensibility import Input, MutableInput, TileTensorable
 
 
 # ===----------------------------------------------------------------------=== #
@@ -380,14 +382,15 @@ def bias_gelu_fwd[
 @register("gelu_fwd")
 struct GeluFwd:
     @staticmethod
-    def execute[
-        dtype: DType,
-        target: StaticString,
-    ](
-        output: MutableInputTensor[dtype=dtype, rank=2, static_spec=...],
-        x: InputTensor[dtype=dtype, rank=2, static_spec=...],
+    def execute(
+        output_arg: Some[MutableInput & TileTensorable],
+        x_arg: Some[Input & TileTensorable],
         ctx: DeviceContext,
     ) raises:
+        comptime dtype = type_of(output_arg).dtype
+        var output = as_mutable_tensor[dtype, 2](output_arg)
+        var x = as_input_tensor[dtype, 2](x_arg)
+        comptime target = ctx_target_name[ctx.target]()
         if output.size() != x.size():
             raise Error("output and x must have the same size")
         gelu_fwd[dtype, target](output, x, ctx)
@@ -564,14 +567,15 @@ def gelu_bwd[
 @register("gelu_bwd")
 struct GeluBwd:
     @staticmethod
-    def execute[
-        dtype: DType,
-        target: StaticString,
-    ](
-        output: MutableInputTensor[dtype=dtype, rank=2, static_spec=...],
-        x: InputTensor[dtype=dtype, rank=2, static_spec=...],
+    def execute(
+        output_arg: Some[MutableInput & TileTensorable],
+        x_arg: Some[Input & TileTensorable],
         ctx: DeviceContext,
     ) raises:
+        comptime dtype = type_of(output_arg).dtype
+        var output = as_mutable_tensor[dtype, 2](output_arg)
+        var x = as_input_tensor[dtype, 2](x_arg)
+        comptime target = ctx_target_name[ctx.target]()
         if output.size() != x.size():
             raise Error("output and x must have the same size")
         gelu_bwd[dtype, target](output, x, ctx)
@@ -583,14 +587,15 @@ struct GeluBwd:
 @register("relu2_fwd")
 struct Relu2Fwd:
     @staticmethod
-    def execute[
-        dtype: DType,
-        target: StaticString,
-    ](
-        output: MutableInputTensor[dtype=dtype, rank=2, static_spec=...],
-        x: InputTensor[dtype=dtype, rank=2, static_spec=...],
+    def execute(
+        output_arg: Some[MutableInput & TileTensorable],
+        x_arg: Some[Input & TileTensorable],
         ctx: DeviceContext,
     ) raises:
+        comptime dtype = type_of(output_arg).dtype
+        var output = as_mutable_tensor[dtype, 2](output_arg)
+        var x = as_input_tensor[dtype, 2](x_arg)
+        comptime target = ctx_target_name[ctx.target]()
         if output.size() != x.size():
             raise Error("output and x must have the same size")
         gelu_fwd[dtype, target, True](output, x, ctx)
@@ -599,14 +604,15 @@ struct Relu2Fwd:
 @register("relu2_bwd")
 struct Relu2Bwd:
     @staticmethod
-    def execute[
-        dtype: DType,
-        target: StaticString,
-    ](
-        output: MutableInputTensor[dtype=dtype, rank=2, static_spec=...],
-        x: InputTensor[dtype=dtype, rank=2, static_spec=...],
+    def execute(
+        output_arg: Some[MutableInput & TileTensorable],
+        x_arg: Some[Input & TileTensorable],
         ctx: DeviceContext,
     ) raises:
+        comptime dtype = type_of(output_arg).dtype
+        var output = as_mutable_tensor[dtype, 2](output_arg)
+        var x = as_input_tensor[dtype, 2](x_arg)
+        comptime target = ctx_target_name[ctx.target]()
         if output.size() != x.size():
             raise Error("output and x must have the same size")
         gelu_bwd[dtype, target, True](output, x, ctx)

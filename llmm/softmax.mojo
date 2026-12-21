@@ -15,6 +15,8 @@ from max.gpu import block_dim, block_idx, grid_dim, thread_idx
 
 from llmm.profiler import traced_parallelize
 from llmm.memory import ImmutKernelPtr, MutKernelPtr
+from llmm.vendor import ctx_target_name, as_input_tensor, as_mutable_tensor
+from extensibility import Input, MutableInput, TileTensorable
 
 
 # ===----------------------------------------------------------------------=== #
@@ -354,18 +356,19 @@ def softmax_fwd[
 @register("softmax_fwd")
 struct SoftmaxFwd:
     @staticmethod
-    def execute[
-        dtype: DType,
-        target: StaticString,
-    ](
-        probs: MutableInputTensor[dtype=dtype, rank=1, static_spec=...],
-        logits: InputTensor[dtype=dtype, rank=1, static_spec=...],
+    def execute(
+        probs_arg: Some[MutableInput & TileTensorable],
+        logits_arg: Some[Input & TileTensorable],
         batch_size: Int64,  # Our B
         seq_len: Int64,  # Our T
         vocab_size: Int64,  # Our V
         vocab_size_padded: Int64,  # Our Vp
         ctx: DeviceContext,
     ) raises:
+        comptime dtype = type_of(probs_arg).dtype
+        var probs = as_mutable_tensor[dtype, 1](probs_arg)
+        var logits = as_input_tensor[dtype, 1](logits_arg)
+        comptime target = ctx_target_name[ctx.target]()
         if probs.size() != Int(batch_size * seq_len * vocab_size_padded):
             raise Error(
                 "probs must have the same size as batch_size * seq_len *"
@@ -682,19 +685,21 @@ def softmax_bwd[
 @register("softmax_bwd")
 struct SoftmaxBwd:
     @staticmethod
-    def execute[
-        dtype: DType,
-        target: StaticString,
-    ](
-        d_logits: MutableInputTensor[dtype=dtype, rank=1, static_spec=...],
-        d_probs: InputTensor[dtype=dtype, rank=1, static_spec=...],
-        probs: InputTensor[dtype=dtype, rank=1, static_spec=...],
+    def execute(
+        d_logits_arg: Some[MutableInput & TileTensorable],
+        d_probs_arg: Some[Input & TileTensorable],
+        probs_arg: Some[Input & TileTensorable],
         batch_size: Int64,  # Our B
         seq_len: Int64,  # Our T
         vocab_size: Int64,  # Our V
         vocab_size_padded: Int64,  # Our Vp
         ctx: DeviceContext,
     ) raises:
+        comptime dtype = type_of(d_logits_arg).dtype
+        var d_logits = as_mutable_tensor[dtype, 1](d_logits_arg)
+        var d_probs = as_input_tensor[dtype, 1](d_probs_arg)
+        var probs = as_input_tensor[dtype, 1](probs_arg)
+        comptime target = ctx_target_name[ctx.target]()
         if d_logits.size() != Int(batch_size * seq_len * vocab_size_padded):
             raise Error(
                 "d_logits must have the same size as batch_size * seq_len *"

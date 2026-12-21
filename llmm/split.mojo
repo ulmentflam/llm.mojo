@@ -18,6 +18,8 @@ from llmm.head_layout import (
 )
 from llmm.profiler import traced_parallelize
 from llmm.memory import ImmutKernelPtr, MutKernelPtr
+from llmm.vendor import ctx_target_name, as_input_tensor, as_mutable_tensor
+from extensibility import Input, MutableInput, TileTensorable
 
 # ===----------------------------------------------------------------------=== #
 # Constants
@@ -466,20 +468,23 @@ def split_fwd[
 @register("split_fwd")
 struct SplitFwd:
     @staticmethod
-    def execute[
-        dtype: DType,
-        target: StaticString,
-    ](
-        dst0: MutableInputTensor[dtype=dtype, rank=1, static_spec=...],
-        dst1: MutableInputTensor[dtype=dtype, rank=1, static_spec=...],
-        dst2: MutableInputTensor[dtype=dtype, rank=1, static_spec=...],
-        src: InputTensor[dtype=dtype, rank=1, static_spec=...],
+    def execute(
+        dst0_arg: Some[MutableInput & TileTensorable],
+        dst1_arg: Some[MutableInput & TileTensorable],
+        dst2_arg: Some[MutableInput & TileTensorable],
+        src_arg: Some[Input & TileTensorable],
         batch_size: Int64,
         seq_len: Int64,
         num_heads: Int64,
         head_dim: Int64,
         ctx: DeviceContext,
     ) raises:
+        comptime dtype = type_of(dst0_arg).dtype
+        var dst0 = as_mutable_tensor[dtype, 1](dst0_arg)
+        var dst1 = as_mutable_tensor[dtype, 1](dst1_arg)
+        var dst2 = as_mutable_tensor[dtype, 1](dst2_arg)
+        var src = as_input_tensor[dtype, 1](src_arg)
+        comptime target = ctx_target_name[ctx.target]()
         var dst_ptrs = List[MutKernelPtr[dtype]]()
         dst_ptrs.append(dst0.unsafe_ptr())
         dst_ptrs.append(dst1.unsafe_ptr())
@@ -602,20 +607,23 @@ def split_bwd[
 @register("split_bwd")
 struct SplitBwd:
     @staticmethod
-    def execute[
-        dtype: DType,
-        target: StaticString,
-    ](
-        d_src: MutableInputTensor[dtype=dtype, rank=1, static_spec=...],
-        d_dst0: InputTensor[dtype=dtype, rank=1, static_spec=...],
-        d_dst1: InputTensor[dtype=dtype, rank=1, static_spec=...],
-        d_dst2: InputTensor[dtype=dtype, rank=1, static_spec=...],
+    def execute(
+        d_src_arg: Some[MutableInput & TileTensorable],
+        d_dst0_arg: Some[Input & TileTensorable],
+        d_dst1_arg: Some[Input & TileTensorable],
+        d_dst2_arg: Some[Input & TileTensorable],
         batch_size: Int64,
         seq_len: Int64,
         num_heads: Int64,
         head_dim: Int64,
         ctx: DeviceContext,
     ) raises:
+        comptime dtype = type_of(d_src_arg).dtype
+        var d_src = as_mutable_tensor[dtype, 1](d_src_arg)
+        var d_dst0 = as_input_tensor[dtype, 1](d_dst0_arg)
+        var d_dst1 = as_input_tensor[dtype, 1](d_dst1_arg)
+        var d_dst2 = as_input_tensor[dtype, 1](d_dst2_arg)
+        comptime target = ctx_target_name[ctx.target]()
         var d_dst_ptrs = List[ImmutKernelPtr[dtype]]()
         d_dst_ptrs.append(d_dst0.unsafe_ptr())
         d_dst_ptrs.append(d_dst1.unsafe_ptr())

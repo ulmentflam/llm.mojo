@@ -10,6 +10,8 @@ from max.gpu import block_dim, block_idx, thread_idx
 from llmm.memory import ImmutKernelPtr, MutKernelPtr
 
 from llmm.profiler import traced_parallelize
+from llmm.vendor import ctx_target_name, as_input_tensor, as_mutable_tensor
+from extensibility import Input, MutableInput, TileTensorable
 
 
 # ===----------------------------------------------------------------------=== #
@@ -154,15 +156,10 @@ def crossentropy_ohe_fwd[
 @register("crossentropy_ohe_fwd")
 struct CrossEntropyOHEFwd:
     @staticmethod
-    def execute[
-        dtype: DType,
-        target: StaticString,
-    ](
-        losses: MutableInputTensor[
-            dtype=DType.float32, rank=1, static_spec=...
-        ],
-        probs: InputTensor[dtype=dtype, rank=1, static_spec=...],
-        targets: InputTensor[dtype=DType.int32, rank=1, static_spec=...],
+    def execute(
+        losses_arg: Some[MutableInput & TileTensorable],
+        probs_arg: Some[Input & TileTensorable],
+        targets_arg: Some[Input & TileTensorable],
         # MAX binds runtime scalars to Scalar[...] params only (a plain Int
         # is rejected at graph load), hence Int64 shape args.
         batch_size: Int64,  # Our B
@@ -170,6 +167,11 @@ struct CrossEntropyOHEFwd:
         vocab_size_padded: Int64,  # Our Vp
         ctx: DeviceContext,
     ) raises:
+        comptime dtype = type_of(probs_arg).dtype
+        var losses = as_mutable_tensor[DType.float32, 1](losses_arg)
+        var probs = as_input_tensor[dtype, 1](probs_arg)
+        var targets = as_input_tensor[DType.int32, 1](targets_arg)
+        comptime target = ctx_target_name[ctx.target]()
         if losses.size() != Int(batch_size * seq_len):
             raise Error(
                 "losses must have the same size as batch_size * seq_len"
@@ -330,14 +332,11 @@ def crossentropy_ohe_bwd[
 @register("crossentropy_ohe_bwd")
 struct CrossEntropyOHEBwd:
     @staticmethod
-    def execute[
-        dtype: DType,
-        target: StaticString,
-    ](
-        d_losses: InputTensor[dtype=DType.float32, rank=1, static_spec=...],
-        d_probs: MutableInputTensor[dtype=dtype, rank=1, static_spec=...],
-        probs: InputTensor[dtype=dtype, rank=1, static_spec=...],
-        targets: InputTensor[dtype=DType.int32, rank=1, static_spec=...],
+    def execute(
+        d_losses_arg: Some[Input & TileTensorable],
+        d_probs_arg: Some[MutableInput & TileTensorable],
+        probs_arg: Some[Input & TileTensorable],
+        targets_arg: Some[Input & TileTensorable],
         # MAX binds runtime scalars to Scalar[...] params only (a plain Int
         # is rejected at graph load), hence Int64 shape args.
         batch_size: Int64,  # Our B
@@ -345,6 +344,12 @@ struct CrossEntropyOHEBwd:
         vocab_size_padded: Int64,  # Our Vp
         ctx: DeviceContext,
     ) raises:
+        comptime dtype = type_of(d_probs_arg).dtype
+        var d_losses = as_input_tensor[DType.float32, 1](d_losses_arg)
+        var d_probs = as_mutable_tensor[dtype, 1](d_probs_arg)
+        var probs = as_input_tensor[dtype, 1](probs_arg)
+        var targets = as_input_tensor[DType.int32, 1](targets_arg)
+        comptime target = ctx_target_name[ctx.target]()
         if d_losses.size() != Int(batch_size * seq_len):
             raise Error(
                 "d_losses must have the same size as batch_size * seq_len"
