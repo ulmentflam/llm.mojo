@@ -59,6 +59,7 @@ from llmm.matmul import _matmul_cublaslt, _assert_ctx_matches_target
 from llmm.profiler import traced_parallelize
 from llmm.memory import ImmutKernelPtr, MutKernelPtr, heap_alloc
 from llmm.vendor import HAS_CUBLAS, HAS_METAL, USE_TF32
+from llmm.vendor import has_nvidia_gpu_accelerator, has_apple_gpu_accelerator
 from llmm.vendor import ctx_target_name, as_input_tensor, as_mutable_tensor
 from extensibility import Input, MutableInput, TileTensorable
 
@@ -1426,19 +1427,29 @@ def _attention_softmax_causal_gpu[
 #       opt-in flags).
 # The forward alone is NOT a win on GB10 (it stores no P, so the GEMM backward
 # recomputes QK^T): enable the two flags together.
-comptime _PORTABLE_HAL_FLASH = (not USE_GEMM_ATTENTION) and not is_defined[
-    "LLMM_LEGACY_PORTABLE_ATTN"
-]()
+# The flash kernels read the Mma register accumulator (acc.g), which only the
+# NVIDIA and Apple backends provide, and assume 32-wide warps. Any other GPU
+# keeps the legacy kernels (also under the opt-in flags).
+comptime _FLASH_ARCH_OK = (
+    has_nvidia_gpu_accelerator() or has_apple_gpu_accelerator()
+)
+comptime _PORTABLE_HAL_FLASH = (
+    _FLASH_ARCH_OK
+    and (not USE_GEMM_ATTENTION)
+    and not is_defined["LLMM_LEGACY_PORTABLE_ATTN"]()
+)
 comptime _GB10_HAL_FLASH = (
     HAS_CUBLAS
     and _accelerator_arch().startswith("nvidia:sm_121")
     and not is_defined["LLMM_GEMM_ATTENTION"]()
 )
-comptime HAL_FLASH_FWD = is_defined["LLMM_HAL_FLASH_FWD"]() or (
-    _PORTABLE_HAL_FLASH or _GB10_HAL_FLASH
+comptime HAL_FLASH_FWD = _FLASH_ARCH_OK and (
+    is_defined["LLMM_HAL_FLASH_FWD"]()
+    or (_PORTABLE_HAL_FLASH or _GB10_HAL_FLASH)
 )
-comptime HAL_FLASH_BWD = is_defined["LLMM_HAL_FLASH_BWD"]() or (
-    _PORTABLE_HAL_FLASH or _GB10_HAL_FLASH
+comptime HAL_FLASH_BWD = _FLASH_ARCH_OK and (
+    is_defined["LLMM_HAL_FLASH_BWD"]()
+    or (_PORTABLE_HAL_FLASH or _GB10_HAL_FLASH)
 )
 
 
@@ -1447,6 +1458,46 @@ def _hal_flash_dtype_ok[dtype: DType]() -> Bool:
     """fp32 runs the tensor cores in TF32, so only when the build allows TF32.
     """
     return dtype == DType.bfloat16 or (dtype == DType.float32 and USE_TF32)
+
+
+# The single definition of "this call takes the hal flash route". The forward
+# and backward dispatch sites AND train_gpt2's att_probs allocation all use
+# these, so they cannot drift. `head_dim` is the runtime head dim (the kernels
+# are head_dim 64 only).
+@always_inline
+def hal_flash_fwd_route[dtype: DType](head_dim: Int) -> Bool:
+    """Forward runs the hal flash kernel (no P stored). On the portable path
+    (not USE_GEMM_ATTENTION) only the default-on flag counts, as in
+    attention_fwd; on the GEMM path (NVIDIA / Metal) HAL_FLASH_FWD does."""
+    comptime on = HAL_FLASH_FWD if USE_GEMM_ATTENTION else _PORTABLE_HAL_FLASH
+    comptime if on and _hal_flash_dtype_ok[dtype]():
+        return head_dim == 64
+    else:
+        return False
+
+
+@always_inline
+def hal_flash_bwd_route[dtype: DType](head_dim: Int) -> Bool:
+    comptime if HAL_FLASH_BWD and _hal_flash_dtype_ok[dtype]():
+        return head_dim == 64
+    else:
+        return False
+
+
+@always_inline
+def hal_flash_skips_att_probs[
+    dtype: DType, target: StaticString
+](head_dim: Int) -> Bool:
+    """True when neither the forward nor the backward touches the stored P
+    plane (acts.att_probs): both take the flash route. A forward-only opt-in
+    (backward recomputes from the GEMM path) keeps the allocation, as does the
+    CPU target and any head_dim != 64."""
+    comptime if is_gpu[target]():
+        return hal_flash_fwd_route[dtype](head_dim) and hal_flash_bwd_route[
+            dtype
+        ](head_dim)
+    else:
+        return False
 
 
 # ===----------------------------------------------------------------------=== #
@@ -1587,6 +1638,11 @@ def _attention_flash_fwd_hal[
     comptime NB = BC // 16
     comptime NH = HD // 16
     comptime assert BR % 16 == 0 and BC % 16 == 0 and HD % 16 == 0
+    comptime Q_E = BR * (HD + PAD)
+    comptime K_E = BC * (HD + PAD)
+    comptime V_E = BC * HD
+    comptime P_E = WARPS * 16 * (BC + PAD)
+    _flash_smem_bytes_ok[(Q_E + K_E + V_E + P_E) * size_of[dtype]()]()
     var T = Int(seq_len_arg)
     var nq = Int(num_query_tiles_arg)
     var bid = Int(block_idx.x)
@@ -1597,10 +1653,6 @@ def _attention_flash_fwd_hal[
     var warp = tid // 32
     var head_off = bh * T * HD
 
-    comptime Q_E = BR * (HD + PAD)
-    comptime K_E = BC * (HD + PAD)
-    comptime V_E = BC * HD
-    comptime P_E = WARPS * 16 * (BC + PAD)
     var smem = stack_allocation[
         (Q_E + K_E + V_E + P_E) * size_of[dtype](),
         UInt8,
@@ -1796,6 +1848,10 @@ def _launch_flash_fwd_hal[
 
 @always_inline
 def _flash_smem_bytes_ok[nbytes: Int]():
+    comptime assert (
+        is_nvidia_gpu() or is_apple_gpu()
+    ), "hal flash kernels are NVIDIA / Apple only (Mma register accumulator)"
+    comptime assert WARP_SIZE == 32, "hal flash kernels assume 32-wide warps"
     comptime assert nbytes <= (
         32768 if is_apple_gpu() else 49152
     ), "flash tile configuration exceeds the static shared-memory limit"
@@ -1999,7 +2055,9 @@ def _attention_flash_bwd_dkv_hal[
     var nq = ceildiv(T, BQ)
     var bid = Int(block_idx.x)
     var bh = bid // nkv
-    var kvt = bid % nkv  # light tiles (more query tiles) first
+    # kv tile 0 is the heaviest (every query tile attends to it); block ids
+    # are dispatched in order, so the heaviest tiles start first.
+    var kvt = bid % nkv
     var kv0 = kvt * BKV
     var tid = Int(thread_idx.x)
     var warp = tid // 32
@@ -2322,7 +2380,7 @@ def attention_fwd_gemm[
     # consumes, and the per-head max MuonClip wants. It stores no P, so the GEMM
     # backward recomputes it (attention_bwd_gemm ignores the att_probs store).
     comptime if HAL_FLASH_FWD and _hal_flash_dtype_ok[dtype]():
-        if hd == 64:
+        if hal_flash_fwd_route[dtype](hd):
             _hal_flash_fwd[dtype](
                 output_ptr,
                 query_ptr,
@@ -2646,7 +2704,7 @@ def attention_fwd[
         if Int(head_dim) > MAX_HEAD_DIM:
             raise Error("head_dim exceeds MAX_HEAD_DIM for GPU attention")
         comptime if _PORTABLE_HAL_FLASH and _hal_flash_dtype_ok[dtype]():
-            if Int(head_dim) == 64:
+            if hal_flash_fwd_route[dtype](Int(head_dim)):
                 _hal_flash_fwd[dtype](
                     output_ptr,
                     query_ptr,
@@ -5252,7 +5310,7 @@ def attention_bwd_gemm[
     var use_stored = cache and cache.value()[].att_probs_addr != 0
     comptime if HAL_FLASH_FWD and _hal_flash_dtype_ok[dtype]():
         # the hal flash forward stores no P: recompute it from the saved lse
-        if hd == 64:
+        if hal_flash_fwd_route[dtype](hd):
             use_stored = False
     if use_stored:
         var c = cache.value()
@@ -5550,7 +5608,7 @@ def attention_bwd[
         if Int(head_dim) > MAX_HEAD_DIM:
             raise Error("head_dim exceeds MAX_HEAD_DIM for GPU attention")
         comptime if HAL_FLASH_BWD and _hal_flash_dtype_ok[dtype]():
-            if Int(head_dim) == 64:
+            if hal_flash_bwd_route[dtype](Int(head_dim)):
                 _hal_flash_bwd[dtype](
                     d_query_ptr,
                     d_key_ptr,
