@@ -15,7 +15,7 @@ from llmm.hal.pipeline import (
     make_counter_pipeline,
     make_mbar_pipeline,
 )
-from llmm.vendor import has_nvidia_gpu_accelerator
+from llmm.vendor import has_nvidia_gpu_accelerator, has_apple_gpu_accelerator
 from max.gpu import barrier, thread_idx, WARP_SIZE
 from max.gpu.host import DeviceContext
 from max.gpu.memory import AddressSpace
@@ -23,6 +23,11 @@ from std.memory import Pointer, stack_allocation
 from std.testing import assert_equal, TestSuite
 
 from _gpu_test_common import shared_gpu_ctx
+
+
+def has_gpu() -> Bool:
+    return has_nvidia_gpu_accelerator() or has_apple_gpu_accelerator()
+
 
 comptime ITERS = 256
 
@@ -120,12 +125,12 @@ def test_mbar_pipeline_2_stages() raises:
 
 
 def test_counter_pipeline_4_stages() raises:
-    comptime if has_nvidia_gpu_accelerator():
+    comptime if has_gpu():
         _check[1, 4]()
 
 
 def test_counter_pipeline_1_stage() raises:
-    comptime if has_nvidia_gpu_accelerator():
+    comptime if has_gpu():
         _check[1, 1]()
 
 

@@ -10,10 +10,14 @@ from layout import TileTensor
 from layout.layout import row_major
 from llmm.hal.gemm import gemm, gemm_tile
 from llmm.memory import heap_alloc, as_mut_kernel
-from llmm.vendor import has_nvidia_gpu_accelerator
+from llmm.vendor import has_nvidia_gpu_accelerator, has_apple_gpu_accelerator
 from std.testing import assert_true, TestSuite
 
 from _gpu_test_common import shared_gpu_ctx
+
+
+def has_gpu() -> Bool:
+    return has_nvidia_gpu_accelerator() or has_apple_gpu_accelerator()
 
 
 def _fill[dt: DType](p: Pointer[Scalar[dt], MutAnyOrigin], n: Int, salt: Int):
@@ -125,27 +129,27 @@ def test_cpu_fp32_transpose_b_ragged() raises:
 
 
 def test_gpu_bf16_aligned() raises:
-    comptime if has_nvidia_gpu_accelerator():
+    comptime if has_gpu():
         _run[DType.bfloat16, False, True](128, 128, 128)
 
 
 def test_gpu_bf16_ragged() raises:
-    comptime if has_nvidia_gpu_accelerator():
+    comptime if has_gpu():
         _run[DType.bfloat16, False, True](77, 100, 50)
 
 
 def test_gpu_bf16_transpose_b_ragged() raises:
-    comptime if has_nvidia_gpu_accelerator():
+    comptime if has_gpu():
         _run[DType.bfloat16, True, True](130, 70, 96)
 
 
 def test_gpu_fp32_tf32_ragged() raises:
-    comptime if has_nvidia_gpu_accelerator():
+    comptime if has_gpu():
         _run[DType.float32, False, True](77, 100, 50)
 
 
 def test_gpu_fp32_tf32_transpose_b() raises:
-    comptime if has_nvidia_gpu_accelerator():
+    comptime if has_gpu():
         _run[DType.float32, True, True](64, 64, 64)
 
 

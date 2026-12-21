@@ -11,12 +11,17 @@ from layout.layout import row_major
 from layout.tile_tensor import stack_allocation as tile_stack_allocation
 from llmm.hal.tile_io import TileIO, TransposeTile, cpu_copy_tile
 from llmm.memory import heap_alloc, as_mut_kernel
-from llmm.vendor import has_nvidia_gpu_accelerator
+from llmm.vendor import has_nvidia_gpu_accelerator, has_apple_gpu_accelerator
 from max.gpu import barrier, block_idx, thread_idx
 from max.gpu.memory import AddressSpace
 from std.testing import assert_equal, assert_true, TestSuite
 
 from _gpu_test_common import shared_gpu_ctx
+
+
+def has_gpu() -> Bool:
+    return has_nvidia_gpu_accelerator() or has_apple_gpu_accelerator()
+
 
 comptime R = 64
 comptime C = 64
@@ -101,7 +106,7 @@ def test_cpu_copy_tile_zero_fills() raises:
 
 
 def test_gpu_masked_load_zero_tail_and_bounded_store() raises:
-    comptime if has_nvidia_gpu_accelerator():
+    comptime if has_gpu():
         var ctx = shared_gpu_ctx()
         var s_d = ctx.enqueue_create_buffer[DType.bfloat16](R * C)
         var d_d = ctx.enqueue_create_buffer[DType.bfloat16](R * C)
@@ -136,7 +141,7 @@ def test_gpu_masked_load_zero_tail_and_bounded_store() raises:
 
 
 def test_gpu_transpose_tile() raises:
-    comptime if has_nvidia_gpu_accelerator():
+    comptime if has_gpu():
         var ctx = shared_gpu_ctx()
         var n = ROWS_T * COLS_T
         var s_d = ctx.enqueue_create_buffer[DType.float32](n)

@@ -30,6 +30,11 @@ from std.testing import assert_true, TestSuite
 
 from _gpu_test_common import shared_gpu_ctx
 
+
+def has_gpu() -> Bool:
+    return has_nvidia_gpu_accelerator() or has_apple_gpu_accelerator()
+
+
 comptime ROWS = 64
 comptime C = 200  # not a multiple of any block size: exercises ragged tails
 comptime W = 4
@@ -156,17 +161,17 @@ def _gpu_stats[which: Int, grid: Int, block: Int](tol: Float64) raises:
 
 
 def test_gpu_block_reducer() raises:
-    comptime if has_nvidia_gpu_accelerator():
+    comptime if has_gpu():
         _gpu_stats[0, ROWS, 128](2e-6)
 
 
 def test_gpu_warp_reducer() raises:
-    comptime if has_nvidia_gpu_accelerator():
+    comptime if has_gpu():
         _gpu_stats[1, ROWS // 4, 128](2e-6)
 
 
 def test_gpu_lane_group_reducer() raises:
-    comptime if has_nvidia_gpu_accelerator():
+    comptime if has_gpu():
         _gpu_stats[2, ROWS // 32, 128](2e-6)
 
 
@@ -316,17 +321,17 @@ def _partials_gpu[op: Int]() raises:
 
 
 def test_gpu_partials_sum() raises:
-    comptime if has_nvidia_gpu_accelerator():
+    comptime if has_gpu():
         _partials_gpu[OP_SUM]()
 
 
 def test_gpu_partials_max() raises:
-    comptime if has_nvidia_gpu_accelerator():
+    comptime if has_gpu():
         _partials_gpu[OP_MAX]()
 
 
 def test_gpu_atomic_add_per_block() raises:
-    comptime if has_nvidia_gpu_accelerator():
+    comptime if has_gpu():
         var n = NB * 64
         var ctx = shared_gpu_ctx()
         var s_d = ctx.enqueue_create_buffer[DType.float32](n)

@@ -11,12 +11,17 @@ from layout import TileTensor
 from layout.layout import row_major
 from llmm.hal.mma import Mma
 from llmm.memory import heap_alloc, as_mut_kernel
-from llmm.vendor import has_nvidia_gpu_accelerator
+from llmm.vendor import has_nvidia_gpu_accelerator, has_apple_gpu_accelerator
 from max.gpu.host import DeviceContext
 from std.memory import Pointer
 from std.testing import assert_true, TestSuite
 
 from _gpu_test_common import shared_gpu_ctx
+
+
+def has_gpu() -> Bool:
+    return has_nvidia_gpu_accelerator() or has_apple_gpu_accelerator()
+
 
 comptime TM = 32
 comptime TN = 48
@@ -180,32 +185,32 @@ def test_cpu_fp32_bounded() raises:
 
 
 def test_gpu_bf16_full() raises:
-    comptime if has_nvidia_gpu_accelerator():
+    comptime if has_gpu():
         _run[DType.bfloat16, False, False, False, True]()
 
 
 def test_gpu_bf16_transpose_b() raises:
-    comptime if has_nvidia_gpu_accelerator():
+    comptime if has_gpu():
         _run[DType.bfloat16, False, True, False, True]()
 
 
 def test_gpu_bf16_bounded() raises:
-    comptime if has_nvidia_gpu_accelerator():
+    comptime if has_gpu():
         _run[DType.bfloat16, True, False, False, True]()
 
 
 def test_gpu_bf16_bounded_transpose_b_epilogue() raises:
-    comptime if has_nvidia_gpu_accelerator():
+    comptime if has_gpu():
         _run[DType.bfloat16, True, True, True, True]()
 
 
 def test_gpu_fp32_tf32_full() raises:
-    comptime if has_nvidia_gpu_accelerator():
+    comptime if has_gpu():
         _run[DType.float32, False, False, False, True]()
 
 
 def test_gpu_fp32_tf32_bounded_transpose_b() raises:
-    comptime if has_nvidia_gpu_accelerator():
+    comptime if has_gpu():
         _run[DType.float32, True, True, False, True]()
 
 
