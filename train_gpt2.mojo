@@ -6,7 +6,12 @@ from std.sys import (
     has_accelerator,
     simd_width_of,
 )
-from llmm.vendor import has_apple_gpu_accelerator
+from std.sys import CompilationTarget
+from llmm.vendor import (
+    has_apple_gpu_accelerator,
+    CPU_CTX_TARGET,
+    GPU_CTX_TARGET,
+)
 from std.sys.info import size_of
 from std.time import global_perf_counter_ns
 from std.ffi import external_call
@@ -813,26 +818,25 @@ struct ParameterTensors[
     var lm_head: MutMemPtr[Self.dtype]
 
     def __init__(out self):
-        var zero = 0
-        self.params_memory = MutMemPtr[Self.dtype](unsafe_from_address=zero)
+        self.params_memory = MutMemPtr[Self.dtype].unsafe_dangling()
 
-        self.wte = MutMemPtr[Self.dtype](unsafe_from_address=zero)
-        self.wpe = MutMemPtr[Self.dtype](unsafe_from_address=zero)
-        self.ln_1_gamma = MutMemPtr[Self.dtype](unsafe_from_address=zero)
-        self.ln_1_beta = MutMemPtr[Self.dtype](unsafe_from_address=zero)
-        self.qkv_weight = MutMemPtr[Self.dtype](unsafe_from_address=zero)
-        self.qkv_bias = MutMemPtr[Self.dtype](unsafe_from_address=zero)
-        self.attn_proj_weight = MutMemPtr[Self.dtype](unsafe_from_address=zero)
-        self.attn_proj_bias = MutMemPtr[Self.dtype](unsafe_from_address=zero)
-        self.ln_2_gamma = MutMemPtr[Self.dtype](unsafe_from_address=zero)
-        self.ln_2_beta = MutMemPtr[Self.dtype](unsafe_from_address=zero)
-        self.fc_weight = MutMemPtr[Self.dtype](unsafe_from_address=zero)
-        self.fc_bias = MutMemPtr[Self.dtype](unsafe_from_address=zero)
-        self.proj_weight = MutMemPtr[Self.dtype](unsafe_from_address=zero)
-        self.proj_bias = MutMemPtr[Self.dtype](unsafe_from_address=zero)
-        self.ln_f_gamma = MutMemPtr[Self.dtype](unsafe_from_address=zero)
-        self.ln_f_beta = MutMemPtr[Self.dtype](unsafe_from_address=zero)
-        self.lm_head = MutMemPtr[Self.dtype](unsafe_from_address=zero)
+        self.wte = MutMemPtr[Self.dtype].unsafe_dangling()
+        self.wpe = MutMemPtr[Self.dtype].unsafe_dangling()
+        self.ln_1_gamma = MutMemPtr[Self.dtype].unsafe_dangling()
+        self.ln_1_beta = MutMemPtr[Self.dtype].unsafe_dangling()
+        self.qkv_weight = MutMemPtr[Self.dtype].unsafe_dangling()
+        self.qkv_bias = MutMemPtr[Self.dtype].unsafe_dangling()
+        self.attn_proj_weight = MutMemPtr[Self.dtype].unsafe_dangling()
+        self.attn_proj_bias = MutMemPtr[Self.dtype].unsafe_dangling()
+        self.ln_2_gamma = MutMemPtr[Self.dtype].unsafe_dangling()
+        self.ln_2_beta = MutMemPtr[Self.dtype].unsafe_dangling()
+        self.fc_weight = MutMemPtr[Self.dtype].unsafe_dangling()
+        self.fc_bias = MutMemPtr[Self.dtype].unsafe_dangling()
+        self.proj_weight = MutMemPtr[Self.dtype].unsafe_dangling()
+        self.proj_bias = MutMemPtr[Self.dtype].unsafe_dangling()
+        self.ln_f_gamma = MutMemPtr[Self.dtype].unsafe_dangling()
+        self.ln_f_beta = MutMemPtr[Self.dtype].unsafe_dangling()
+        self.lm_head = MutMemPtr[Self.dtype].unsafe_dangling()
 
     def point_parameters(
         mut self,
@@ -963,9 +967,8 @@ struct ActivationTensors[
     ]  # (L, B, NH, T, T) stored softmax probs
 
     def __init__(out self):
-        var zero = 0
-        var null_a = MutMemPtr[Self.dtype](unsafe_from_address=zero)
-        var null_s = MutMemPtr[StatsDType](unsafe_from_address=zero)
+        var null_a = MutMemPtr[Self.dtype].unsafe_dangling()
+        var null_s = MutMemPtr[StatsDType].unsafe_dangling()
         self.encoded = null_a
         self.ln_1 = null_a
         self.ln_1_mean = null_s
@@ -1170,7 +1173,7 @@ struct Fp8State(Movable):
         AmaxState[FP8_SPEC]
     ]  # backward d_output operand (E5M2)
 
-    def __init__(out self, num_layer: Int, ctx: DeviceContext[]) raises:
+    def __init__(out self, num_layer: Int, ctx: DeviceContext) raises:
         self.qkv_input = List[AmaxState[FP8_SPEC]]()
         self.qkv_weight = List[AmaxState[FP8_SPEC]]()
         self.qkv_doutput = List[AmaxState[FP8_SPEC]]()
@@ -1535,8 +1538,16 @@ def master_dst_offset(
     return dst
 
 
-struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
-    var ctx: DeviceContext[]
+struct GPT2[
+    target: StaticString,
+    CT: CompilationTarget,
+    WORLD_SIZE: Int = 1,
+    recompute: Bool = False,
+]:
+    # DeviceContext is parametric on its CompilationTarget (MAX 26.8): the CPU
+    # path stores a distinct type from the GPU path, so the struct carries CT
+    # (CPU_CTX_TARGET for target "cpu", GPU_CTX_TARGET otherwise).
+    var ctx: DeviceContext[Self.CT]
     var config: GPT2Config
 
     # Buffer objects managing physical memory lifetimes
@@ -1802,7 +1813,7 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
         checkpoint_path: String,
         rank: Int,
         zero_stage: Int,
-        ctx: DeviceContext[],
+        ctx: DeviceContext[Self.CT],
         cpu_coordinator_ptr: Optional[
             Pointer[CpuCoordinator, MutUntrackedOrigin]
         ] = None,
@@ -1839,10 +1850,9 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
         # branches and `self.allocate_gradients()`).
         self.fp8_state = Fp8State(0, ctx)
 
-        var zero = 0
-        var NULL_DTYPE_PTR = MutMemPtr[GPT2_DTYPE](unsafe_from_address=zero)
-        var NULL_MASTER_PTR = MutMemPtr[MASTER_DTYPE](unsafe_from_address=zero)
-        var NULL_INT32_PTR = MutMemPtr[DType.int32](unsafe_from_address=zero)
+        var NULL_DTYPE_PTR = MutMemPtr[GPT2_DTYPE].unsafe_dangling()
+        var NULL_MASTER_PTR = MutMemPtr[MASTER_DTYPE].unsafe_dangling()
+        var NULL_INT32_PTR = MutMemPtr[DType.int32].unsafe_dangling()
 
         self.params_memory = NULL_DTYPE_PTR
         self.grads_memory = NULL_DTYPE_PTR
@@ -1890,7 +1900,7 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
         self.num_wte_buckets = 0
         self.wte_bucket_capacity = 0
 
-        var NULL_UINT32_PTR = MutMemPtr[DType.uint32](unsafe_from_address=zero)
+        var NULL_UINT32_PTR = MutMemPtr[DType.uint32].unsafe_dangling()
         self.enc_bitmap = NULL_UINT32_PTR
         self.enc_bitmap_union = NULL_UINT32_PTR
         self.enc_row_of_token = NULL_INT32_PTR
@@ -2108,19 +2118,19 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
 
         # Init Activations and activation gradients (allocated dynamically per batch).
         self.acts = ActivationTensors[GPT2_DTYPE]()
-        self.acts_memory = MutMemPtr[GPT2_DTYPE](unsafe_from_address=zero)
+        self.acts_memory = MutMemPtr[GPT2_DTYPE].unsafe_dangling()
         self.num_activations = 0
 
         self.grad_acts = ActivationTensors[GPT2_DTYPE]()
-        self.grad_acts_memory = MutMemPtr[GPT2_DTYPE](unsafe_from_address=zero)
+        self.grad_acts_memory = MutMemPtr[GPT2_DTYPE].unsafe_dangling()
 
         self.batch_size = 0
         self.seq_len = 0
         self.mean_loss = -1.0  # -1.0 designates no loss has been computed yet.
-        self.inputs = MutMemPtr[DType.int32](unsafe_from_address=zero)
-        self.targets = MutMemPtr[DType.int32](unsafe_from_address=zero)
-        self.inputs_dev = MutMemPtr[DType.int32](unsafe_from_address=zero)
-        self.targets_dev = MutMemPtr[DType.int32](unsafe_from_address=zero)
+        self.inputs = MutMemPtr[DType.int32].unsafe_dangling()
+        self.targets = MutMemPtr[DType.int32].unsafe_dangling()
+        self.inputs_dev = MutMemPtr[DType.int32].unsafe_dangling()
+        self.targets_dev = MutMemPtr[DType.int32].unsafe_dangling()
 
         # The compact terminal layout (llmm/term.mojo) folds this summary into
         # the trainer's one-line header.
@@ -3973,10 +3983,9 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
         seq_len: Int,
         grad_accum_steps: Int = 1,
     ) raises:
-        var zero = 0
-        var NULL_DTYPE_PTR = MutMemPtr[GPT2_DTYPE](unsafe_from_address=zero)
-        var NULL_MASTER_PTR = MutMemPtr[MASTER_DTYPE](unsafe_from_address=zero)
-        var NULL_INT32_PTR = MutMemPtr[DType.int32](unsafe_from_address=zero)
+        var NULL_DTYPE_PTR = MutMemPtr[GPT2_DTYPE].unsafe_dangling()
+        var NULL_MASTER_PTR = MutMemPtr[MASTER_DTYPE].unsafe_dangling()
+        var NULL_INT32_PTR = MutMemPtr[DType.int32].unsafe_dangling()
 
         if (
             not self.has_allocated_params
@@ -4956,8 +4965,7 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
             )
             self.qk_head_max_global = False
 
-        var zero = 0
-        var NULL_DTYPE_PTR = MutMemPtr[GPT2_DTYPE](unsafe_from_address=zero)
+        var NULL_DTYPE_PTR = MutMemPtr[GPT2_DTYPE].unsafe_dangling()
 
         # fp4 SR step counter: unique per (training step, micro-step) so
         # grad-accum micro-steps draw distinct dither; only consulted under
@@ -8555,17 +8563,36 @@ def train[
         Pointer[CpuCoordinator, MutUntrackedOrigin]
     ](),
 ) raises:
-    var ctx: DeviceContext[]
+    # DeviceContext types are distinct per CompilationTarget: pick the typed
+    # path at compile time.
     comptime if is_cpu[target]():
-        ctx = DeviceContext(api="cpu")
+        _train[target, CPU_CTX_TARGET, WORLD_SIZE](args, rank, cpu_coord)
+    else:
+        _train[target, GPU_CTX_TARGET, WORLD_SIZE](args, rank, cpu_coord)
+
+
+def _train[
+    target: StaticString,
+    CT: CompilationTarget,
+    WORLD_SIZE: Int = 1,
+](
+    args: TrainArgs,
+    rank: Int = 0,
+    cpu_coord: Optional[Pointer[CpuCoordinator, MutUntrackedOrigin]] = Optional[
+        Pointer[CpuCoordinator, MutUntrackedOrigin]
+    ](),
+) raises:
+    var ctx: DeviceContext[CT]
+    comptime if is_cpu[target]():
+        ctx = DeviceContext[CT](api="cpu")
     else:
         comptime if WORLD_SIZE > 1:
             # True data parallelism: rank r's model, activations, and
             # optimizer state live on GPU r. (Multi-rank GPU training is
             # NVIDIA-only; _try_gpu rejects world_size > 1 on Apple GPUs.)
-            ctx = DeviceContext(device_id=rank)
+            ctx = DeviceContext[CT](device_id=rank)
         else:
-            ctx = DeviceContext()
+            ctx = DeviceContext[CT]()
 
     var zero_stage = args.zero_stage
 
@@ -8706,7 +8733,7 @@ def train[
 
     # Build the GPT-2 model from a checkpoint (.bin) or a descriptor (from
     # scratch). See GPT2.__init__ / parse_model_descriptor.
-    var model = GPT2[target, WORLD_SIZE](
+    var model = GPT2[target, CT, WORLD_SIZE](
         args.load_filename,
         rank,
         zero_stage,
@@ -8843,8 +8870,7 @@ def train[
     var rng_state = UInt64(1337)
     var gen_max_length = args.gen_tokens
     var gen_tokens = heap_alloc[Scalar[DType.int32]](gen_max_length)
-    var zero = 0
-    var null_int32_ptr = MutMemPtr[DType.int32](unsafe_from_address=zero)
+    var null_int32_ptr = MutMemPtr[DType.int32].unsafe_dangling()
 
     # Optionally resume params, optimizer moments, RNG and dataloader position
     # from the latest checkpoint in the output dir (mirrors llm.c's -y 1).
