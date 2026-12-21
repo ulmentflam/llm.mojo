@@ -1,9 +1,9 @@
 from extensibility import register
-from max.gpu.primitives import block
+from llmm.hal.reduce import BlockReducer, OnlineSoftmax
+from llmm.hal.launch import DeviceInfo, grid_rows
 from extensibility import InputTensor
 from max.gpu.host import DeviceContext
 from std.math import fma, ceildiv, exp
-from max.gpu.host import DeviceAttribute
 from std.sys import simd_width_of, align_of
 from max.gpu.host.info import is_cpu, is_gpu
 from extensibility.managed_tensor_slice import (
@@ -187,37 +187,30 @@ def softmax_phase_1_and_2_gpu[
     block, so every thread must call this the same number of times."""
     comptime BLOCK_SPAN = BLOCK_SIZE * width
 
-    var m = SIMD[DType.float32, width](Scalar[DType.float32].min_finite)
-    var s = SIMD[DType.float32, width](0.0)
-    var m_tail = Scalar[DType.float32].min_finite
-    var s_tail = Scalar[DType.float32](0.0)
-
+    # hal.OnlineSoftmax: per-lane (m, s) streams, ragged tail folded into
+    # stream 0, then merge across the block with BlockReducer.
+    var sm = OnlineSoftmax[width]()
+    comptime align = align_of[SIMD[dtype, width]]()
     for tile_base in range(0, vocab_size, BLOCK_SPAN):
         var lane_base = tile_base + tid * width
         if lane_base + width <= vocab_size:
             var idx = row * vocab_size_padded + lane_base
-            _softmax_comp_max[dtype, width, aligned=True](idx, logits_ptr, s, m)
+            sm.update(
+                (logits_ptr.unsafe_offset(idx))
+                .unsafe_load[width=width, alignment=align]()
+                .cast[DType.float32]()
+            )
         elif lane_base < vocab_size:
             # Ragged edge of the last tile.
             # This is so every thread keeps the same tile trip count for the reductions.
             for i in range(lane_base, vocab_size):
-                var idx = row * vocab_size_padded + i
-                _softmax_comp_max[dtype, 1, aligned=True](
-                    idx, logits_ptr, s_tail, m_tail
+                sm.update_scalar(
+                    logits_ptr[unsafe_offset=row * vocab_size_padded + i].cast[
+                        DType.float32
+                    ]()
                 )
 
-    # Per-thread merge
-    var m_thread = max(m.reduce_max(), m_tail)
-    var s_thread = (
-        s * exp(m - SIMD[DType.float32, width](m_thread))
-    ).reduce_add() + s_tail * exp(m_tail - m_thread)
-
-    # Merge across the block
-    var m_row = block.max[block_size=BLOCK_SIZE](m_thread)
-    s_thread = s_thread * exp(m_thread - m_row)
-    var s_row = block.sum[block_size=BLOCK_SIZE](s_thread)
-
-    return (m_row, s_row)
+    return sm.reduce[BlockReducer[BLOCK_SIZE]]()
 
 
 @always_inline
@@ -328,13 +321,9 @@ def softmax_fwd[
         )
     elif is_gpu[target]():
         comptime BLOCK_SIZE = 256
-        comptime SM_OVERPROVISION = 32
         var device_ctx = ctx
         var num_rows = Int(batch_size * seq_len)
-        var num_sm = device_ctx.get_attribute(
-            DeviceAttribute.MULTIPROCESSOR_COUNT
-        )
-        var num_blocks = max(min(num_rows, SM_OVERPROVISION * num_sm), 1)
+        var num_blocks = grid_rows(DeviceInfo.get(device_ctx), num_rows)
 
         comptime gpu_kernel = softmax_fwd_gpu[dtype, BLOCK_SIZE]
         var compiled = device_ctx.compile_function[gpu_kernel]()
@@ -574,7 +563,9 @@ def _softmax_bwd_gpu[
         # block reduction. Inside the row loop: accumulators and dot_row
         # are per-row state, same scoping rule as the forward.
         var dot_thread = accumulator.reduce_add() + accumulator_tail
-        var dot_row = block.sum[block_size=BLOCK_SIZE](dot_thread)
+        var dot_row = BlockReducer[BLOCK_SIZE].sum[DType.float32, 1](
+            SIMD[DType.float32, 1](dot_thread)
+        )
 
         var dot_vec = SIMD[DType.float32, width](dot_row)
         for tile_base in range(0, vocab_size, BLOCK_SPAN):
@@ -656,13 +647,9 @@ def softmax_bwd[
         )
     elif is_gpu[target]():
         comptime BLOCK_SIZE = 256
-        comptime SM_OVERPROVISION = 32
         var device_ctx = ctx
         var num_rows = Int(batch_size * seq_len)
-        var num_sm = device_ctx.get_attribute(
-            DeviceAttribute.MULTIPROCESSOR_COUNT
-        )
-        var num_blocks = max(min(num_rows, SM_OVERPROVISION * num_sm), 1)
+        var num_blocks = grid_rows(DeviceInfo.get(device_ctx), num_rows)
 
         comptime gpu_kernel = softmax_bwd_gpu[dtype, BLOCK_SIZE]
         var compiled = device_ctx.compile_function[gpu_kernel]()
