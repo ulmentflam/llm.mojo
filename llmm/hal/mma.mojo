@@ -336,12 +336,19 @@ struct Mma[
         """d[r, c] = f(r, c, acc[r, c]) within the bounds: the portable fused
         epilogue. On Metal it stores, then every lane rewrites a strided slice
         of d after a barrier, so all lanes of the block must call it together
-        and `d` must be readable (SMEM or DRAM). NVIDIA/CPU apply f in registers.
+        and `d` must be readable (SMEM or DRAM; a device-scope fence precedes each
+        barrier so DRAM is safe too, see the comment below). NVIDIA/CPU apply f in registers.
         """
         comptime if is_apple_gpu():
             from max.gpu import barrier
+            from std.atomic import fence, Ordering
 
             self.store_bounded(acc, d, valid_rows, valid_cols)
+            # `barrier()` lowers to air.wg.barrier with the threadgroup-memory
+            # flag only; when `d` lives in device memory the stores above would
+            # not be ordered for the other lanes' reads below. A fence first (AIR
+            # flags 3 = device|threadgroup memory) covers both address spaces.
+            fence[Ordering.ACQUIRE_RELEASE]()
             barrier()
             var lane = Int(lane_id())
             var n = Self.TM * Self.TN
@@ -356,6 +363,7 @@ struct Mma[
                         )
                     )
                 i += Device.WARP
+            fence[Ordering.ACQUIRE_RELEASE]()
             barrier()
         else:
             var tmp = acc.copy()
