@@ -10,7 +10,13 @@ from std.math import exp, log, sqrt
 from std.testing import assert_true, TestSuite
 from max.gpu.host import DeviceContext, DeviceBuffer
 
-from llmm.attention import _launch_flash_fwd_hal, _launch_flash_bwd_hal
+from llmm.attention import (
+    _launch_flash_fwd_hal,
+    _launch_flash_bwd_hal,
+    _hal_flash_fwd_br,
+    _hal_flash_fwd_bc,
+    _hal_flash_bwd_br,
+)
 from llmm.memory import MutKernelPtr, ImmutKernelPtr
 from _gpu_test_common import shared_gpu_ctx
 
@@ -48,6 +54,8 @@ def _check_fwd[
     var dv = ctx.enqueue_create_buffer[dt](n)
     var do_ = ctx.enqueue_create_buffer[dt](n)
     var dl = ctx.enqueue_create_buffer[DType.float32](BH * T)
+    var dhm = ctx.enqueue_create_buffer[DType.float32](2)
+    var hhm = ctx.enqueue_create_host_buffer[DType.float32](2)
     var ho = ctx.enqueue_create_host_buffer[dt](n)
     var hl = ctx.enqueue_create_host_buffer[DType.float32](BH * T)
     ctx.enqueue_copy(dq, hq.unsafe_ptr())
@@ -55,19 +63,36 @@ def _check_fwd[
     ctx.enqueue_copy(dv, hv.unsafe_ptr())
     ctx.enqueue_memset(do_, Scalar[dt](0))
     ctx.enqueue_memset(dl, Float32(0))
+    ctx.enqueue_memset(dhm, Float32(0))
     ctx.synchronize()
     var scale = Float32(1.0) / sqrt(Float32(HD))
     _launch_flash_fwd_hal[dt, BR, BC, HD](
-        _mk(do_), _ik(dq), _ik(dk), _ik(dv), _mk(dl), BH, T, scale, ctx
+        _mk(do_),
+        _ik(dq),
+        _ik(dk),
+        _ik(dv),
+        _mk(dl),
+        BH,
+        T,
+        scale,
+        ctx,
+        head_max=Optional[MutKernelPtr[DType.float32]](
+            rebind[MutKernelPtr[DType.float32]](
+                dhm.unsafe_ptr().as_unsafe_any_origin()
+            )
+        ),
+        num_heads=2,
     )
     ctx.synchronize()
     ctx.enqueue_copy(ho, do_)
     ctx.enqueue_copy(hl, dl)
+    ctx.enqueue_copy(hhm, dhm)
     ctx.synchronize()
 
     var max_ref = Float64(0)
     var max_err = Float64(0)
     var max_lse_err = Float64(0)
+    var want_hm = List[Float64](length=2, fill=0)
     var s = List[Float64](length=T, fill=0)
     for bh in range(BH):
         var off = bh * T * HD
@@ -101,6 +126,8 @@ def _check_fwd[
                 if aw > max_ref:
                     max_ref = aw
             var lse = mx + log(l)
+            if mx > want_hm[bh % 2]:
+                want_hm[bh % 2] = mx
             var el = Float64(hl.unsafe_ptr()[unsafe_offset=bh * T + i]) - lse
             if el < 0:
                 el = -el
@@ -108,7 +135,14 @@ def _check_fwd[
                 max_lse_err = el
     assert_true(max_ref > 0.05, "reference trivially small")
     assert_true(max_err <= rel_tol * max_ref, "flash fwd O mismatch")
-    assert_true(max_lse_err <= 2e-3 * 10, "flash fwd lse mismatch")
+    assert_true(max_lse_err <= 2e-2, "flash fwd lse mismatch")
+    for h in range(2):
+        var got_hm = Float64(hhm.unsafe_ptr()[unsafe_offset=h])
+        assert_true(want_hm[h] > 0.1, "head max reference trivial")
+        assert_true(
+            abs(got_hm - want_hm[h]) <= 1e-2 * want_hm[h],
+            "flash fwd head_max mismatch",
+        )
 
 
 comptime TOL_F32 = 6e-3  # TF32 inputs, fp32 output
@@ -116,27 +150,47 @@ comptime TOL_BF16 = 2.5e-2  # bf16 P and bf16 output rounding
 
 
 def test_fwd_bf16_ragged() raises:
-    _check_fwd[DType.bfloat16, 64, 64](shared_gpu_ctx(), 3, 197, TOL_BF16)
+    _check_fwd[
+        DType.bfloat16,
+        _hal_flash_fwd_br[DType.bfloat16](),
+        _hal_flash_fwd_bc[DType.bfloat16](),
+    ](shared_gpu_ctx(), 3, 197, TOL_BF16)
 
 
 def test_fwd_bf16_small_t() raises:
-    _check_fwd[DType.bfloat16, 64, 64](shared_gpu_ctx(), 2, 37, TOL_BF16)
+    _check_fwd[
+        DType.bfloat16,
+        _hal_flash_fwd_br[DType.bfloat16](),
+        _hal_flash_fwd_bc[DType.bfloat16](),
+    ](shared_gpu_ctx(), 2, 37, TOL_BF16)
 
 
 def test_fwd_bf16_tile_multiple() raises:
-    _check_fwd[DType.bfloat16, 64, 64](shared_gpu_ctx(), 2, 128, TOL_BF16)
+    _check_fwd[
+        DType.bfloat16,
+        _hal_flash_fwd_br[DType.bfloat16](),
+        _hal_flash_fwd_bc[DType.bfloat16](),
+    ](shared_gpu_ctx(), 2, 128, TOL_BF16)
 
 
-def test_fwd_bf16_bc32() raises:
+def test_fwd_bf16_alt_tile() raises:
     _check_fwd[DType.bfloat16, 64, 32](shared_gpu_ctx(), 3, 197, TOL_BF16)
 
 
 def test_fwd_f32_ragged() raises:
-    _check_fwd[DType.float32, 32, 32](shared_gpu_ctx(), 3, 197, TOL_F32)
+    _check_fwd[
+        DType.float32,
+        _hal_flash_fwd_br[DType.float32](),
+        _hal_flash_fwd_bc[DType.float32](),
+    ](shared_gpu_ctx(), 3, 197, TOL_F32)
 
 
 def test_fwd_f32_small_t() raises:
-    _check_fwd[DType.float32, 32, 32](shared_gpu_ctx(), 2, 37, TOL_F32)
+    _check_fwd[
+        DType.float32,
+        _hal_flash_fwd_br[DType.float32](),
+        _hal_flash_fwd_bc[DType.float32](),
+    ](shared_gpu_ctx(), 2, 37, TOL_F32)
 
 
 def _check_bwd[
@@ -280,23 +334,31 @@ def _check_bwd[
 
 
 def test_bwd_bf16_ragged() raises:
-    _check_bwd[DType.bfloat16, 64, 32](shared_gpu_ctx(), 3, 197, TOL_BF16)
+    _check_bwd[DType.bfloat16, _hal_flash_bwd_br[DType.bfloat16](), 32](
+        shared_gpu_ctx(), 3, 197, TOL_BF16
+    )
 
 
 def test_bwd_bf16_small_t() raises:
-    _check_bwd[DType.bfloat16, 64, 32](shared_gpu_ctx(), 2, 37, TOL_BF16)
+    _check_bwd[DType.bfloat16, _hal_flash_bwd_br[DType.bfloat16](), 32](
+        shared_gpu_ctx(), 2, 37, TOL_BF16
+    )
 
 
-def test_bwd_bf16_bc32() raises:
+def test_bwd_bf16_alt_tile() raises:
     _check_bwd[DType.bfloat16, 32, 32](shared_gpu_ctx(), 3, 197, TOL_BF16)
 
 
 def test_bwd_f32_ragged() raises:
-    _check_bwd[DType.float32, 32, 32](shared_gpu_ctx(), 3, 197, TOL_F32)
+    _check_bwd[DType.float32, _hal_flash_bwd_br[DType.float32](), 32](
+        shared_gpu_ctx(), 3, 197, TOL_F32
+    )
 
 
 def test_bwd_f32_small_t() raises:
-    _check_bwd[DType.float32, 32, 32](shared_gpu_ctx(), 2, 37, TOL_F32)
+    _check_bwd[DType.float32, _hal_flash_bwd_br[DType.float32](), 32](
+        shared_gpu_ctx(), 2, 37, TOL_F32
+    )
 
 
 def main() raises:
