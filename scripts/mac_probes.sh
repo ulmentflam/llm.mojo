@@ -40,7 +40,7 @@ export LLMM_LOG=llm
 
 # name | source | extra mojo build flags
 PROBES=(
-  "pa_mma_apple|tests/mac/pa_mma_apple.mojo|"
+  "pa_mma_apple|tests/mac/pa_mma_apple.mojo|-I ."
   "pc_reduce|tests/mac/pc_reduce.mojo|"
   "pd_tileio|tests/mac/pd_tileio.mojo|"
   "pd_tileio_masked|tests/mac/pd_tileio_masked.mojo|"
