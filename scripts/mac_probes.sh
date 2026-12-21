@@ -119,7 +119,7 @@ run_probe() { # run_probe <name> <src> <flags>
   fi
   if [ "$CROSS" = 1 ]; then
     # shellcheck disable=SC2086
-    if run_timed "$BUILD_TIMEOUT" "$blog" "$PIXI" run -q mojo build --target-accelerator $CROSS_TARGET --emit asm $inc $flags -o "$LOGDIR/$name.s" "$src"; then
+    if run_timed "$BUILD_TIMEOUT" "$blog" $PIXI run -q mojo build --target-accelerator $CROSS_TARGET --emit asm $inc $flags -o "$LOGDIR/$name.s" "$src"; then
       record "$name" pass "cross_compile_only=$CROSS_TARGET (not run)" "$blog"
     else
       record "$name" fail "cross_compile_failed: $(tail -n 3 "$blog" | oneline)" "$blog"
@@ -127,13 +127,13 @@ run_probe() { # run_probe <name> <src> <flags>
     return
   fi
   # shellcheck disable=SC2086
-  run_timed "$BUILD_TIMEOUT" "$blog" "$PIXI" run -q mojo build $inc $flags -o "$bin" "$src"
+  run_timed "$BUILD_TIMEOUT" "$blog" $PIXI run -q mojo build $inc $flags -o "$bin" "$src"
   local brc=$? note=""
   if [ "$brc" -ne 0 ] && [[ "$flags" == *--target-accelerator* ]]; then
     # The explicit Metal 4 target may not be accepted for a host executable build:
     # retry with the default target and say so.
     cp "$blog" "$blog.first_try"
-    run_timed "$BUILD_TIMEOUT" "$blog" "$PIXI" run -q mojo build $inc ${flags/--target-accelerator $METAL4_TARGET/} -o "$bin" "$src"
+    run_timed "$BUILD_TIMEOUT" "$blog" $PIXI run -q mojo build $inc ${flags/--target-accelerator $METAL4_TARGET/} -o "$bin" "$src"
     brc=$?
     note="[retried_without_target_flag] "
   fi
