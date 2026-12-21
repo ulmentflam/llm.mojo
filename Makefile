@@ -13,7 +13,13 @@ export MOJO_PYTHON_LIBRARY
 TRAIN_MOJO_SRC := train_gpt2.mojo
 TRAIN_BIN := build/train_gpt2
 TRAIN_RUNNER := scripts/run_train_gpt2.sh
-MOJO_INCLUDES := -I .
+# macOS only: build for the Metal 4 deployment target of this chip
+# (apple-m<N>-metal4). Release/acquire atomics (hal CounterPipeline) are
+# rejected on plain metal:N, and relaxed atomics are wrong on Apple (Mac probe
+# runs 1-2, pb_pipe_own). Empty on Linux, so NVIDIA/CPU builds are unchanged.
+METAL4_CHIP := $(shell [ "$$(uname -s)" = Darwin ] && sysctl -n machdep.cpu.brand_string 2>/dev/null | sed -n 's/^Apple M\([0-9][0-9]*\).*/\1/p')
+MOJO_TARGET_FLAGS := $(if $(METAL4_CHIP), --target-accelerator apple-m$(METAL4_CHIP)-metal4,)
+MOJO_INCLUDES := -I .$(MOJO_TARGET_FLAGS)
 # Link libm explicitly: from-scratch weight init (llmm/rand.mojo) draws Gaussian
 # noise via sinf/cosf, which the backend fuses into sincosf — a libm symbol that
 # the AOT linker otherwise reports as "DSO missing from command line".
