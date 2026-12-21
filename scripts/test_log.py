@@ -155,7 +155,15 @@ def status_line(text: str) -> None:
 # TestSuite parsing
 # ----------------------------------------------------------------------------
 
-RESULT = re.compile(r"^\s+(PASS|FAIL|SKIP) \[\s*[\d.]+\s*\] (\S+)")
+# Mojo 1.2 printed "    PASS [ 0.001 ] test_x"; 1.3 prints "    pass [ 0.001 ] test_x".
+# Either all-upper or all-lower, never mixed. The summary ("Summary [ t ] N tests
+# run: P passed , F failed , S skipped", 1.2 also "Summary: N tests run: ...")
+# is cross-checked against the per-test lines below.
+RESULT = re.compile(r"^\s+(PASS|FAIL|SKIP|pass|fail|skip) \[\s*[\d.]+\s*\] (\S+)")
+SUMMARY = re.compile(
+    r"^Summary(?: \[\s*[\d.]+\s*\]|:) (\d+) tests run: "
+    r"(\d+) passed ?, (\d+) failed ?, (\d+) skipped"
+)
 # Files with their own main() (test_encoder_row_sparse) print "<test> PASSED".
 OWN_PASS = re.compile(r"^(test_\w+) PASSED$")
 GATED = re.compile(r"^SKIP (\S+?)(?:::(\S+))?: (.*)$")
@@ -240,9 +248,13 @@ def run_file(path: str, cmd: list[str]) -> int:
     outcomes: dict[str, str] = {}
     gated: dict[str, str] = {}  # test -> reason
     file_skip = None
+    summary_counts = None  # (run, passed, failed, skipped) from TestSuite's own line
     for text in raw:
+        if m := SUMMARY.match(text):
+            summary_counts = tuple(int(g) for g in m.groups())
+            continue
         if m := RESULT.match(text):
-            outcomes[m[2]] = m[1]
+            outcomes[m[2]] = m[1].upper()
         elif m := OWN_PASS.match(text.rstrip("\n")):
             outcomes[m[1]] = "PASS"
         elif m := GATED.match(text.rstrip("\n")):
@@ -267,13 +279,29 @@ def run_file(path: str, cmd: list[str]) -> int:
     passed = len(statuses) - failed - skipped
     secs = round(elapsed)
 
-    if rc != 0 or failed:
+    # TestSuite's own tally must agree with the per-test lines we parsed (a
+    # format change that hides lines would otherwise read as "0 passed").
+    # Own-main() files print no Summary, and gated early returns count as
+    # passed there, so compare the suite's run/failed/skipped, not passed.
+    mismatch = None
+    if summary_counts is not None:
+        run, _, s_failed, s_skipped = summary_counts
+        n_suite_skip = sum(o == "SKIP" for o in outcomes.values())
+        if (run, s_failed, s_skipped) != (len(outcomes), failed, n_suite_skip):
+            mismatch = (
+                f"summary says {run} run/{s_failed} failed/{s_skipped} skipped, "
+                f"parsed {len(outcomes)}/{failed}/{n_suite_skip}"
+            )
+
+    if rc != 0 or failed or mismatch:
         why = (
             "timed out"
             if rc == 124
             else f"{failed} of {len(outcomes)} failed"
             if failed
             else f"exit {rc}"
+            if rc != 0
+            else f"unparsed TestSuite output: {mismatch}"
         )
         emit(
             "test",
@@ -336,7 +364,7 @@ def run_file(path: str, cmd: list[str]) -> int:
         emit_raw(raw)
 
     record(passed, skipped, failed, status)
-    return rc
+    return rc if rc != 0 or status != "fail" else 1
 
 
 def summary(tally: str) -> int:
