@@ -11,6 +11,7 @@ from extensibility.managed_tensor_slice import (
 
 from llmm.head_layout import (
     head_layout_flat_at_head_dim_zero,
+    is_placeholder_ptr,
     null_immut_ptr,
     null_mut_ptr,
     token_layout_plane0_flat_at_head_dim_zero,
@@ -55,13 +56,13 @@ def _split_planes[
     channels: Int,
 ) -> None:
     comptime if backward:
-        if num_splits >= 1 and Int(plane0) != 0:
+        if num_splits >= 1 and not is_placeholder_ptr(plane0):
             (qkv_ptr.unsafe_offset(token_layout_src_flat_index)).unsafe_store(
                 (plane0.unsafe_offset(head_layout_dst_flat_index)).unsafe_load[
                     width=width
                 ]()
             )
-        if num_splits >= 2 and Int(plane1) != 0:
+        if num_splits >= 2 and not is_placeholder_ptr(plane1):
             (
                 qkv_ptr.unsafe_offset(
                     token_layout_src_flat_index
@@ -71,7 +72,7 @@ def _split_planes[
                     width=width
                 ]()
             )
-        if num_splits >= 3 and Int(plane2) != 0:
+        if num_splits >= 3 and not is_placeholder_ptr(plane2):
             (
                 (
                     qkv_ptr.unsafe_offset(token_layout_src_flat_index)
@@ -81,7 +82,7 @@ def _split_planes[
                     width=width
                 ]()
             )
-        if num_splits >= 4 and Int(plane3) != 0:
+        if num_splits >= 4 and not is_placeholder_ptr(plane3):
             (
                 (
                     qkv_ptr.unsafe_offset(token_layout_src_flat_index)
@@ -93,13 +94,13 @@ def _split_planes[
             )
     else:
         var src_immut = rebind[ImmutKernelPtr[dtype]](qkv_ptr)
-        if num_splits >= 1 and Int(dst0) != 0:
+        if num_splits >= 1 and not is_placeholder_ptr(dst0):
             (dst0.unsafe_offset(head_layout_dst_flat_index)).unsafe_store(
                 (
                     src_immut.unsafe_offset(token_layout_src_flat_index)
                 ).unsafe_load[width=width]()
             )
-        if num_splits >= 2 and Int(dst1) != 0:
+        if num_splits >= 2 and not is_placeholder_ptr(dst1):
             (dst1.unsafe_offset(head_layout_dst_flat_index)).unsafe_store(
                 (
                     src_immut.unsafe_offset(
@@ -107,7 +108,7 @@ def _split_planes[
                     ).unsafe_offset(channels)
                 ).unsafe_load[width=width]()
             )
-        if num_splits >= 3 and Int(dst2) != 0:
+        if num_splits >= 3 and not is_placeholder_ptr(dst2):
             (dst2.unsafe_offset(head_layout_dst_flat_index)).unsafe_store(
                 (
                     (
@@ -115,7 +116,7 @@ def _split_planes[
                     ).unsafe_offset(2 * channels)
                 ).unsafe_load[width=width]()
             )
-        if num_splits >= 4 and Int(dst3) != 0:
+        if num_splits >= 4 and not is_placeholder_ptr(dst3):
             (dst3.unsafe_offset(head_layout_dst_flat_index)).unsafe_store(
                 (
                     (

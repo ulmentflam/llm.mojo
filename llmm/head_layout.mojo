@@ -97,11 +97,13 @@ def token_layout_plane0_flat_from_head_layout_flat(
 
 # Placeholder pointers for operands a comptime variant never touches (the
 # unused `split` sources/destinations for a given `num_splits`, `qkv_ptr` /
-# `rot_table` when qk_norm/rotary are off). Nothing dereferences them or tests
-# them for null. Mojo 1.3 made `Pointer` non-nullable (`unsafe_from_address=0`
-# aborts, and at compile time that abort fails the build), so these are
-# `unsafe_dangling()` rather than address 0. If a caller ever needs to *test*
-# for absence, it must take `Optional[...Ptr]` instead.
+# `rot_table` when qk_norm/rotary are off). Mojo 1.3 made `Pointer`
+# non-nullable (`unsafe_from_address=0` aborts, and at compile time that abort
+# fails the build), so these are `unsafe_dangling()` rather than address 0.
+# `unsafe_dangling()` is a fixed per-dtype address, not 0, so an `Int(p) == 0`
+# test no longer detects them: `split.mojo` skips a plane iff
+# `is_placeholder_ptr(p)` (exact comparison against these helpers' value).
+# Everything else never dereferences or tests them.
 @always_inline
 def null_mut_ptr[dtype: DType]() -> MutKernelPtr[dtype]:
     return MutKernelPtr[dtype].unsafe_dangling()
@@ -112,6 +114,16 @@ def null_immut_ptr[
     dtype: DType,
 ]() -> ImmutKernelPtr[dtype]:
     return ImmutKernelPtr[dtype].unsafe_dangling()
+
+
+@always_inline
+def is_placeholder_ptr[dtype: DType](p: MutKernelPtr[dtype]) -> Bool:
+    return Int(p) == Int(null_mut_ptr[dtype]())
+
+
+@always_inline
+def is_placeholder_ptr[dtype: DType](p: ImmutKernelPtr[dtype]) -> Bool:
+    return Int(p) == Int(null_immut_ptr[dtype]())
 
 
 @always_inline

@@ -1549,6 +1549,18 @@ def _launch_matmul_gelu_backward_scaling_gpu[
     )
 
 
+def _assert_ctx_matches_target[target: StaticString](ctx: DeviceContext):
+    """Compile-time guard: `linalg.matmul` infers its device from the ctx TYPE
+    while our kernels branch on the `target` string, so a mismatched pair
+    ("cpu" with a GPU-typed ctx, or the reverse) would silently split work
+    across devices. Fails the build instead."""
+    comptime assert is_cpu[target]() == type_of(ctx).target.is_cpu(), (
+        "target string and DeviceContext type disagree: use"
+        ' DeviceContext[CPU_CTX_TARGET] (llmm.vendor) with target="cpu" and a'
+        " GPU context otherwise"
+    )
+
+
 def matmul_fwd[
     dtype: DType,
     target: StaticString,
@@ -1566,6 +1578,7 @@ def matmul_fwd[
     output_channels: Int64,
     ctx: DeviceContext,
 ) raises -> None:
+    _assert_ctx_matches_target[target](ctx)
     var rows = Int(batch_size * seq_len)  # M in matmul
     var in_channels = Int(channels)  # K in matmul
     var out_channels = Int(output_channels)  # N in matmul
@@ -2818,6 +2831,7 @@ def matmul_d_input_bwd[
     output_channels: Int64,
     ctx: DeviceContext,
 ) raises -> None:
+    _assert_ctx_matches_target[target](ctx)
     """Computes d_input = d_output @ weight. Overwrites d_input: llm.c overwrites
     activation grads; only weight/bias grads accumulate across micro-steps.
 
@@ -3247,6 +3261,7 @@ def matmul_d_weight_bwd[
     output_channels: Int64,  # OC
     ctx: DeviceContext,
 ) raises -> None:
+    _assert_ctx_matches_target[target](ctx)
     """Computes d_weight = d_output^T @ input. linalg.matmul rejects transpose_a (#6626), so
     GPU goes through the vendor BLAS (transposed A is native and beta folds
     in accumulation) and CPU materializes d_output^T once into scratch
