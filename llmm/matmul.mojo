@@ -1,5 +1,5 @@
 from extensibility import register
-from std.memory import stack_allocation
+from std.memory import OpaquePointer, stack_allocation
 from std.math import ceildiv
 from layout import TileTensor
 from layout.coord import Coord
@@ -92,7 +92,7 @@ def _fp8_gemm_lock() -> Pointer[Atomic[Int32], MutUntrackedOrigin]:
     var p = heap_alloc[Scalar[DType.int32]](1)
     p[unsafe_offset=0] = 0
     external_call["KGEN_CompilerRT_InsertGlobal", NoneType](
-        StringSlice(name), p.unsafe_bitcast[NoneType]()
+        StringSpan(name), p.unsafe_bitcast[NoneType]()
     )
     var winner = _get_global_or_null(name)
     if winner:

@@ -36,6 +36,6 @@ def shared_gpu_ctx() raises -> DeviceContext[]:
     var hp = heap_alloc[DeviceContext[]](1)
     hp.unsafe_write(ctx^)
     external_call["KGEN_CompilerRT_InsertGlobal", NoneType](
-        StringSlice(name), hp.unsafe_bitcast[NoneType]()
+        StringSpan(name), hp.unsafe_bitcast[NoneType]()
     )
     return hp[]
