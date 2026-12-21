@@ -1936,6 +1936,7 @@ def matmul_fwd_lowp[
     GPU-only (comptime-asserted): fp8 is never instantiated for the `cpu`
     target.
     """
+    _assert_ctx_matches_target[target](ctx)
     comptime assert is_gpu[target](), (
         "matmul_fwd_lowp is GPU-only; low-precision kernels must never be"
         " instantiated for the cpu target"
@@ -2114,6 +2115,7 @@ def matmul_fwd_fp4[
     GPU-only (comptime-asserted): fp4 is never instantiated for the `cpu`
     target.
     """
+    _assert_ctx_matches_target[target](ctx)
     comptime assert is_gpu[target](), (
         "matmul_fwd_fp4 is GPU-only; low-precision kernels must never be"
         " instantiated for the cpu target"
@@ -2633,6 +2635,7 @@ def matmul_bias_bwd[
     output_channels: Int64,
     ctx: DeviceContext,
 ) raises -> None:
+    _assert_ctx_matches_target[target](ctx)
     comptime if is_cpu[target]():
         comptime simd_width = simd_width_of[DType.float32]()
         matmul_bias_bwd_cpu[dtype, simd_width, accumulate](
@@ -3545,6 +3548,7 @@ def matmul_bwd[
     output_channels: Int64,
     ctx: DeviceContext,
 ) raises -> None:
+    _assert_ctx_matches_target[target](ctx)
     comptime if has_bias:
         matmul_bias_bwd[dtype, target, accumulate](
             d_bias_ptr,
@@ -3711,6 +3715,7 @@ def matmul_lm_head_fwd_tile[
     sum is reassociated, and at V_p=50304 the tiled and untiled results agree to
     1e-5 absolute; see tests/test_lm_head_vocab_tiling.mojo.)
     """
+    _assert_ctx_matches_target[target](ctx)
     comptime if is_gpu[target]() and HAS_CUBLAS:
         # Same col-major D[m=tile_oc, n=rows] / transA(weight) convention as
         # matmul_fwd's fused arm, with D's leading dimension widened from
@@ -3804,6 +3809,7 @@ def matmul_lm_head_bwd_tile[
     [rows, d_output_ld] dlogits matrix; `weight_ptr`/`d_weight_ptr` at the
     tile's first row of row-major wte / its gradient.
     """
+    _assert_ctx_matches_target[target](ctx)
     comptime if is_gpu[target]() and HAS_CUBLAS:
         # d_input[C, rows] = weight[C, tile_oc] * d_output[tile_oc, rows], all
         # col-major, k=tile_oc. Only the d_output operand is strided.
@@ -4005,6 +4011,7 @@ def matmul_d_input_bwd_lowp[
     `weight_ptr` is accepted only to satisfy `lowp_gemm_devscale`'s
     uniform signature under `quantize_a=False`.
     """
+    _assert_ctx_matches_target[target](ctx)
     comptime assert is_gpu[target](), (
         "matmul_d_input_bwd_lowp is GPU-only; low-precision kernels must"
         " never be instantiated for the cpu target"
@@ -4102,6 +4109,7 @@ def matmul_d_weight_bwd_lowp[
     `input_ptr` is accepted only to satisfy `lowp_gemm_devscale`'s
     uniform signature under `quantize_a=False`.
     """
+    _assert_ctx_matches_target[target](ctx)
     comptime assert is_gpu[target](), (
         "matmul_d_weight_bwd_lowp is GPU-only; low-precision kernels must"
         " never be instantiated for the cpu target"
@@ -4218,6 +4226,7 @@ def matmul_bwd_lowp[
     the old two-separate-calls behavior (same `encode_fp8` per output
     element at the same scale) — purely a memory-traffic optimization.
     """
+    _assert_ctx_matches_target[target](ctx)
     comptime if has_bias:
         matmul_bias_bwd[dtype, target, accumulate](
             d_bias_ptr,
@@ -4505,6 +4514,7 @@ def matmul_d_input_bwd_fp4[
     """NVFP4 dgrad: `d_input = d_output @ weight` via `lowp_gemm_fp4`. See
     the module comment above for the orientation/rounding derivation.
     """
+    _assert_ctx_matches_target[target](ctx)
     comptime assert is_gpu[target](), (
         "matmul_d_input_bwd_fp4 is GPU-only; low-precision kernels must"
         " never be instantiated for the cpu target"
@@ -4589,6 +4599,7 @@ def matmul_d_weight_bwd_fp4[
     along the contraction dimension before quantization, `-D
     LLMM_FP4_NO_RHT=1` ablates back to the plain RNE/SR path).
     """
+    _assert_ctx_matches_target[target](ctx)
     comptime assert is_gpu[target](), (
         "matmul_d_weight_bwd_fp4 is GPU-only; low-precision kernels must"
         " never be instantiated for the cpu target"
@@ -4751,6 +4762,7 @@ def matmul_bwd_fp4[
     `matmul_bwd_lowp`, mirroring `matmul_fwd`/`matmul_fwd_lowp`/
     `matmul_fwd_fp4`'s three-way split.
     """
+    _assert_ctx_matches_target[target](ctx)
     comptime if has_bias:
         matmul_bias_bwd[dtype, target, accumulate](
             d_bias_ptr,

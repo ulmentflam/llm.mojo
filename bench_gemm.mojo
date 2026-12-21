@@ -83,10 +83,10 @@ def gemm_simd_kernel[
     var block_row = Int(block_idx.y) * BM
     var block_col = Int(block_idx.x) * BN
 
-    var a_sh = stack_allocation[in_dtype, address_space=AddressSpace.SHARED](
+    var a_sh = stack_allocation[in_dtype, address_space=AddressSpace.shared](
         row_major[BM, BK]()
     )
-    var b_sh = stack_allocation[in_dtype, address_space=AddressSpace.SHARED](
+    var b_sh = stack_allocation[in_dtype, address_space=AddressSpace.shared](
         row_major[BK, BN]()
     )
 
@@ -101,9 +101,9 @@ def gemm_simd_kernel[
             var j = e % BK
             var gr = block_row + i
             var gk = k0 + j
-            a_sh.ptr[unsafe_offset=e] = a_ptr[unsafe_offset=gr * K + gk] if (
-                gr < M and gk < K
-            ) else Scalar[in_dtype](0)
+            a_sh.unsafe_ptr()[unsafe_offset=e] = a_ptr[
+                unsafe_offset=gr * K + gk
+            ] if (gr < M and gk < K) else Scalar[in_dtype](0)
             e += NTHREADS
         e = t
         while e < BK * BN:
@@ -113,11 +113,11 @@ def gemm_simd_kernel[
             var gk = k0 + kj
 
             comptime if transpose_b:
-                b_sh.ptr[unsafe_offset=e] = b_ptr[
+                b_sh.unsafe_ptr()[unsafe_offset=e] = b_ptr[
                     unsafe_offset=gn * K + gk
                 ] if (gn < N and gk < K) else Scalar[in_dtype](0)
             else:
-                b_sh.ptr[unsafe_offset=e] = b_ptr[
+                b_sh.unsafe_ptr()[unsafe_offset=e] = b_ptr[
                     unsafe_offset=gk * N + gn
                 ] if (gn < N and gk < K) else Scalar[in_dtype](0)
             e += NTHREADS
@@ -127,11 +127,11 @@ def gemm_simd_kernel[
             var a_frag = Array[Float32, TM](uninitialized=True)
             var b_frag = Array[Float32, TN](uninitialized=True)
             comptime for i in range(TM):
-                a_frag[i] = a_sh.ptr[
+                a_frag[i] = a_sh.unsafe_ptr()[
                     unsafe_offset=(ty * TM + i) * BK + kk
                 ].cast[DType.float32]()
             comptime for j in range(TN):
-                b_frag[j] = b_sh.ptr[
+                b_frag[j] = b_sh.unsafe_ptr()[
                     unsafe_offset=kk * BN + (tx * TN + j)
                 ].cast[DType.float32]()
             comptime for i in range(TM):
