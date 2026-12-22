@@ -18,6 +18,7 @@ from llmm.attention import (
     _hal_flash_bwd_br,
 )
 from llmm.memory import MutKernelPtr, ImmutKernelPtr
+from llmm.vendor import has_apple_gpu_accelerator, has_nvidia_gpu_accelerator
 from _gpu_test_common import shared_gpu_ctx
 
 
@@ -461,4 +462,13 @@ def test_bwd_f32_small_t() raises:
 
 
 def main() raises:
-    TestSuite.discover_tests[__functions_in_module()]().run()
+    # The hal flash kernels comptime-assert NVIDIA or Apple (_flash_smem_bytes_ok),
+    # so on any other host they do not build: comptime-gate discovery so that
+    # compiles to a skip (test_log.py reports the file as skipped).
+    comptime if has_nvidia_gpu_accelerator() or has_apple_gpu_accelerator():
+        TestSuite.discover_tests[__functions_in_module()]().run()
+    else:
+        print(
+            "SKIP tests/test_attention_flash.mojo: hal flash kernels need an"
+            " NVIDIA or Apple GPU"
+        )

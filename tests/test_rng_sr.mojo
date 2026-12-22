@@ -50,7 +50,7 @@ from llmm.rng_device import (
     sr_cast_bf16,
 )
 from _rng_sr_gpu_kernels import rng_u32_kernel, sr_cast_kernel
-from _gpu_test_common import shared_gpu_ctx
+from _gpu_test_common import HAS_TEST_GPU, shared_gpu_ctx
 
 
 # ===----------------------------------------------------------------------=== #
@@ -345,7 +345,7 @@ def test_sr_cast_bf16_unbiased() raises:
 # ===----------------------------------------------------------------------=== #
 
 
-def test_rng_u32_device_matches_host() raises:
+def _gpu_body_rng_u32_device_matches_host[on: Bool]() raises:
     if not has_gpu_accelerator():
         print(
             "SKIP tests/test_rng_sr.mojo::test_rng_u32_device_matches_host:"
@@ -383,7 +383,19 @@ def test_rng_u32_device_matches_host() raises:
     assert_equal(mismatches, 0)
 
 
-def test_sr_cast_device_matches_host_and_is_deterministic() raises:
+def test_rng_u32_device_matches_host() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_rng_u32_device_matches_host[True]()
+    else:
+        print(
+            "SKIP tests/test_rng_sr.mojo::test_rng_u32_device_matches_host:"
+            " needs an NVIDIA or Apple GPU"
+        )
+
+
+def _gpu_body_sr_cast_device_matches_host_and_is_deterministic[
+    on: Bool
+]() raises:
     if not has_gpu_accelerator():
         print(
             "SKIP tests/test_rng_sr.mojo::test_sr_cast_device_matches_host_and_is_deterministic:"
@@ -464,6 +476,16 @@ def test_sr_cast_device_matches_host_and_is_deterministic() raises:
 # ===----------------------------------------------------------------------=== #
 # Entry point
 # ===----------------------------------------------------------------------=== #
+
+
+def test_sr_cast_device_matches_host_and_is_deterministic() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_sr_cast_device_matches_host_and_is_deterministic[True]()
+    else:
+        print(
+            "SKIP tests/test_rng_sr.mojo::test_sr_cast_device_matches_host_and_is_deterministic:"
+            " needs an NVIDIA or Apple GPU"
+        )
 
 
 def main() raises:

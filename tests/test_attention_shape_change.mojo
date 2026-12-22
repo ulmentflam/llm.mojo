@@ -29,7 +29,7 @@ from llmm.vendor import (
 )
 from llmm.memory import MutKernelPtr, ImmutKernelPtr
 from llmm.attention import attention_fwd, KVCache, KVCachePtr
-from _gpu_test_common import shared_gpu_ctx
+from _gpu_test_common import HAS_TEST_GPU, shared_gpu_ctx
 
 comptime NH = 12
 comptime HD = 64
@@ -246,4 +246,12 @@ def test_scratch_bf16() raises:
 
 
 def main() raises:
-    TestSuite.discover_tests[__functions_in_module()]().run()
+    # Every test launches a GPU kernel: comptime-gate discovery so a host with
+    # no NVIDIA/Apple accelerator builds, and reports the file as skipped.
+    comptime if HAS_TEST_GPU:
+        TestSuite.discover_tests[__functions_in_module()]().run()
+    else:
+        print(
+            "SKIP tests/test_attention_shape_change.mojo: needs an NVIDIA or"
+            " Apple GPU"
+        )

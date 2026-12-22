@@ -24,6 +24,7 @@ from linalg.matmul.vendor.blas import _get_global_handle
 from llmm.cublas_ext import cublasGemmStridedBatchedEx
 from llmm.matmul import _matmul_cublaslt
 from llmm.memory import MutKernelPtr, ImmutKernelPtr
+from llmm.vendor import has_nvidia_gpu_accelerator
 from _gpu_test_common import shared_gpu_ctx
 
 comptime DT = DType.float32
@@ -157,4 +158,11 @@ def test_cublaslt_strided_batch_layout() raises:
 
 
 def main() raises:
-    TestSuite.discover_tests[__functions_in_module()]().run()
+    # Both tests call cuBLAS/cuBLASLt bindings: NVIDIA only. Comptime-gate
+    # discovery so Metal and CPU-only hosts report a skipped file.
+    comptime if has_nvidia_gpu_accelerator():
+        TestSuite.discover_tests[__functions_in_module()]().run()
+    else:
+        print(
+            "SKIP tests/test_cublas_strided_batched.mojo: cuBLAS is NVIDIA-only"
+        )

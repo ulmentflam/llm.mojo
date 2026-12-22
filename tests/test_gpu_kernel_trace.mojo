@@ -15,6 +15,7 @@ from std.testing import assert_equal, assert_true, TestSuite
 from max.gpu.host import DeviceContext
 
 from llmm.memory import MutKernelPtr
+from llmm.vendor import has_apple_gpu_accelerator, has_nvidia_gpu_accelerator
 from llmm.profiler import GPU_TRACE_ON, GpuKernelTrace, TraceProfiler
 from tests._gpu_test_common import shared_gpu_ctx
 from tests._gpu_trace_kernels import _kernel
@@ -68,4 +69,15 @@ def test_traced_kernel_result_and_events() raises:
 
 
 def main() raises:
-    TestSuite.discover_tests[__functions_in_module()]().run()
+    # Needs a GPU. With -D LLMM_TRACE_GPU the test expects per-block events from
+    # globaltimer, which Metal cannot supply (it records zero timestamps), so
+    # Apple runs only the tracing-off build.
+    comptime if has_nvidia_gpu_accelerator() or (
+        has_apple_gpu_accelerator() and not GPU_TRACE_ON
+    ):
+        TestSuite.discover_tests[__functions_in_module()]().run()
+    else:
+        print(
+            "SKIP tests/test_gpu_kernel_trace.mojo: needs an NVIDIA GPU (or"
+            " Apple with tracing off; Metal records zero timestamps)"
+        )

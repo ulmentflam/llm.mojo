@@ -38,7 +38,7 @@ from llmm.matmul import _rht_transpose_tiled_kernel
 from llmm.memory import MutKernelPtr, ImmutKernelPtr
 from llmm.vendor import has_nvidia_gpu_accelerator
 
-from _gpu_test_common import shared_gpu_ctx
+from _gpu_test_common import HAS_TEST_GPU, shared_gpu_ctx
 
 comptime GUARD = 4096
 comptime SENT8 = UInt8(0xFF)  # not an e4m3fn byte the encoder emits (NaN)
@@ -262,4 +262,11 @@ def test_rht_transpose_edge_masks() raises:
 
 
 def main() raises:
-    TestSuite.discover_tests[__functions_in_module()]().run()
+    # Every test launches a GPU kernel: comptime-gate discovery so a host with
+    # no NVIDIA/Apple accelerator builds, and reports the file as skipped.
+    comptime if HAS_TEST_GPU:
+        TestSuite.discover_tests[__functions_in_module()]().run()
+    else:
+        print(
+            "SKIP tests/test_lowp_edge_masks.mojo: needs an NVIDIA or Apple GPU"
+        )

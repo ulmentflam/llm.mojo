@@ -25,6 +25,15 @@
 from std.ffi import _get_global_or_null, external_call
 from max.gpu.host import DeviceContext
 from llmm.memory import heap_alloc
+from llmm.vendor import has_apple_gpu_accelerator, has_nvidia_gpu_accelerator
+
+# True when this build targets an accelerator the GPU tests can run on. GPU tests
+# gate on it with `comptime if`: a runtime early return is not enough on a host
+# with no accelerator, where the GPU launch code fails to BUILD (`mojo build`
+# rejects the kernel instantiation), so the test file would never get to run.
+comptime HAS_TEST_GPU = (
+    has_nvidia_gpu_accelerator() or has_apple_gpu_accelerator()
+)
 
 
 def shared_gpu_ctx() raises -> DeviceContext[]:

@@ -17,7 +17,7 @@ from llmm.memory import MutKernelPtr, ImmutKernelPtr
 from llmm.rand import MT19937
 
 from _lowp_test_common import pseudo_gaussian_fill
-from _gpu_test_common import shared_gpu_ctx
+from _gpu_test_common import HAS_TEST_GPU, shared_gpu_ctx
 from llmm.nvfp4_quant import (
     encode_e2m1,
     decode_e2m1,
@@ -336,7 +336,7 @@ def _quantize_roundtrip_case[
     return sqrt(sq_err / (sq_ref if sq_ref > 0.0 else 1.0))
 
 
-def test_quantize_1d_roundtrip_gaussian_gpu() raises:
+def _gpu_body_quantize_1d_roundtrip_gaussian_gpu[on: Bool]() raises:
     if not has_gpu_accelerator():
         print(
             "SKIP tests/test_nvfp4_quant.mojo::test_quantize_1d_roundtrip_gaussian_gpu:"
@@ -349,7 +349,17 @@ def test_quantize_1d_roundtrip_gaussian_gpu() raises:
     assert_true(rel_l2 < 0.20)
 
 
-def test_quantize_2d_roundtrip_gaussian_gpu() raises:
+def test_quantize_1d_roundtrip_gaussian_gpu() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_quantize_1d_roundtrip_gaussian_gpu[True]()
+    else:
+        print(
+            "SKIP tests/test_nvfp4_quant.mojo::test_quantize_1d_roundtrip_gaussian_gpu:"
+            " needs an NVIDIA or Apple GPU"
+        )
+
+
+def _gpu_body_quantize_2d_roundtrip_gaussian_gpu[on: Bool]() raises:
     if not has_gpu_accelerator():
         print(
             "SKIP tests/test_nvfp4_quant.mojo::test_quantize_2d_roundtrip_gaussian_gpu:"
@@ -361,6 +371,16 @@ def test_quantize_2d_roundtrip_gaussian_gpu() raises:
     )
     # Coarser granularity (256 elements/scale vs 16) -> looser bound.
     assert_true(rel_l2 < 0.35)
+
+
+def test_quantize_2d_roundtrip_gaussian_gpu() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_quantize_2d_roundtrip_gaussian_gpu[True]()
+    else:
+        print(
+            "SKIP tests/test_nvfp4_quant.mojo::test_quantize_2d_roundtrip_gaussian_gpu:"
+            " needs an NVIDIA or Apple GPU"
+        )
 
 
 def _transpose_matches_materialized_case[
@@ -507,7 +527,9 @@ def _transpose_matches_materialized_case[
         )
 
 
-def test_quantize_transpose_matches_materialized_transpose_gpu() raises:
+def _gpu_body_quantize_transpose_matches_materialized_transpose_gpu[
+    on: Bool
+]() raises:
     # BLOCK_ROWS=1 (1D 1x16 blocks -- activations/gradients). See
     # `_transpose_matches_materialized_case`'s docstring for the check
     # itself.
@@ -520,7 +542,19 @@ def test_quantize_transpose_matches_materialized_transpose_gpu() raises:
     _transpose_matches_materialized_case[1](32, 48, UInt32(777))
 
 
-def test_quantize_transpose_matches_materialized_transpose_block16_gpu() raises:
+def test_quantize_transpose_matches_materialized_transpose_gpu() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_quantize_transpose_matches_materialized_transpose_gpu[True]()
+    else:
+        print(
+            "SKIP tests/test_nvfp4_quant.mojo::test_quantize_transpose_matches_materialized_transpose_gpu:"
+            " needs an NVIDIA or Apple GPU"
+        )
+
+
+def _gpu_body_quantize_transpose_matches_materialized_transpose_block16_gpu[
+    on: Bool
+]() raises:
     # BLOCK_ROWS=16 (2D 16x16 blocks -- weights), the granularity production
     # actually uses for every fp4 backward: `matmul_d_input_bwd_fp4`
     # (llmm/matmul.mojo) calls `nvfp4_quantize_transpose` with
@@ -564,7 +598,19 @@ def test_quantize_transpose_matches_materialized_transpose_block16_gpu() raises:
     _transpose_matches_materialized_case[16](32, 48, UInt32(778))
 
 
-def test_quantize_all_zero_tensor_gpu() raises:
+def test_quantize_transpose_matches_materialized_transpose_block16_gpu() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_quantize_transpose_matches_materialized_transpose_block16_gpu[
+            True
+        ]()
+    else:
+        print(
+            "SKIP tests/test_nvfp4_quant.mojo::test_quantize_transpose_matches_materialized_transpose_block16_gpu:"
+            " needs an NVIDIA or Apple GPU"
+        )
+
+
+def _gpu_body_quantize_all_zero_tensor_gpu[on: Bool]() raises:
     if not has_gpu_accelerator():
         print(
             "SKIP tests/test_nvfp4_quant.mojo::test_quantize_all_zero_tensor_gpu:"
@@ -624,7 +670,17 @@ def test_quantize_all_zero_tensor_gpu() raises:
         assert_equal(Int(unpack_e2m1x2_hi(byte)) & 0x7, 0)
 
 
-def test_quantize_large_outlier_no_overflow_gpu() raises:
+def test_quantize_all_zero_tensor_gpu() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_quantize_all_zero_tensor_gpu[True]()
+    else:
+        print(
+            "SKIP tests/test_nvfp4_quant.mojo::test_quantize_all_zero_tensor_gpu:"
+            " needs an NVIDIA or Apple GPU"
+        )
+
+
+def _gpu_body_quantize_large_outlier_no_overflow_gpu[on: Bool]() raises:
     if not has_gpu_accelerator():
         print(
             "SKIP tests/test_nvfp4_quant.mojo::test_quantize_large_outlier_no_overflow_gpu:"
@@ -698,6 +754,16 @@ def test_quantize_large_outlier_no_overflow_gpu() raises:
         var v = host_recon.unsafe_ptr()[unsafe_offset=i]
         assert_true(v == v)  # not NaN
         assert_true(v > -1.0e8 and v < 1.0e8)  # not +/-inf-ish
+
+
+def test_quantize_large_outlier_no_overflow_gpu() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_quantize_large_outlier_no_overflow_gpu[True]()
+    else:
+        print(
+            "SKIP tests/test_nvfp4_quant.mojo::test_quantize_large_outlier_no_overflow_gpu:"
+            " needs an NVIDIA or Apple GPU"
+        )
 
 
 def main() raises:

@@ -31,7 +31,7 @@ from llmm.vendor import CPU_CTX_TARGET
 from llmm.memory import MutMemPtr, as_mut_kernel, as_immut_kernel_from_mut
 from llmm.qk_norm import qk_rows_fwd, qk_rows_bwd
 from llmm.rotary import rotary_qk_rows, rotary_table_host
-from _gpu_test_common import shared_gpu_ctx
+from _gpu_test_common import HAS_TEST_GPU, shared_gpu_ctx
 
 comptime B = 2
 comptime T = 5
@@ -394,20 +394,60 @@ def test_bwd_cpu_rot_only() raises:
     _check_bwd_vs_ref["cpu", False]()
 
 
-def test_fwd_gpu_norm_rot() raises:
+def _gpu_body_fwd_gpu_norm_rot[on: Bool]() raises:
     _check_fwd_vs_ref["gpu", True]()
 
 
-def test_fwd_gpu_rot_only() raises:
+def test_fwd_gpu_norm_rot() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_fwd_gpu_norm_rot[True]()
+    else:
+        print(
+            "SKIP tests/test_qk_rotary_fused.mojo::test_fwd_gpu_norm_rot: needs"
+            " an NVIDIA or Apple GPU"
+        )
+
+
+def _gpu_body_fwd_gpu_rot_only[on: Bool]() raises:
     _check_fwd_vs_ref["gpu", False]()
 
 
-def test_bwd_gpu_norm_rot() raises:
+def test_fwd_gpu_rot_only() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_fwd_gpu_rot_only[True]()
+    else:
+        print(
+            "SKIP tests/test_qk_rotary_fused.mojo::test_fwd_gpu_rot_only: needs"
+            " an NVIDIA or Apple GPU"
+        )
+
+
+def _gpu_body_bwd_gpu_norm_rot[on: Bool]() raises:
     _check_bwd_vs_ref["gpu", True]()
 
 
-def test_bwd_gpu_rot_only() raises:
+def test_bwd_gpu_norm_rot() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_bwd_gpu_norm_rot[True]()
+    else:
+        print(
+            "SKIP tests/test_qk_rotary_fused.mojo::test_bwd_gpu_norm_rot: needs"
+            " an NVIDIA or Apple GPU"
+        )
+
+
+def _gpu_body_bwd_gpu_rot_only[on: Bool]() raises:
     _check_bwd_vs_ref["gpu", False]()
+
+
+def test_bwd_gpu_rot_only() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_bwd_gpu_rot_only[True]()
+    else:
+        print(
+            "SKIP tests/test_qk_rotary_fused.mojo::test_bwd_gpu_rot_only: needs"
+            " an NVIDIA or Apple GPU"
+        )
 
 
 def test_fused_equals_old_two_kernel_composition() raises:
@@ -432,7 +472,7 @@ def test_fused_equals_old_two_kernel_composition() raises:
     assert_true(_maxdiff(d_old, d_new) < 2e-5, "bwd: fused != old")
 
 
-def test_gpu_matches_cpu_all_combos() raises:
+def _gpu_body_gpu_matches_cpu_all_combos[on: Bool]() raises:
     var tbl = rotary_table_host(TMAX, HD)
     var qkv = _fill(NQKV, 41)
     var q = _split(qkv, 0)
@@ -447,6 +487,16 @@ def test_gpu_matches_cpu_all_combos() raises:
     var bg = _bwd["gpu", True, True](gq, gk, qkv, tbl)
     assert_true(_maxdiff(bc[0], bg[0]) < 1e-5, "gpu bwd dq != cpu")
     assert_true(_maxdiff(bc[1], bg[1]) < 1e-5, "gpu bwd dk != cpu")
+
+
+def test_gpu_matches_cpu_all_combos() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_gpu_matches_cpu_all_combos[True]()
+    else:
+        print(
+            "SKIP tests/test_qk_rotary_fused.mojo::test_gpu_matches_cpu_all_combos:"
+            " needs an NVIDIA or Apple GPU"
+        )
 
 
 def test_position_zero_and_identity_half_are_norm_only() raises:
@@ -479,7 +529,7 @@ def _round_bf16(x: List[Float32]) -> List[Float32]:
     return out^
 
 
-def test_bf16_gpu_vs_float64_model() raises:
+def _gpu_body_bf16_gpu_vs_float64_model[on: Bool]() raises:
     # The training build is bf16, every other case here is fp32. GPU only (a
     # bf16 "cpu" instantiation crashes AArch64 codegen). The model sees the same
     # bf16-rounded inputs the kernel reads; 0.03 is about two ulps of the
@@ -511,6 +561,16 @@ def test_bf16_gpu_vs_float64_model() raises:
         < 0.03,
         "bf16 fused backward dk != float64 model",
     )
+
+
+def test_bf16_gpu_vs_float64_model() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_bf16_gpu_vs_float64_model[True]()
+    else:
+        print(
+            "SKIP tests/test_qk_rotary_fused.mojo::test_bf16_gpu_vs_float64_model:"
+            " needs an NVIDIA or Apple GPU"
+        )
 
 
 def main() raises:
