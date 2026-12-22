@@ -12,13 +12,29 @@
 # _launch_headout4_transA instead), so it raises on transpose_a=True instead of
 # silently returning the non-transposed product. It is directly callable on a CPU
 # context, and the CPU test below pins that rejection.
+#
+# Routes. A default-flags Metal build (LEGACY_METAL_GEMM) never sends transpose_a
+# through `_attn_gemm_batched`: attention_bwd_gemm calls `_launch_headout4_transA`
+# for dK/dV. So on that route the transposed-A cases below run that kernel
+# (`_check` swaps it in; it takes dense [BH,T,T] x [BH,T,64] planes, so those cases
+# use no inter-batch padding). Under -D LLMM_HAL_ATTN_GEMM=1, and on NVIDIA, they
+# run the real `_attn_gemm_batched` route. The explicit `_attn_gemm_batched_hal`
+# cases are unaffected by the route.
+#
+# Gating: every case that launches a GPU kernel is comptime-gated on HAS_TEST_GPU
+# and prints `SKIP <file>::<test>` on a host with no NVIDIA/Apple accelerator
+# (test_log.py reports those as skipped); the CPU-context rejection test always
+# runs, and that file still builds there.
 # ===----------------------------------------------------------------------=== #
 
 from std.math import nan
+from std.sys import is_defined
 from std.testing import assert_true, assert_equal, TestSuite
 from max.gpu.host import DeviceContext, DeviceBuffer
 
 from llmm.attention import (
+    LEGACY_METAL_GEMM,
+    _launch_headout4_transA,
     _attn_gemm_batched,
     _attn_gemm_batched_hal,
     _attn_gemm_batched_metal,
@@ -27,7 +43,7 @@ from llmm.attention import (
 )
 from llmm.memory import MutKernelPtr, ImmutKernelPtr
 from llmm.vendor import CPU_CTX_TARGET, HAS_CUBLAS, USE_TF32
-from _gpu_test_common import shared_gpu_ctx
+from _gpu_test_common import HAS_TEST_GPU, shared_gpu_ctx
 
 
 comptime GUARD = 16384  # NaN guard elements around every device buffer
@@ -141,21 +157,32 @@ def _check[
             ta,
         )
     else:
-        _attn_gemm_batched[dt, dt, dt](
-            pa,
-            pb,
-            pc,
-            M,
-            N,
-            K,
-            a_stride,
-            b_stride,
-            c_stride,
-            tb,
-            BH,
-            ctx,
-            ta,
-        )
+        var routed = False
+        comptime if LEGACY_TA_KERNEL:
+            if ta:
+                # The real default Metal dK/dV route (see the module comment).
+                assert_true(
+                    not tb and pad == 0 and M == K,
+                    "transA kernel: dense [BH,T,T]^T . [BH,T,HD] only",
+                )
+                _launch_headout4_transA[dt](pa, pb, pc, BH, M, N, ctx)
+                routed = True
+        if not routed:
+            _attn_gemm_batched[dt, dt, dt](
+                pa,
+                pb,
+                pc,
+                M,
+                N,
+                K,
+                a_stride,
+                b_stride,
+                c_stride,
+                tb,
+                BH,
+                ctx,
+                ta,
+            )
     ctx.synchronize()
     ctx.enqueue_copy(hc, dc)
     ctx.synchronize()
@@ -223,62 +250,154 @@ comptime T_ODD = 37
 comptime HD = 64
 comptime TOL_F32 = 5e-3  # TF32 inputs (10-bit mantissa) on tensor cores
 comptime TOL_BF16 = 1.5e-2  # bf16 output rounding (8-bit mantissa)
+# True where _attn_gemm_batched rejects transpose_a (default Metal): the dK/dV
+# cases then run _launch_headout4_transA, which needs dense (unpadded) batches.
+# -D LLMM_TEST_TA_KERNEL=1 forces that route on any GPU (the kernel is portable),
+# which is how it is exercised without a Mac.
+comptime LEGACY_TA_KERNEL = LEGACY_METAL_GEMM or is_defined[
+    "LLMM_TEST_TA_KERNEL"
+]()
+# The legacy transA kernel accumulates in the operand dtype, so bf16 carries
+# bf16 rounding through the whole K sum (measured 2.3% of max|C| at K=128, vs
+# 0.35% for the fp32-accumulating routes): hence the looser bf16 bound there.
+comptime TOL_BF16_TA = 4e-2 if LEGACY_TA_KERNEL else TOL_BF16
+comptime TA_PAD = 0 if LEGACY_TA_KERNEL else 5
 
 
-def test_gpu_scoreout_f32() raises:
+def _gpu_body_gpu_scoreout_f32[on: Bool]() raises:
     # QK^T: M=N=T, K=hd, tb
     _check[DType.float32](
         shared_gpu_ctx(), T_ODD, T_ODD, HD, False, True, 3, 5, TOL_F32
     )
 
 
-def test_gpu_scoreout_bf16() raises:
+def test_gpu_scoreout_f32() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_gpu_scoreout_f32[True]()
+    else:
+        print(
+            "SKIP tests/test_attention_gemm.mojo::test_gpu_scoreout_f32: needs"
+            " an NVIDIA or Apple GPU"
+        )
+
+
+def _gpu_body_gpu_scoreout_bf16[on: Bool]() raises:
     _check[DType.bfloat16](
         shared_gpu_ctx(), T_ODD, T_ODD, HD, False, True, 3, 5, TOL_BF16
     )
 
 
-def test_gpu_headout_f32() raises:
+def test_gpu_scoreout_bf16() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_gpu_scoreout_bf16[True]()
+    else:
+        print(
+            "SKIP tests/test_attention_gemm.mojo::test_gpu_scoreout_bf16: needs"
+            " an NVIDIA or Apple GPU"
+        )
+
+
+def _gpu_body_gpu_headout_f32[on: Bool]() raises:
     # P.V / dS.K: M=T, N=hd, K=T
     _check[DType.float32](
         shared_gpu_ctx(), T_ODD, HD, T_ODD, False, False, 3, 5, TOL_F32
     )
 
 
-def test_gpu_headout_bf16() raises:
+def test_gpu_headout_f32() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_gpu_headout_f32[True]()
+    else:
+        print(
+            "SKIP tests/test_attention_gemm.mojo::test_gpu_headout_f32: needs"
+            " an NVIDIA or Apple GPU"
+        )
+
+
+def _gpu_body_gpu_headout_bf16[on: Bool]() raises:
     _check[DType.bfloat16](
         shared_gpu_ctx(), T_ODD, HD, T_ODD, False, False, 3, 5, TOL_BF16
     )
 
 
-def test_gpu_kvgrad_transa_f32() raises:
+def test_gpu_headout_bf16() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_gpu_headout_bf16[True]()
+    else:
+        print(
+            "SKIP tests/test_attention_gemm.mojo::test_gpu_headout_bf16: needs"
+            " an NVIDIA or Apple GPU"
+        )
+
+
+def _gpu_body_gpu_kvgrad_transa_f32[on: Bool]() raises:
     # dK = dS^T . Q, dV = P^T . dO: M=T, N=hd, K=T, ta
     _check[DType.float32](
-        shared_gpu_ctx(), T_ODD, HD, T_ODD, True, False, 3, 5, TOL_F32
+        shared_gpu_ctx(), T_ODD, HD, T_ODD, True, False, 3, TA_PAD, TOL_F32
+    )
+
+
+def test_gpu_kvgrad_transa_f32() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_gpu_kvgrad_transa_f32[True]()
+    else:
+        print(
+            "SKIP tests/test_attention_gemm.mojo::test_gpu_kvgrad_transa_f32:"
+            " needs an NVIDIA or Apple GPU"
+        )
+
+
+def _gpu_body_gpu_kvgrad_transa_bf16[on: Bool]() raises:
+    _check[DType.bfloat16](
+        shared_gpu_ctx(), T_ODD, HD, T_ODD, True, False, 3, TA_PAD, TOL_BF16_TA
     )
 
 
 def test_gpu_kvgrad_transa_bf16() raises:
-    _check[DType.bfloat16](
-        shared_gpu_ctx(), T_ODD, HD, T_ODD, True, False, 3, 5, TOL_BF16
-    )
+    comptime if HAS_TEST_GPU:
+        _gpu_body_gpu_kvgrad_transa_bf16[True]()
+    else:
+        print(
+            "SKIP tests/test_attention_gemm.mojo::test_gpu_kvgrad_transa_bf16:"
+            " needs an NVIDIA or Apple GPU"
+        )
 
 
-def test_gpu_aligned_t128_all_f32() raises:
+def _gpu_body_gpu_aligned_t128_all_f32[on: Bool]() raises:
     var c = shared_gpu_ctx()
     _check[DType.float32](c, 128, 128, HD, False, True, 2, 0, TOL_F32)
     _check[DType.float32](c, 128, HD, 128, False, False, 2, 0, TOL_F32)
     _check[DType.float32](c, 128, HD, 128, True, False, 2, 0, TOL_F32)
 
 
-def test_gpu_aligned_t128_all_bf16() raises:
+def test_gpu_aligned_t128_all_f32() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_gpu_aligned_t128_all_f32[True]()
+    else:
+        print(
+            "SKIP tests/test_attention_gemm.mojo::test_gpu_aligned_t128_all_f32:"
+            " needs an NVIDIA or Apple GPU"
+        )
+
+
+def _gpu_body_gpu_aligned_t128_all_bf16[on: Bool]() raises:
     var c = shared_gpu_ctx()
     _check[DType.bfloat16](c, 128, 128, HD, False, True, 2, 0, TOL_BF16)
     _check[DType.bfloat16](c, 128, HD, 128, False, False, 2, 0, TOL_BF16)
-    _check[DType.bfloat16](c, 128, HD, 128, True, False, 2, 0, TOL_BF16)
+    _check[DType.bfloat16](c, 128, HD, 128, True, False, 2, 0, TOL_BF16_TA)
 
 
-def test_gpu_wrappers_match_primitive_f32() raises:
+def test_gpu_aligned_t128_all_bf16() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_gpu_aligned_t128_all_bf16[True]()
+    else:
+        print(
+            "SKIP tests/test_attention_gemm.mojo::test_gpu_aligned_t128_all_bf16:"
+            " needs an NVIDIA or Apple GPU"
+        )
+
+
+def _gpu_body_gpu_wrappers_match_primitive_f32[on: Bool]() raises:
     # The three `_attention_bmm_*` wrappers (the call sites in attention_fwd /
     # attention_bwd_gemm) must equal the primitive at the same shapes.
     var ctx = shared_gpu_ctx()
@@ -373,7 +492,17 @@ def test_gpu_wrappers_match_primitive_f32() raises:
 # linalg.matmul call hangs on this toolchain, so that is not usable).
 
 
-def test_metal_fn_ta_false_f32() raises:
+def test_gpu_wrappers_match_primitive_f32() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_gpu_wrappers_match_primitive_f32[True]()
+    else:
+        print(
+            "SKIP tests/test_attention_gemm.mojo::test_gpu_wrappers_match_primitive_f32:"
+            " needs an NVIDIA or Apple GPU"
+        )
+
+
+def _gpu_body_metal_fn_ta_false_f32[on: Bool]() raises:
     var ctx = shared_gpu_ctx()
     _check[DType.float32, True](
         ctx, T_ODD, HD, T_ODD, False, False, 2, 3, TOL_F32
@@ -383,7 +512,17 @@ def test_metal_fn_ta_false_f32() raises:
     )
 
 
-def test_hal_k_tails() raises:
+def test_metal_fn_ta_false_f32() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_metal_fn_ta_false_f32[True]()
+    else:
+        print(
+            "SKIP tests/test_attention_gemm.mojo::test_metal_fn_ta_false_f32:"
+            " needs an NVIDIA or Apple GPU"
+        )
+
+
+def _gpu_body_hal_k_tails[on: Bool]() raises:
     # ragged K (not a multiple of any BK): bf16 transpose_b (K2), plain, and
     # transpose_a with m a tile multiple (the cp.async TN fast path with a K tail)
     var c = shared_gpu_ctx()
@@ -402,7 +541,17 @@ def test_hal_k_tails() raises:
         )
 
 
-def test_hal_all_shapes_f32() raises:
+def test_hal_k_tails() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_hal_k_tails[True]()
+    else:
+        print(
+            "SKIP tests/test_attention_gemm.mojo::test_hal_k_tails: needs an"
+            " NVIDIA or Apple GPU"
+        )
+
+
+def _gpu_body_hal_all_shapes_f32[on: Bool]() raises:
     var c = shared_gpu_ctx()
     # ragged (T=37), padded strides, then aligned T=128; all transpose combos
     comptime for st in range(1, 4):
@@ -429,7 +578,17 @@ def test_hal_all_shapes_f32() raises:
         )
 
 
-def test_hal_all_shapes_bf16() raises:
+def test_hal_all_shapes_f32() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_hal_all_shapes_f32[True]()
+    else:
+        print(
+            "SKIP tests/test_attention_gemm.mojo::test_hal_all_shapes_f32:"
+            " needs an NVIDIA or Apple GPU"
+        )
+
+
+def _gpu_body_hal_all_shapes_bf16[on: Bool]() raises:
     var c = shared_gpu_ctx()
     comptime for st in range(1, 4):
         _check[DType.bfloat16, False, True, st](
@@ -455,7 +614,17 @@ def test_hal_all_shapes_bf16() raises:
         )
 
 
-def test_notf32_default_route_is_strict_fp32() raises:
+def test_hal_all_shapes_bf16() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_hal_all_shapes_bf16[True]()
+    else:
+        print(
+            "SKIP tests/test_attention_gemm.mojo::test_hal_all_shapes_bf16:"
+            " needs an NVIDIA or Apple GPU"
+        )
+
+
+def _gpu_body_notf32_default_route_is_strict_fp32[on: Bool]() raises:
     # LLMM_NO_TF32 means strict IEEE fp32 on NVIDIA. The default route
     # (_attn_gemm_batched, with or without -D LLMM_HAL_ATTN_GEMM=1) must honour
     # it: hal.gemm's fp32 is always TF32 (~1e-4 relative error on these inputs),
@@ -473,6 +642,16 @@ def test_notf32_default_route_is_strict_fp32() raises:
         )
         _check[DType.float32, False, False, 3, True](
             c, T_ODD, HD, T_ODD, True, False, 3, 5, 1e-5
+        )
+
+
+def test_notf32_default_route_is_strict_fp32() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_notf32_default_route_is_strict_fp32[True]()
+    else:
+        print(
+            "SKIP tests/test_attention_gemm.mojo::test_notf32_default_route_is_strict_fp32:"
+            " needs an NVIDIA or Apple GPU"
         )
 
 
