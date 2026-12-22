@@ -39,7 +39,8 @@ def download_file(url: str, output_path: str) -> None:
     """Download ``url`` to ``output_path``, failing loudly on any bad response.
 
     Raises on a non-2xx status (a 404 body is never saved as if it were data),
-    on an empty body, and on a short read when content-length is advertised.
+    on an empty body, and on a short read when content-length is advertised (compared in
+    encoded wire bytes, so gzip/deflate responses are not falsely rejected).
     Writes to ``output_path + ".part"`` and renames on success, so a failed or
     interrupted download never leaves a partial file that later runs would
     mistake for a finished one.
@@ -66,9 +67,13 @@ def download_file(url: str, output_path: str) -> None:
                 bar.update(size)
         if written == 0:
             raise RuntimeError(f"empty response downloading {url}")
-        if total and written != total:
+        # content-length counts the *encoded* bytes on the wire, while
+        # iter_content() yields decoded bytes (gzip/deflate), so compare
+        # against the bytes urllib3 read off the socket, not ``written``.
+        encoded = response.raw.tell()
+        if total and encoded != total:
             raise RuntimeError(
-                f"short download of {url}: got {written} of {total} bytes"
+                f"short download of {url}: got {encoded} of {total} bytes"
             )
         os.replace(tmp_path, output_path)
     except BaseException:

@@ -18,6 +18,8 @@ class _FakeResponse:
         self.status_code = status
         self._body = body
         self.headers = {"content-length": str(len(body))}
+        self.raw = mock.Mock()
+        self.raw.tell.return_value = len(body)
 
     def raise_for_status(self):
         if self.status_code >= 400:
@@ -56,6 +58,52 @@ def test_download_file_success_renames(tmp_path):
     ):
         utils.download_file("http://example/x", str(out))
     assert out.read_bytes() == b"abc"
+    assert not os.path.exists(str(out) + ".part")
+
+
+def test_download_file_gzip_encoded_content_length_is_compressed_size(tmp_path):
+    """Content-Length is the gzip size; iter_content yields the decoded body."""
+    import gzip
+    import http.server
+    import threading
+    from typing import Any
+
+    body = b"hello world " * 1000
+    gz = gzip.compress(body)
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(len(gz)))
+            self.end_headers()
+            self.wfile.write(gz)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        out = tmp_path / "x.bin"
+        utils.download_file(f"http://127.0.0.1:{server.server_port}/x", str(out))
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert len(gz) != len(body)
+    assert out.read_bytes() == body
+    assert not os.path.exists(str(out) + ".part")
+
+
+def test_download_file_refuses_truncated_identity_body(tmp_path):
+    out = tmp_path / "x.bin"
+    resp = _FakeResponse(200, b"abc")
+    resp.headers["content-length"] = "10"  # advertised 10, only 3 on the wire
+    with mock.patch.object(utils.requests, "get", return_value=resp):
+        with pytest.raises(RuntimeError, match="short download"):
+            utils.download_file("http://example/x", str(out))
+    assert not out.exists()
     assert not os.path.exists(str(out) + ".part")
 
 
