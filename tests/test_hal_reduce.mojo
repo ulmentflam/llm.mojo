@@ -218,7 +218,9 @@ def test_fast_exp_accuracy() raises:
         var x = Float32(i) * 0.1
         var e = fast_exp[1](SIMD[DType.float32, 1](x))[0]
         var r = exp(Float64(x))
-        worst = max(worst, abs(Float64(e) - r) / r)
+        var rel = abs(Float64(e) - r) / r
+        # max() ignores NaN; map it to a huge error so the bound rejects it
+        worst = max(worst, rel if rel == rel else Float64(1e30))
     assert_true(worst < 2e-6, String("worst rel err ", worst))
 
 
@@ -260,7 +262,9 @@ def _gpu_fast_exp[w: Int]() raises -> Tuple[Float64, Int]:
     var differs = 0
     for i in range(FE_N):
         var r = exp(Float64(x_h[i]))
-        worst = max(worst, abs(Float64(y_h[i]) - r) / r)
+        var rel = abs(Float64(y_h[i]) - r) / r
+        # max() ignores NaN; map it to a huge error so the bound rejects it
+        worst = max(worst, rel if rel == rel else Float64(1e30))
         if y_h[i] != exp(x_h[i]):
             differs += 1
     return (worst, differs)

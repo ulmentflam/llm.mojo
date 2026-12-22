@@ -158,7 +158,12 @@ def main() raises:
             abs(Float32(m) - s_cpu[2 * r]),
             abs(Float32(rstd) - s_cpu[2 * r + 1]) / Float32(rstd),
         )
-    var ok = max_gpu < 1e-4 and max_cpu < 1e-4
+    # max() ignores NaN, so scan the raw stats for NaN separately
+    var nan_seen = False
+    for i in range(2 * ROWS):
+        if s_h[i] != s_h[i] or s_cpu[i] != s_cpu[i]:
+            nan_seen = True
+    var ok = max_gpu < 1e-4 and max_cpu < 1e-4 and not nan_seen
     print(
         "probe=pc_reduce status="
         + ("pass" if ok else "fail")

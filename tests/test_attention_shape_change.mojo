@@ -158,6 +158,10 @@ def _run_sequence[dtype: DType](store_p: Bool, atol: Float64) raises:
                         ]()
                     )
                     var err = abs(got - _reference(T, h, t, d))
+                    # NaN fails every comparison: map it to a huge error so
+                    # the atol check below rejects it
+                    if err != err:
+                        err = Float64(1e30)
                     if err > max_err:
                         max_err = err
         print(

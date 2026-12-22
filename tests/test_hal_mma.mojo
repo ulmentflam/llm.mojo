@@ -161,10 +161,12 @@ def _run[dt: DType, bounded: Bool, tb: Bool, epi: Bool, gpu: Bool]() raises:
     var worst = Float32(0)
     for i in range(TM * TN):
         var e = abs(got[unsafe_offset=i] - want[unsafe_offset=i])
-        if e > worst:
-            worst = e
-        if e > 1e-4:
+        # NaN compares False against everything, so test the negation (a NaN
+        # output must count as a mismatch, not pass)
+        if not (e <= 1e-4):
             bad += 1
+        else:
+            worst = max(worst, e)
     a.unsafe_free()
     b.unsafe_free()
     got.unsafe_free()
