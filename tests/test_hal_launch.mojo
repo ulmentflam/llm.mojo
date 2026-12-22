@@ -4,7 +4,7 @@ from llmm.hal.launch import DeviceInfo, grid_elems, grid_rows, is_aligned
 from llmm.vendor import has_nvidia_gpu_accelerator, has_apple_gpu_accelerator
 from std.testing import assert_equal, assert_true, TestSuite
 
-from _gpu_test_common import shared_gpu_ctx
+from _gpu_test_common import HAS_TEST_GPU, shared_gpu_ctx
 
 
 def test_grid_rows_caps_at_overprovision() raises:
@@ -34,12 +34,22 @@ def test_cpu_device_info() raises:
     assert_equal(info.max_smem, 0)
 
 
-def test_gpu_device_info() raises:
+def _gpu_body_gpu_device_info[on: Bool]() raises:
     if has_nvidia_gpu_accelerator() or has_apple_gpu_accelerator():
         var info = DeviceInfo.get(shared_gpu_ctx())
         assert_true(info.num_sm >= 1, String("num_sm ", info.num_sm))
         assert_true(info.max_smem >= 32 * 1024)
         assert_equal(info.warp, 32)
+
+
+def test_gpu_device_info() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_gpu_device_info[True]()
+    else:
+        print(
+            "SKIP tests/test_hal_launch.mojo::test_gpu_device_info: needs an"
+            " NVIDIA or Apple GPU"
+        )
 
 
 def main() raises:

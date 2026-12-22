@@ -74,6 +74,7 @@
 # the shared-GPU flock like the rest of the GPU suites.
 # ===----------------------------------------------------------------------=== #
 
+from _gpu_test_common import HAS_TEST_GPU
 from std.math import sqrt
 from std.random import random_float64, seed
 from llmm.vendor import (
@@ -293,4 +294,12 @@ def test_dbias_774m_fc_width() raises:
 
 
 def main() raises:
-    TestSuite.discover_tests[__functions_in_module()]().run()
+    # Every test launches a GPU kernel: comptime-gate discovery so a host with
+    # no NVIDIA/Apple accelerator builds, and reports the file as skipped.
+    comptime if HAS_TEST_GPU:
+        TestSuite.discover_tests[__functions_in_module()]().run()
+    else:
+        print(
+            "SKIP tests/test_dbias_regression.mojo: needs an NVIDIA or"
+            " Apple GPU"
+        )

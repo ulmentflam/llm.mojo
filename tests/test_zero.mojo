@@ -1,3 +1,4 @@
+from _gpu_test_common import HAS_TEST_GPU
 from std.collections import Array
 
 from llmm.vendor import CPU_CTX_TARGET
@@ -199,7 +200,7 @@ def test_sharded_parameter_gather_cpu() raises:
         )
 
 
-def test_sharded_parameter_gather_gpu() raises:
+def _gpu_body_sharded_parameter_gather_gpu[on: Bool]() raises:
     if not has_nvidia_gpu_accelerator():
         return
     var ctx = DeviceContext()
@@ -250,6 +251,16 @@ def test_sharded_parameter_gather_gpu() raises:
 # ===----------------------------------------------------------------------=== #
 # Multi-rank CPU tests using sync_parallelize
 # ===----------------------------------------------------------------------=== #
+
+
+def test_sharded_parameter_gather_gpu() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_sharded_parameter_gather_gpu[True]()
+    else:
+        print(
+            "SKIP tests/test_zero.mojo::test_sharded_parameter_gather_gpu:"
+            " needs an NVIDIA or Apple GPU"
+        )
 
 
 def test_rank_failure_aborts_peers_instead_of_hanging() raises:
@@ -930,7 +941,7 @@ def test_multi_sharded_parameter_gather_cpu() raises:
 # no longer be mistaken for coverage: main() marks the test SKIPPED through
 # `TestSuite.skip`, so the summary line reports it as skipped instead of
 # passed, and this banner names the reason for anyone reading full output.
-def _gpu_multirank_available(need: Int) raises -> Bool:
+def _gpu_multirank_available[on: Bool](need: Int) raises -> Bool:
     if not has_nvidia_gpu_accelerator():
         print(
             "SKIP tests/test_zero.mojo::test_multi_gpu_collectives: no NVIDIA"
@@ -1189,7 +1200,7 @@ def _run_gpu_collectives[WORLD_SIZE: Int]() raises:
     cpu_coord_ptr.unsafe_free()
 
 
-def test_multi_gpu_collectives() raises:
+def _gpu_body_multi_gpu_collectives[on: Bool]() raises:
     """GPU collectives at N=3 -- the smallest world size that is not degenerate.
 
     Every staged-copy collective walks its peers as `(self.rank + step) %
@@ -1250,9 +1261,19 @@ def test_multi_gpu_collectives() raises:
     mistakes it for a flake or a slow box. `llmm/zero.mojo` was restored and
     verified byte-identical to HEAD afterwards.
     """
-    if not _gpu_multirank_available(3):
+    if not _gpu_multirank_available[True](3):
         return
     _run_gpu_collectives[3]()
+
+
+def test_multi_gpu_collectives() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_multi_gpu_collectives[True]()
+    else:
+        print(
+            "SKIP tests/test_zero.mojo::test_multi_gpu_collectives: needs an"
+            " NVIDIA or Apple GPU"
+        )
 
 
 def test_multi_cpu_allgather_ranges() raises:
@@ -1775,7 +1796,9 @@ def main() raises:
     # Probe BEFORE building the suite: `_gpu_multirank_available` can raise,
     # and a TestSuite must be consumed by `run()` on every path, so it must
     # not be live across a raising call.
-    var multirank_ok = _gpu_multirank_available(3)
+    var multirank_ok = False
+    comptime if HAS_TEST_GPU:
+        multirank_ok = _gpu_multirank_available[True](3)
 
     var suite = TestSuite.discover_tests[__functions_in_module()]()
 
