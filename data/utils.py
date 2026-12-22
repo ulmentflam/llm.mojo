@@ -3,6 +3,7 @@ Common utilities for data processing.
 """
 
 import functools
+import os
 from typing import Any, TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -35,22 +36,45 @@ def get_gpt2_encoding() -> "tiktoken.Encoding":
 
 
 def download_file(url: str, output_path: str) -> None:
-    """Helper to download a file from a URL to a local path."""
-    response = requests.get(url, stream=True)
-    total = int(response.headers.get("content-length", 0))
-    with (
-        open(output_path, "wb") as file,
-        tqdm(
-            desc=output_path,
-            total=total,
-            unit="B",
-            unit_scale=True,
-            unit_divisor=1024,
-        ) as bar,
-    ):
-        for data in response.iter_content(chunk_size=1024):
-            size = file.write(data)
-            bar.update(size)
+    """Download ``url`` to ``output_path``, failing loudly on any bad response.
+
+    Raises on a non-2xx status (a 404 body is never saved as if it were data),
+    on an empty body, and on a short read when content-length is advertised.
+    Writes to ``output_path + ".part"`` and renames on success, so a failed or
+    interrupted download never leaves a partial file that later runs would
+    mistake for a finished one.
+    """
+    tmp_path = output_path + ".part"
+    try:
+        response = requests.get(url, stream=True)
+        response.raise_for_status()
+        total = int(response.headers.get("content-length", 0))
+        written = 0
+        with (
+            open(tmp_path, "wb") as file,
+            tqdm(
+                desc=output_path,
+                total=total,
+                unit="B",
+                unit_scale=True,
+                unit_divisor=1024,
+            ) as bar,
+        ):
+            for data in response.iter_content(chunk_size=1024):
+                size = file.write(data)
+                written += size
+                bar.update(size)
+        if written == 0:
+            raise RuntimeError(f"empty response downloading {url}")
+        if total and written != total:
+            raise RuntimeError(
+                f"short download of {url}: got {written} of {total} bytes"
+            )
+        os.replace(tmp_path, output_path)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
 
 
 HEADERS_INFO: dict = {
