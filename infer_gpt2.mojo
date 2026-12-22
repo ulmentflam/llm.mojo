@@ -68,6 +68,13 @@ from train_gpt2 import GPT2, GPT2_DTYPE, ARCH_FLAGS
 #   arg5: sequence length T (default 512 — comfortably above any single
 #         HellaSwag row's context+completion length, well under the model's
 #         max_seq_len=1024, to avoid needlessly forwarding padding)
+#
+# Target (all modes): LLMM_INFER_TARGET picks the device. Unset or `gpu`: the
+# GPU when the build has one, else the CPU. `cpu`: run on the CPU even when a
+# GPU is present (fp32 builds only; a bf16 build refuses it, the CPU path stays
+# fp32). Any other value, or `gpu` in a build with no accelerator, exits 1.
+#
+#     LLMM_INFER_TARGET=cpu ./build/infer_gpt2 gpt2_124M.bin 16 1337
 
 
 def refuse_stock_safetensors_in_flagged_build(checkpoint_path: String) raises:
@@ -293,8 +300,25 @@ def _want_cpu() -> Bool:
     return getenv("LLMM_INFER_TARGET") == "cpu"
 
 
+def _check_infer_target():
+    """Refuses a LLMM_INFER_TARGET other than unset, `gpu` or `cpu` (a typo
+    such as `CPU` or `host` used to fall through to the GPU silently), and
+    `gpu` in a build without an accelerator (which runs on the CPU)."""
+    var t = getenv("LLMM_INFER_TARGET")
+    if t != "" and t != "gpu" and t != "cpu":
+        print(
+            "LLMM_INFER_TARGET must be unset, gpu or cpu (got '" + t + "')."
+        )
+        exit(1)
+    comptime if not has_accelerator():
+        if t == "gpu":
+            print("LLMM_INFER_TARGET=gpu, but this build has no accelerator.")
+            exit(1)
+
+
 def main() raises -> None:
     var args = argv()
+    _check_infer_target()
 
     if len(args) > 1 and args[1] == "--loss":
         if len(args) < 4:
