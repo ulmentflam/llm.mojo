@@ -287,6 +287,12 @@ def run_loss[
     targets.unsafe_free()
 
 
+def _want_cpu() -> Bool:
+    """LLMM_INFER_TARGET=cpu runs a (non-bf16) build on the CPU even when an
+    accelerator is present. Default: the GPU when there is one."""
+    return getenv("LLMM_INFER_TARGET") == "cpu"
+
+
 def main() raises -> None:
     var args = argv()
 
@@ -301,7 +307,7 @@ def main() raises -> None:
         if len(args) > 5:
             seq_len = atol(args[5])
         comptime if GPT2_DTYPE == DType.bfloat16:
-            if not has_accelerator():
+            if not has_accelerator() or _want_cpu():
                 print(
                     "bf16 build supports only the GPU target (CPU stays fp32)."
                 )
@@ -312,9 +318,14 @@ def main() raises -> None:
                 )
         else:
             comptime if has_accelerator():
-                run_loss["gpu", GPU_CTX_TARGET](
-                    args[2], args[3], batch_size, seq_len
-                )
+                if _want_cpu():
+                    run_loss["cpu", CPU_CTX_TARGET](
+                        args[2], args[3], batch_size, seq_len
+                    )
+                else:
+                    run_loss["gpu", GPU_CTX_TARGET](
+                        args[2], args[3], batch_size, seq_len
+                    )
             else:
                 run_loss["cpu", CPU_CTX_TARGET](
                     args[2], args[3], batch_size, seq_len
@@ -340,7 +351,7 @@ def main() raises -> None:
             seed = UInt64(atol(args[4]))
 
         comptime if GPT2_DTYPE == DType.bfloat16:
-            if not has_accelerator():
+            if not has_accelerator() or _want_cpu():
                 print(
                     "bf16 build supports only the GPU target (CPU stays fp32)."
                 )
@@ -351,9 +362,14 @@ def main() raises -> None:
                 )
         else:
             comptime if has_accelerator():
-                run_infer["gpu", GPU_CTX_TARGET](
-                    checkpoint_path, gen_max_length, seed
-                )
+                if _want_cpu():
+                    run_infer["cpu", CPU_CTX_TARGET](
+                        checkpoint_path, gen_max_length, seed
+                    )
+                else:
+                    run_infer["gpu", GPU_CTX_TARGET](
+                        checkpoint_path, gen_max_length, seed
+                    )
             else:
                 run_infer["cpu", CPU_CTX_TARGET](
                     checkpoint_path, gen_max_length, seed
@@ -375,7 +391,7 @@ def main() raises -> None:
             seq_len = atol(args[5])
 
         comptime if GPT2_DTYPE == DType.bfloat16:
-            if not has_accelerator():
+            if not has_accelerator() or _want_cpu():
                 print(
                     "bf16 build supports only the GPU target (CPU stays fp32)."
                 )
@@ -386,9 +402,14 @@ def main() raises -> None:
                 )
         else:
             comptime if has_accelerator():
-                run_eval["gpu", GPU_CTX_TARGET](
-                    checkpoint_path, eval_path, batch_size, seq_len
-                )
+                if _want_cpu():
+                    run_eval["cpu", CPU_CTX_TARGET](
+                        checkpoint_path, eval_path, batch_size, seq_len
+                    )
+                else:
+                    run_eval["gpu", GPU_CTX_TARGET](
+                        checkpoint_path, eval_path, batch_size, seq_len
+                    )
             else:
                 run_eval["cpu", CPU_CTX_TARGET](
                     checkpoint_path, eval_path, batch_size, seq_len
@@ -406,7 +427,7 @@ def main() raises -> None:
         seed = UInt64(atol(args[3]))
 
     comptime if GPT2_DTYPE == DType.bfloat16:
-        if not has_accelerator():
+        if not has_accelerator() or _want_cpu():
             print("bf16 build supports only the GPU target (CPU stays fp32).")
             exit(1)
         comptime if has_accelerator():
@@ -415,9 +436,14 @@ def main() raises -> None:
             )
     else:
         comptime if has_accelerator():
-            run_infer["gpu", GPU_CTX_TARGET](
-                checkpoint_path, gen_max_length, seed
-            )
+            if _want_cpu():
+                run_infer["cpu", CPU_CTX_TARGET](
+                    checkpoint_path, gen_max_length, seed
+                )
+            else:
+                run_infer["gpu", GPU_CTX_TARGET](
+                    checkpoint_path, gen_max_length, seed
+                )
         else:
             run_infer["cpu", CPU_CTX_TARGET](
                 checkpoint_path, gen_max_length, seed
