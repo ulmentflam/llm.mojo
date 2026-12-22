@@ -68,6 +68,13 @@ from train_gpt2 import GPT2, GPT2_DTYPE, ARCH_FLAGS
 #   arg5: sequence length T (default 512 — comfortably above any single
 #         HellaSwag row's context+completion length, well under the model's
 #         max_seq_len=1024, to avoid needlessly forwarding padding)
+#
+# Target (all modes): LLMM_INFER_TARGET picks the device. Unset or `gpu`: the
+# GPU when the build has one, else the CPU. `cpu`: run on the CPU even when a
+# GPU is present (fp32 builds only; a bf16 build refuses it, the CPU path stays
+# fp32). Any other value, or `gpu` in a build with no accelerator, exits 1.
+#
+#     LLMM_INFER_TARGET=cpu ./build/infer_gpt2 gpt2_124M.bin 16 1337
 
 
 def refuse_stock_safetensors_in_flagged_build(checkpoint_path: String) raises:
@@ -287,8 +294,31 @@ def run_loss[
     targets.unsafe_free()
 
 
+def _want_cpu() -> Bool:
+    """LLMM_INFER_TARGET=cpu runs a (non-bf16) build on the CPU even when an
+    accelerator is present. Default: the GPU when there is one."""
+    return getenv("LLMM_INFER_TARGET") == "cpu"
+
+
+def _check_infer_target():
+    """Refuses a LLMM_INFER_TARGET other than unset, `gpu` or `cpu` (a typo
+    such as `CPU` or `host` used to fall through to the GPU silently), and
+    `gpu` in a build without an accelerator (which runs on the CPU)."""
+    var t = getenv("LLMM_INFER_TARGET")
+    if t != "" and t != "gpu" and t != "cpu":
+        print(
+            "LLMM_INFER_TARGET must be unset, gpu or cpu (got '" + t + "')."
+        )
+        exit(1)
+    comptime if not has_accelerator():
+        if t == "gpu":
+            print("LLMM_INFER_TARGET=gpu, but this build has no accelerator.")
+            exit(1)
+
+
 def main() raises -> None:
     var args = argv()
+    _check_infer_target()
 
     if len(args) > 1 and args[1] == "--loss":
         if len(args) < 4:
@@ -301,7 +331,7 @@ def main() raises -> None:
         if len(args) > 5:
             seq_len = atol(args[5])
         comptime if GPT2_DTYPE == DType.bfloat16:
-            if not has_accelerator():
+            if not has_accelerator() or _want_cpu():
                 print(
                     "bf16 build supports only the GPU target (CPU stays fp32)."
                 )
@@ -312,9 +342,14 @@ def main() raises -> None:
                 )
         else:
             comptime if has_accelerator():
-                run_loss["gpu", GPU_CTX_TARGET](
-                    args[2], args[3], batch_size, seq_len
-                )
+                if _want_cpu():
+                    run_loss["cpu", CPU_CTX_TARGET](
+                        args[2], args[3], batch_size, seq_len
+                    )
+                else:
+                    run_loss["gpu", GPU_CTX_TARGET](
+                        args[2], args[3], batch_size, seq_len
+                    )
             else:
                 run_loss["cpu", CPU_CTX_TARGET](
                     args[2], args[3], batch_size, seq_len
@@ -340,7 +375,7 @@ def main() raises -> None:
             seed = UInt64(atol(args[4]))
 
         comptime if GPT2_DTYPE == DType.bfloat16:
-            if not has_accelerator():
+            if not has_accelerator() or _want_cpu():
                 print(
                     "bf16 build supports only the GPU target (CPU stays fp32)."
                 )
@@ -351,9 +386,14 @@ def main() raises -> None:
                 )
         else:
             comptime if has_accelerator():
-                run_infer["gpu", GPU_CTX_TARGET](
-                    checkpoint_path, gen_max_length, seed
-                )
+                if _want_cpu():
+                    run_infer["cpu", CPU_CTX_TARGET](
+                        checkpoint_path, gen_max_length, seed
+                    )
+                else:
+                    run_infer["gpu", GPU_CTX_TARGET](
+                        checkpoint_path, gen_max_length, seed
+                    )
             else:
                 run_infer["cpu", CPU_CTX_TARGET](
                     checkpoint_path, gen_max_length, seed
@@ -375,7 +415,7 @@ def main() raises -> None:
             seq_len = atol(args[5])
 
         comptime if GPT2_DTYPE == DType.bfloat16:
-            if not has_accelerator():
+            if not has_accelerator() or _want_cpu():
                 print(
                     "bf16 build supports only the GPU target (CPU stays fp32)."
                 )
@@ -386,9 +426,14 @@ def main() raises -> None:
                 )
         else:
             comptime if has_accelerator():
-                run_eval["gpu", GPU_CTX_TARGET](
-                    checkpoint_path, eval_path, batch_size, seq_len
-                )
+                if _want_cpu():
+                    run_eval["cpu", CPU_CTX_TARGET](
+                        checkpoint_path, eval_path, batch_size, seq_len
+                    )
+                else:
+                    run_eval["gpu", GPU_CTX_TARGET](
+                        checkpoint_path, eval_path, batch_size, seq_len
+                    )
             else:
                 run_eval["cpu", CPU_CTX_TARGET](
                     checkpoint_path, eval_path, batch_size, seq_len
@@ -406,7 +451,7 @@ def main() raises -> None:
         seed = UInt64(atol(args[3]))
 
     comptime if GPT2_DTYPE == DType.bfloat16:
-        if not has_accelerator():
+        if not has_accelerator() or _want_cpu():
             print("bf16 build supports only the GPU target (CPU stays fp32).")
             exit(1)
         comptime if has_accelerator():
@@ -415,9 +460,14 @@ def main() raises -> None:
             )
     else:
         comptime if has_accelerator():
-            run_infer["gpu", GPU_CTX_TARGET](
-                checkpoint_path, gen_max_length, seed
-            )
+            if _want_cpu():
+                run_infer["cpu", CPU_CTX_TARGET](
+                    checkpoint_path, gen_max_length, seed
+                )
+            else:
+                run_infer["gpu", GPU_CTX_TARGET](
+                    checkpoint_path, gen_max_length, seed
+                )
         else:
             run_infer["cpu", CPU_CTX_TARGET](
                 checkpoint_path, gen_max_length, seed
