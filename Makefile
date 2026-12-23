@@ -1508,8 +1508,9 @@ test-mojo: | $(PIXI_STAMP)
 # never ran and the gate was green. So: (1) warm
 # the MAX kernel cache serially first; (2) only plain test FAILURES (pytest
 # exit 1, no "error" in the summary) are retried; (3) the retry must re-pass at
-# least as many tests as failed, and the verdict reports the first run's
-# collected count. Logs: build/test-python/{run1,retry}.log.
+# least as many tests as are still failing (--last-failed shrinks the set as
+# tests pass, so each failed retry lowers the bar to its own failure count),
+# and the verdict reports the first run's collected count. Logs: build/test-python/{run1,retry}.log.
 test-python: build-mojo
 	@if pgrep -f 'build/train_gpt2' >/dev/null 2>&1; then \
 		echo "WARNING: a train_gpt2 process is running — CPU custom-op tests"; \
@@ -1519,7 +1520,7 @@ test-python: build-mojo
 	tmp=build/test-python; mkdir -p $$tmp; \
 	{ $(PIXI) run pytest tests/ -v -n auto; echo $$? > $$tmp/rc; } 2>&1 | tee $$tmp/run1.log; \
 	rc=$$(cat $$tmp/rc); \
-	collected=$$(sed -n 's/.*workers \[\([0-9]*\) items\].*/\1/p; s/^collected \([0-9]*\) items.*/\1/p' $$tmp/run1.log | head -1); \
+	collected=$$(sed -n 's/.*workers\{0,1\} \[\([0-9]*\) items\{0,1\}\].*/\1/p; s/^collected \([0-9]*\) items.*/\1/p' $$tmp/run1.log | head -1); \
 	summary=$$(grep -E '^=+ .*(passed|failed|error).* in [0-9.]+s' $$tmp/run1.log | tail -1); \
 	if [ -z "$$collected" ] || [ "$$collected" -eq 0 ]; then \
 		echo "test-python FAIL: no tests collected (pytest exit $$rc)"; exit 1; \
@@ -1540,6 +1541,14 @@ test-python: build-mojo
 		rpass=$$(echo "$$rsum" | sed -n 's/.*\b\([0-9]\+\) passed.*/\1/p'); \
 		if [ "$$rrc" -eq 0 ] && [ "$${rpass:-0}" -ge "$$nfail" ]; then \
 			echo "test-python OK after retry: collected=$$collected, $$nfail flaky failure(s) re-passed (retry: $$rsum)"; exit 0; \
+		fi; \
+		if { [ "$$rrc" -ne 0 ] && [ "$$rrc" -ne 1 ]; } || echo "$$rsum" | grep -qE '[0-9]+ errors?'; then \
+			echo "test-python FAIL: retry $$i exit $$rrc with collection/session errors (retry: $$rsum)"; exit 1; \
+		fi; \
+		if [ "$$rrc" -eq 1 ]; then \
+			rfail=$$(echo "$$rsum" | sed -n 's/.*\b\([0-9]\+\) failed.*/\1/p'); \
+			[ -n "$$rfail" ] || { echo "test-python FAIL: retry $$i exit 1 but no failure count parsed"; exit 1; }; \
+			nfail=$$rfail; \
 		fi; \
 	done; \
 	echo "test-python FAIL: failures persist after retries (collected=$$collected :: $$summary)"; exit 1
