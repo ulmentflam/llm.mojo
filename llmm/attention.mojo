@@ -83,10 +83,9 @@ struct KVCache:
     # Persistent GEMM-attention backward scratch (heap-held DeviceBuffer
     # addresses), allocated once like the forward scratch above.
     var gemm_ds_addr: Int
-    var gemm_dst_addr: Int
-    var gemm_pt_addr: Int
-    var gemm_d_addr: Int
+    var gemm_bwd_scores_addr: Int
     var gemm_dp_addr: Int
+    var gemm_d_addr: Int
     # Stored softmax probs (⑳-storage): base pointer of the train's per-layer
     # [L, B·nh, T, T] att_probs buffer, the current layer, and the per-layer
     # stride (B·nh·T·T). When att_probs_addr != 0 the forward writes P here (per
@@ -116,10 +115,9 @@ struct KVCache:
         self.gemm_scores_addr = 0
         self.gemm_att_addr = 0
         self.gemm_ds_addr = 0
-        self.gemm_dst_addr = 0
-        self.gemm_pt_addr = 0
-        self.gemm_d_addr = 0
+        self.gemm_bwd_scores_addr = 0
         self.gemm_dp_addr = 0
+        self.gemm_d_addr = 0
         self.att_probs_addr = 0
         self.att_probs_layer = 0
         self.att_probs_stride = 0
@@ -2318,12 +2316,14 @@ def _hal_flash_fwd[
     log_sum_exp_ptr: MutKernelPtr[DType.float32],
     bh: Int,
     seq_len: Int,
-    attention_scale: Scalar[DType.float32],
+    head_dim: Int,
     ctx: DeviceContext,
     cache: Optional[KVCachePtr],
     head_max: Optional[MutKernelPtr[DType.float32]] = None,
     num_heads: Int = 1,
 ) raises:
+    """Launch the hal flash forward (head_dim 64 only: hal_flash_fwd_route
+    guards every call)."""
     _launch_flash_fwd_hal[
         dtype, _hal_flash_fwd_br[dtype](), _hal_flash_fwd_bc[dtype](), 64
     ](
@@ -2334,7 +2334,7 @@ def _hal_flash_fwd[
         log_sum_exp_ptr,
         bh,
         seq_len,
-        attention_scale,
+        Scalar[DType.float32](1.0) / sqrt(Scalar[DType.float32](head_dim)),
         ctx,
         cache,
         head_max,
@@ -2356,10 +2356,12 @@ def _hal_flash_bwd[
     log_sum_exp_ptr: ImmutKernelPtr[DType.float32],
     bh: Int,
     seq_len: Int,
-    attention_scale: Scalar[DType.float32],
+    head_dim: Int,
     ctx: DeviceContext,
     cache: Optional[KVCachePtr],
 ) raises:
+    """Launch the hal flash backward (head_dim 64 only: hal_flash_bwd_route
+    guards every call)."""
     _launch_flash_bwd_hal[dtype, _hal_flash_bwd_br[dtype](), 32, 64](
         d_query_ptr,
         d_key_ptr,
@@ -2372,7 +2374,7 @@ def _hal_flash_bwd[
         log_sum_exp_ptr,
         bh,
         seq_len,
-        attention_scale,
+        Scalar[DType.float32](1.0) / sqrt(Scalar[DType.float32](head_dim)),
         ctx,
         cache,
     )
@@ -2420,7 +2422,7 @@ def attention_fwd_gemm[
                 log_sum_exp_ptr,
                 BH,
                 T,
-                attention_scale,
+                hd,
                 device_ctx,
                 cache,
                 head_max,
@@ -2450,7 +2452,7 @@ def attention_fwd_gemm[
         att_addr, BH * T * T, device_ctx, zero_on_alloc=True
     )
     if cache:
-        if scores_addr == 0:
+        if att_addr == 0:
             cache.value()[].gemm_att_zero_bh = BH
             cache.value()[].gemm_att_zero_t = T
         cache.value()[].gemm_scores_addr = scores[0]
@@ -2677,8 +2679,7 @@ def attention_fwd[
                     log_sum_exp_ptr,
                     Int(batch_size * num_heads),
                     Int(seq_len),
-                    Scalar[DType.float32](1.0)
-                    / sqrt(Scalar[DType.float32](Int(head_dim))),
+                    Int(head_dim),
                     ctx,
                     cache,
                     head_max,
@@ -4826,46 +4827,35 @@ def _attn_gemm_batched_metal[
             "_attn_gemm_batched_metal: transpose_a is not supported (linalg"
             " matmul has no transpose_a); use the fused transA kernel"
         )
-    if transpose_b:
-        for bh in range(BH):
-            var a = TileTensor(
-                Span[Scalar[dt], ImmutAnyOrigin](
-                    unsafe_ptr=a_ptr.unsafe_offset(bh * a_stride), length=M * K
-                ),
-                row_major(M, K),
-            )
+    for bh in range(BH):
+        var a = TileTensor(
+            Span[Scalar[dt], ImmutAnyOrigin](
+                unsafe_ptr=a_ptr.unsafe_offset(bh * a_stride), length=M * K
+            ),
+            row_major(M, K),
+        )
+        var c = TileTensor(
+            Span[Scalar[dt], MutAnyOrigin](
+                unsafe_ptr=c_ptr.unsafe_offset(bh * c_stride), length=M * N
+            ),
+            row_major(M, N),
+        )
+        # B is stored [N,K] when transposed, [K,N] otherwise (a different
+        # layout type, hence the two matmul instances).
+        if transpose_b:
             var b = TileTensor(
                 Span[Scalar[dt], ImmutAnyOrigin](
                     unsafe_ptr=b_ptr.unsafe_offset(bh * b_stride), length=N * K
                 ),
                 row_major(N, K),
             )
-            var c = TileTensor(
-                Span[Scalar[dt], MutAnyOrigin](
-                    unsafe_ptr=c_ptr.unsafe_offset(bh * c_stride), length=M * N
-                ),
-                row_major(M, N),
-            )
             matmul[transpose_b=True](c, a, b, ctx=ctx)
-    else:
-        for bh in range(BH):
-            var a = TileTensor(
-                Span[Scalar[dt], ImmutAnyOrigin](
-                    unsafe_ptr=a_ptr.unsafe_offset(bh * a_stride), length=M * K
-                ),
-                row_major(M, K),
-            )
+        else:
             var b = TileTensor(
                 Span[Scalar[dt], ImmutAnyOrigin](
                     unsafe_ptr=b_ptr.unsafe_offset(bh * b_stride), length=K * N
                 ),
                 row_major(K, N),
-            )
-            var c = TileTensor(
-                Span[Scalar[dt], MutAnyOrigin](
-                    unsafe_ptr=c_ptr.unsafe_offset(bh * c_stride), length=M * N
-                ),
-                row_major(M, N),
             )
             matmul[transpose_b=False](c, a, b, ctx=ctx)
 
@@ -4903,60 +4893,32 @@ def _attn_gemm_batched_hal_cfg[
     # linalg.matmul cannot.
     var ap = rebind[Pointer[Scalar[dt], MutAnyOrigin]](a_ptr)
     var bp = rebind[Pointer[Scalar[dt], MutAnyOrigin]](b_ptr)
+
+    # The transposes are comptime parameters of the kernel; pick the instance.
+    def launch[ta: Bool, tb: Bool]() raises {imm}:
+        gemm_batched[
+            dt,
+            dt,
+            transpose_a=ta,
+            transpose_b=tb,
+            BM=BM,
+            BN=BN,
+            BK=BK,
+            NUM_M=NUM_M,
+            NUM_N=NUM_N,
+            STAGES=stages,
+        ](ctx, ap, bp, c_ptr, M, N, K, BH, a_stride, b_stride, c_stride)
+
     if transpose_a:
         if transpose_b:
-            gemm_batched[
-                dt,
-                dt,
-                transpose_a=True,
-                transpose_b=True,
-                BM=BM,
-                BN=BN,
-                BK=BK,
-                NUM_M=NUM_M,
-                NUM_N=NUM_N,
-                STAGES=stages,
-            ](ctx, ap, bp, c_ptr, M, N, K, BH, a_stride, b_stride, c_stride)
+            launch[True, True]()
         else:
-            gemm_batched[
-                dt,
-                dt,
-                transpose_a=True,
-                transpose_b=False,
-                BM=BM,
-                BN=BN,
-                BK=BK,
-                NUM_M=NUM_M,
-                NUM_N=NUM_N,
-                STAGES=stages,
-            ](ctx, ap, bp, c_ptr, M, N, K, BH, a_stride, b_stride, c_stride)
+            launch[True, False]()
     else:
         if transpose_b:
-            gemm_batched[
-                dt,
-                dt,
-                transpose_a=False,
-                transpose_b=True,
-                BM=BM,
-                BN=BN,
-                BK=BK,
-                NUM_M=NUM_M,
-                NUM_N=NUM_N,
-                STAGES=stages,
-            ](ctx, ap, bp, c_ptr, M, N, K, BH, a_stride, b_stride, c_stride)
+            launch[False, True]()
         else:
-            gemm_batched[
-                dt,
-                dt,
-                transpose_a=False,
-                transpose_b=False,
-                BM=BM,
-                BN=BN,
-                BK=BK,
-                NUM_M=NUM_M,
-                NUM_N=NUM_N,
-                STAGES=stages,
-            ](ctx, ap, bp, c_ptr, M, N, K, BH, a_stride, b_stride, c_stride)
+            launch[False, False]()
 
 
 @always_inline
@@ -5022,38 +4984,30 @@ def _attn_gemm_batched_hal_tuned[
     #   NT (QK^T, dO.V^T)         128x64 block, 64x32 warps, BK 32/16, 3 stages
     #   NN / TN (P.V, dS.K, dK/dV) 64x64 block, 32x32 warps, BK 64/32, 2 stages
     comptime bk = 32 if dt != DType.float32 else 16
+
+    def run[
+        BM: Int, BN: Int, BK: Int, NUM_M: Int, NUM_N: Int, stages: Int
+    ]() raises {imm}:
+        _attn_gemm_batched_hal_cfg[dt, BM, BN, BK, NUM_M, NUM_N, stages](
+            a_ptr,
+            b_ptr,
+            c_ptr,
+            M,
+            N,
+            K,
+            a_stride,
+            b_stride,
+            c_stride,
+            transpose_b,
+            BH,
+            ctx,
+            transpose_a,
+        )
+
     if transpose_b:
-        _attn_gemm_batched_hal_cfg[dt, 128, 64, bk, 4, 2, 3](
-            a_ptr,
-            b_ptr,
-            c_ptr,
-            M,
-            N,
-            K,
-            a_stride,
-            b_stride,
-            c_stride,
-            transpose_b,
-            BH,
-            ctx,
-            transpose_a,
-        )
+        run[128, 64, bk, 4, 2, 3]()
     else:
-        _attn_gemm_batched_hal_cfg[dt, 64, 64, 2 * bk, 2, 2, 2](
-            a_ptr,
-            b_ptr,
-            c_ptr,
-            M,
-            N,
-            K,
-            a_stride,
-            b_stride,
-            c_stride,
-            transpose_b,
-            BH,
-            ctx,
-            transpose_a,
-        )
+        run[64, 64, 2 * bk, 2, 2, 2]()
 
 
 @always_inline
@@ -5309,58 +5263,47 @@ def attention_bwd_gemm[
     )
     var device_ctx = ctx
 
-    # Persistent scratch (allocated once, kept alive in the KVCache). The f32
-    # score buffer holds QKᵀ then is read by the P-recompute kernel; dP has its
-    # own fp32 buffer; P reuses the forward probability buffer.
-    var sc_addr = 0
+    # Persistent scratch (allocated once, kept alive in the KVCache), all in
+    # `dtype` except the fp32 row sums D: P shares the forward's probability
+    # plane (gemm_att_addr), then dS, the recomputed QKᵀ scores and dP = dO·Vᵀ.
     var p_addr = 0
     var ds_addr = 0
-    var dst_addr = 0
-    var pt_addr = 0
-    var d_addr = 0
+    var scores_addr = 0
     var dp_addr = 0
+    var d_addr = 0
     if cache:
-        sc_addr = cache.value()[].gemm_scores_addr
         p_addr = cache.value()[].gemm_att_addr
         ds_addr = cache.value()[].gemm_ds_addr
-        dst_addr = cache.value()[].gemm_dst_addr
-        pt_addr = cache.value()[].gemm_pt_addr
-        d_addr = cache.value()[].gemm_d_addr
+        scores_addr = cache.value()[].gemm_bwd_scores_addr
         dp_addr = cache.value()[].gemm_dp_addr
-
-    # gemm_scores_addr is bf16 (the forward allocates it bf16); in the backward it
-    # is only Phase-C dKᵀ scratch, so the types must agree.
-    var sc = _gemm_scratch_buffer[dtype](sc_addr, plane, device_ctx)
-    var pp = _gemm_scratch_buffer[dtype](
+        d_addr = cache.value()[].gemm_d_addr
+    # P and dS are causal: their above-diagonal half must stay zero for the dense
+    # gradient GEMMs while the P+dS kernel writes only the lower triangle.
+    var p = _gemm_scratch_buffer[dtype](
         p_addr, plane, device_ctx, zero_on_alloc=True
     )
-    var dss = _gemm_scratch_buffer[dtype](
+    var ds = _gemm_scratch_buffer[dtype](
         ds_addr, plane, device_ctx, zero_on_alloc=True
     )
-    var dstt = _gemm_scratch_buffer[dtype](dst_addr, plane, device_ctx)
-    var ptt = _gemm_scratch_buffer[dtype](pt_addr, plane, device_ctx)
-    var dd = _gemm_scratch_buffer[DType.float32](d_addr, BH * T, device_ctx)
-    var dpp = _gemm_scratch_buffer[DType.float32](dp_addr, plane, device_ctx)
+    var scores = _gemm_scratch_buffer[dtype](scores_addr, plane, device_ctx)
+    var dp = _gemm_scratch_buffer[dtype](dp_addr, plane, device_ctx)
+    var d = _gemm_scratch_buffer[DType.float32](d_addr, BH * T, device_ctx)
     if cache:
-        cache.value()[].gemm_scores_addr = sc[0]
-        cache.value()[].gemm_att_addr = pp[0]
-        cache.value()[].gemm_ds_addr = dss[0]
-        cache.value()[].gemm_dst_addr = dstt[0]
-        cache.value()[].gemm_pt_addr = ptt[0]
-        cache.value()[].gemm_d_addr = dd[0]
-        cache.value()[].gemm_dp_addr = dpp[0]
+        cache.value()[].gemm_att_addr = p[0]
+        cache.value()[].gemm_ds_addr = ds[0]
+        cache.value()[].gemm_bwd_scores_addr = scores[0]
+        cache.value()[].gemm_dp_addr = dp[0]
+        cache.value()[].gemm_d_addr = d[0]
 
-    var score_buf = sc[1]
-    var p_buf = pp[1]
-    var ds_buf = dss[1]
-    var dst_buf = dstt[1]
-    var pt_buf = ptt[1]
-    var d_buf = dd[1]
-    var dp_buf = dpp[1]
-    # Backward scores are bf16 (they only feed exp): QKᵀ writes them into pt_buf,
-    # which is free until Phase C reuses it for Qᵀ. Halves the P+dS read pass.
-    var scores_immut = rebind[ImmutKernelPtr[dtype]](pt_buf)
-    var dp_immut = rebind[ImmutKernelPtr[dtype]](dst_buf)
+    var p_buf = p[1]
+    var ds_buf = ds[1]
+    var scores_buf = scores[1]
+    var dp_buf = dp[1]
+    var d_buf = d[1]
+    # Backward scores are bf16 (they only feed exp), which halves the P+dS read
+    # pass.
+    var scores_immut = rebind[ImmutKernelPtr[dtype]](scores_buf)
+    var dp_immut = rebind[ImmutKernelPtr[dtype]](dp_buf)
     var p_immut = rebind[ImmutKernelPtr[dtype]](p_buf)
     var d_immut = rebind[ImmutKernelPtr[DType.float32]](d_buf)
     # storage: read the forward's stored probs (this layer's att_probs slice)
@@ -5382,11 +5325,9 @@ def attention_bwd_gemm[
     # final layer's probabilities, producing per-layer-amplified gradients that
     # compounded with depth. Instead, when the store is disabled (att_probs_addr
     # == 0) we fall through to the true recompute path below: QKᵀ is recomputed
-    # from this layer's Q/K into pt_buf, and pds_recompute re-derives P from the
+    # from this layer's Q/K into scores_buf, and pds_recompute re-derives P from the
     # per-layer saved log-sum-exp — both correct and self-contained per layer.
-    # score_buf / dp_buf (fp32) are retained only as Phase-C dKᵀ/dVᵀ scratch.
     # See docs/ai/metal_port_gotchas_and_optimizations.md P12 for the full story.
-    _ = score_buf
 
     comptime BLOCK_SIZE = 256
     comptime SM_OVERPROVISION = 32
@@ -5407,10 +5348,10 @@ def attention_bwd_gemm[
     # probs were NOT stored — otherwise we read them directly (skip a big matmul).
     if not use_stored:
         _attention_bmm_scoreout[dtype, dtype, target](
-            query_ptr, key_ptr, pt_buf, BH, T, hd, device_ctx
+            query_ptr, key_ptr, scores_buf, BH, T, hd, device_ctx
         )
     _attention_bmm_scoreout[dtype, dtype, target](
-        d_output_ptr, value_ptr, dst_buf, BH, T, hd, device_ctx
+        d_output_ptr, value_ptr, dp_buf, BH, T, hd, device_ctx
     )
     comptime if _PROF:
         device_ctx.synchronize()
@@ -5418,7 +5359,7 @@ def attention_bwd_gemm[
         print("  A scoreout(dP)", Float64(_n - _tp) / 1e6, "ms")
         _tp = _n
     # No fence: Phase B runs on the same stream and is ordered after Phase A's
-    # cuBLAS writes to pt_buf/dst_buf.
+    # writes to scores_buf/dp_buf.
 
     # Phase B (default-stream kernels, ordered with no inter-fences): D_i, then
     # the fused P-recompute + dS over the scores plane.
@@ -5447,84 +5388,37 @@ def attention_bwd_gemm[
     comptime PDS_WIDTH = 8
     var pds_aligned = T % PDS_WIDTH == 0
     var pds_blocks = plane // PDS_WIDTH if pds_aligned else plane
+
+    def launch_p_and_ds[stored_p: Bool, aligned: Bool]() raises {imm}:
+        comptime kernel = _attention_bwd_p_and_ds_gpu[
+            dtype, PDS_WIDTH, stored_p=stored_p, aligned=aligned
+        ]
+        var compiled = device_ctx.compile_function[kernel]()
+        device_ctx.enqueue_function(
+            compiled,
+            Int64(pds_blocks),
+            Int64(T),
+            attention_scale,
+            scores_immut,
+            log_sum_exp_ptr,
+            dp_immut,
+            d_immut,
+            p_buf,
+            ds_buf,
+            grid_dim=(_grid(pds_blocks),),
+            block_dim=(BLOCK_SIZE,),
+        )
+
     if use_stored:
         if pds_aligned:
-            comptime pds_stored = _attention_bwd_p_and_ds_gpu[
-                dtype, PDS_WIDTH, stored_p=True, aligned=True
-            ]
-            var pds_c = device_ctx.compile_function[pds_stored]()
-            device_ctx.enqueue_function(
-                pds_c,
-                Int64(pds_blocks),
-                Int64(T),
-                attention_scale,
-                scores_immut,
-                log_sum_exp_ptr,
-                dp_immut,
-                d_immut,
-                p_buf,
-                ds_buf,
-                grid_dim=(_grid(pds_blocks),),
-                block_dim=(BLOCK_SIZE,),
-            )
+            launch_p_and_ds[True, True]()
         else:
-            comptime pds_stored_u = _attention_bwd_p_and_ds_gpu[
-                dtype, PDS_WIDTH, stored_p=True, aligned=False
-            ]
-            var pds_c = device_ctx.compile_function[pds_stored_u]()
-            device_ctx.enqueue_function(
-                pds_c,
-                Int64(pds_blocks),
-                Int64(T),
-                attention_scale,
-                scores_immut,
-                log_sum_exp_ptr,
-                dp_immut,
-                d_immut,
-                p_buf,
-                ds_buf,
-                grid_dim=(_grid(pds_blocks),),
-                block_dim=(BLOCK_SIZE,),
-            )
+            launch_p_and_ds[True, False]()
     else:
         if pds_aligned:
-            comptime pds_recompute = _attention_bwd_p_and_ds_gpu[
-                dtype, PDS_WIDTH, stored_p=False, aligned=True
-            ]
-            var pds_c = device_ctx.compile_function[pds_recompute]()
-            device_ctx.enqueue_function(
-                pds_c,
-                Int64(pds_blocks),
-                Int64(T),
-                attention_scale,
-                scores_immut,
-                log_sum_exp_ptr,
-                dp_immut,
-                d_immut,
-                p_buf,
-                ds_buf,
-                grid_dim=(_grid(pds_blocks),),
-                block_dim=(BLOCK_SIZE,),
-            )
+            launch_p_and_ds[False, True]()
         else:
-            comptime pds_recompute_u = _attention_bwd_p_and_ds_gpu[
-                dtype, PDS_WIDTH, stored_p=False, aligned=False
-            ]
-            var pds_c = device_ctx.compile_function[pds_recompute_u]()
-            device_ctx.enqueue_function(
-                pds_c,
-                Int64(pds_blocks),
-                Int64(T),
-                attention_scale,
-                scores_immut,
-                log_sum_exp_ptr,
-                dp_immut,
-                d_immut,
-                p_buf,
-                ds_buf,
-                grid_dim=(_grid(pds_blocks),),
-                block_dim=(BLOCK_SIZE,),
-            )
+            launch_p_and_ds[False, False]()
 
     comptime if _PROF:
         device_ctx.synchronize()
@@ -5534,19 +5428,11 @@ def attention_bwd_gemm[
 
     # No fence: the gradient matmuls run on the same stream, ordered after P+dS.
 
-    # dQ = dS·K, dK = dSᵀ·Q, dV = Pᵀ·dO — all per-head GEMMs.
-    # cuBLAS does transpose_a natively in one strided-batched call.
-    # Metal (linalg.matmul has no transpose_a): instead of materialising the large
-    # [T,T] dSᵀ / Pᵀ planes (4 MB × 48 = 192 MB each, ~754 MB transpose traffic),
-    # we transpose the small [T,HD] operands Q and dO (256 KB × 48 = 12 MB each):
-    #   dKᵀ[HD,T] = Qᵀ[HD,T] · dS[T,T]  then  dK[T,HD] = (dKᵀ)ᵀ
-    #   dVᵀ[HD,T] = dOᵀ[HD,T] · P[T,T]  then  dV[T,HD] = (dVᵀ)ᵀ
-    # Total rect-transpose traffic: 4 × 12 MB ≈ 50 MB (~15× less than the
-    # [T,T]-plane transposes).
-    # Scratch reuse (same stream, no aliasing): pt_buf → Qᵀ → (reused) dVᵀ;
-    # score_buf → dKᵀ; dst_buf → dOᵀ. dS already carries the 1/√d scale.
+    # dQ = dS·K, dK = dSᵀ·Q, dV = Pᵀ·dO — all per-head GEMMs; dS already carries
+    # the 1/√d scale. dK and dV need a transposed A operand, which cuBLAS and
+    # hal.gemm do natively in one batched call (linalg.matmul cannot: the legacy
+    # Metal route has dedicated transposed-A kernels below).
     var ds_immut = rebind[ImmutKernelPtr[dtype]](ds_buf)
-    _ = dp_buf
     _attention_bmm_headout[dtype, target](
         ds_immut, key_ptr, d_query_ptr, BH, T, hd, device_ctx
     )
@@ -5673,8 +5559,7 @@ def attention_bwd[
                     log_sum_exp_ptr,
                     Int(batch_size * num_heads),
                     Int(seq_len),
-                    Scalar[DType.float32](1.0)
-                    / sqrt(Scalar[DType.float32](Int(head_dim))),
+                    Int(head_dim),
                     ctx,
                     cache,
                 )
