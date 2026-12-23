@@ -165,6 +165,148 @@ comptime C0 = Scalar[DType.float32](1.0)
 
 
 # ===----------------------------------------------------------------------=== #
+# GPU routing: which attention implementation a build runs
+# ===----------------------------------------------------------------------=== #
+#
+# Every compile-time routing decision lives in this section; the dispatch sites
+# (attention_fwd / attention_bwd and the *_gemm paths) only read these
+# constants. There are two independent choices.
+#
+# 1. The core route. Forward and backward are selected separately.
+#      hal flash     fused online-softmax kernels on hal.mma (head_dim 64; bf16,
+#                    or fp32 when TF32 is on); they store no P matrix. Default
+#                    on GB10 (sm_121*) and on portable GPUs (not
+#                    USE_GEMM_ATTENTION), where the scalar kernels are the only
+#                    alternative.
+#      GEMM          batched QKᵀ, causal softmax, A·V; keeps the [B·nh, T, T]
+#                    probabilities. Default on other NVIDIA and on Metal.
+#      legacy flash  the original scalar flash kernels: what any shape the
+#                    others don't cover (head_dim != 64, other dtypes) and
+#                    non-GEMM targets fall back to.
+#
+#    Flags (-D ...):
+#      LLMM_HAL_FLASH_FWD=1 / LLMM_HAL_FLASH_BWD=1  opt in where the default is
+#          off (sm_120, Metal). Set both: the forward alone is NOT a win on
+#          GB10, because it stores no P and the GEMM backward then recomputes
+#          QKᵀ.
+#      LLMM_GEMM_ATTENTION=1   GB10 only: restore the GEMM route (A/B baseline).
+#      LLMM_LEGACY_PORTABLE_ATTN=1   portable GPUs only: keep the scalar
+#          kernels (A/B baseline).
+#      LLMM_FORCE_PORTABLE_GPU=1  (llmm/vendor.mojo) makes HAS_CUBLAS and
+#          HAS_METAL false, so a build takes the portable-GPU row.
+#    Why these defaults: on GB10 hal flash measured faster end to end than the
+#    cuBLAS GEMM route (docs/ai/structured_kernels_flash_attention.md); other
+#    NVIDIA parts have not been measured; on M4 Max it is slower than the
+#    legacy kernels (bwd 1.8-4.5x, fp32 train step 2.09x). The hal flash kernels
+#    read the Mma register accumulator (acc.g), which only the NVIDIA and Apple
+#    backends provide, and assume 32-wide warps, so any other GPU keeps the
+#    legacy kernels even under the opt-in flags.
+#
+# 2. For the GEMM route, which batched GEMM runs QKᵀ / A·V / dQ / dK / dV:
+#
+#      NVIDIA   cuBLAS strided-batched. hal.gemm measured within noise but not
+#               uniformly faster on GB10 (docs/ai/structured_kernels_attention_gemm.md)
+#               and sm_120 cannot be measured from here. Opt in with
+#               -D LLMM_HAL_ATTN_GEMM=1 (fp32 under -D LLMM_NO_TF32 stays on
+#               cuBLAS even then: see _hal_attn_fp32_strict).
+#      Metal    the scalar headout4 / headout4_transA / batched-scoreout kernels
+#               and per-head linalg.matmul ("legacy Metal GEMM"); hal.gemm is
+#               correct but slower there. Opt in with -D LLMM_HAL_ATTN_GEMM=1.
+#      portable not reachable: USE_GEMM_ATTENTION is false, so no batched GEMM
+#               is issued.
+
+# The GEMM route is built on cuBLAS(Lt) batched GEMMs on NVIDIA and on
+# linalg.matmul / hand kernels on Apple Silicon (scalar dot-product loops use
+# zero GPU matrix-unit throughput, linalg.matmul reaches Metal's matrix shaders,
+# 8-10x faster: docs/ai/metal_port_gotchas_and_optimizations.md P11). Other GPU
+# targets fall back to the flash kernels (vendor-neutral, no FFI).
+comptime USE_GEMM_ATTENTION = HAS_CUBLAS or HAS_METAL
+
+comptime HAL_ATTN_GEMM = is_defined["LLMM_HAL_ATTN_GEMM"]() or not (
+    HAS_CUBLAS or HAS_METAL
+)  # the `or not` arm is dead (USE_GEMM_ATTENTION is false there)
+comptime LEGACY_METAL_GEMM = HAS_METAL and not HAL_ATTN_GEMM
+
+
+def _hal_attn_fp32_strict[dt: DType]() -> Bool:
+    # hal.gemm's fp32 path is always TF32 (mma m16n8k8); it has no strict-fp32
+    # mode. With LLMM_NO_TF32 on NVIDIA the opt-in route therefore hands fp32 to
+    # cuBLAS (COMPUTE_32F), so the flag keeps meaning "strict IEEE fp32" for the
+    # attention GEMMs too. Metal has no cuBLAS, so it keeps hal.gemm.
+    return HAS_CUBLAS and dt == DType.float32 and not USE_TF32
+
+
+comptime _FLASH_ARCH_OK = (
+    has_nvidia_gpu_accelerator() or has_apple_gpu_accelerator()
+)
+comptime _PORTABLE_HAL_FLASH = (
+    _FLASH_ARCH_OK
+    and (not USE_GEMM_ATTENTION)
+    and not is_defined["LLMM_LEGACY_PORTABLE_ATTN"]()
+)
+comptime _GB10_HAL_FLASH = (
+    HAS_CUBLAS
+    and _accelerator_arch().startswith("nvidia:sm_121")
+    and not is_defined["LLMM_GEMM_ATTENTION"]()
+)
+comptime HAL_FLASH_FWD = _FLASH_ARCH_OK and (
+    is_defined["LLMM_HAL_FLASH_FWD"]()
+    or (_PORTABLE_HAL_FLASH or _GB10_HAL_FLASH)
+)
+comptime HAL_FLASH_BWD = _FLASH_ARCH_OK and (
+    is_defined["LLMM_HAL_FLASH_BWD"]()
+    or (_PORTABLE_HAL_FLASH or _GB10_HAL_FLASH)
+)
+
+
+@always_inline
+def _hal_flash_dtype_ok[dtype: DType]() -> Bool:
+    """fp32 runs the tensor cores in TF32, so only when the build allows TF32.
+    """
+    return dtype == DType.bfloat16 or (dtype == DType.float32 and USE_TF32)
+
+
+# The single definition of "this call takes the hal flash route". The forward
+# and backward dispatch sites AND train_gpt2's att_probs allocation all use
+# these, so they cannot drift. `head_dim` is the runtime head dim (the kernels
+# are head_dim 64 only).
+@always_inline
+def hal_flash_fwd_route[dtype: DType](head_dim: Int) -> Bool:
+    """Forward runs the hal flash kernel (no P stored). On the portable path
+    (not USE_GEMM_ATTENTION) only the default-on flag counts, as in
+    attention_fwd; on the GEMM path (NVIDIA / Metal) HAL_FLASH_FWD does."""
+    comptime on = HAL_FLASH_FWD if USE_GEMM_ATTENTION else _PORTABLE_HAL_FLASH
+    comptime if on and _hal_flash_dtype_ok[dtype]():
+        return head_dim == 64
+    else:
+        return False
+
+
+@always_inline
+def hal_flash_bwd_route[dtype: DType](head_dim: Int) -> Bool:
+    comptime if HAL_FLASH_BWD and _hal_flash_dtype_ok[dtype]():
+        return head_dim == 64
+    else:
+        return False
+
+
+@always_inline
+def hal_flash_skips_att_probs[
+    dtype: DType, target: StaticString
+](head_dim: Int) -> Bool:
+    """True when neither the forward nor the backward touches the stored P
+    plane (acts.att_probs): both take the flash route. A forward-only opt-in
+    (backward recomputes from the GEMM path) keeps the allocation, as does the
+    CPU target and any head_dim != 64."""
+    comptime if is_gpu[target]():
+        return hal_flash_fwd_route[dtype](head_dim) and hal_flash_bwd_route[
+            dtype
+        ](head_dim)
+    else:
+        return False
+
+
+# ===----------------------------------------------------------------------=== #
 # Utilities and Helpers
 # ===----------------------------------------------------------------------=== #
 
@@ -1262,45 +1404,8 @@ def attention_fwd_gpu[
 #      flash backward, which is left untouched).
 #   3. A·V as a per-head tensor-core GEMM (bf16 probabilities × bf16 V).
 # It materializes the [B·nh, T, T] scores/probabilities, trading memory for
-# tensor-core throughput. Toggle with USE_GEMM_ATTENTION. This path is built on
-# cuBLAS(Lt) batched GEMMs (see _attn_gemm_batched/attention_bwd_gemm below), so
-# it is enabled on NVIDIA (HAS_CUBLAS) and Apple Silicon (HAS_METAL): on Metal,
-# scalar dot-product loops use zero GPU matrix-unit throughput while linalg.matmul
-# dispatches to Metal's matrix shaders — 8–10× faster (see P11). Other GPU targets
-# (AMD, portable) fall back to the flash kernels (vendor-neutral, no FFI).
-# Independently overridable on NVIDIA with LLMM_FORCE_PORTABLE_GPU=1 (forces both
-# off; USE_GEMM_ATTENTION derives from HAS_CUBLAS when Metal is absent).
-# See docs/ai/metal_port_gotchas_and_optimizations.md P11.
-
-comptime USE_GEMM_ATTENTION = HAS_CUBLAS or HAS_METAL
-
-# Which batched-GEMM implementation backs the GEMM attention path:
-#   NVIDIA (HAS_CUBLAS)  cuBLAS strided-batched  -- the default. hal.gemm measured
-#                        within noise but not uniformly faster on GB10 (see
-#                        docs/ai/structured_kernels_attention_gemm.md), and sm_120
-#                        cannot be measured from here; opt in with
-#                        -D LLMM_HAL_ATTN_GEMM=1.
-#   Metal (HAS_METAL)    the existing scalar headout4 / headout4_transA kernels and
-#                        per-head linalg.matmul -- the default (hal.gemm is slower
-#                        on Metal, see
-#                        docs/ai/structured_kernels_attention_gemm.md); opt in
-#                        with -D LLMM_HAL_ATTN_GEMM=1.
-#   portable GPU         not reachable: USE_GEMM_ATTENTION is false there, so the
-#                        flash/naive kernels run and no batched GEMM is issued.
-#   (fp32 under -D LLMM_NO_TF32 on NVIDIA stays on cuBLAS even with the opt-in.)
-comptime HAL_ATTN_GEMM = is_defined["LLMM_HAL_ATTN_GEMM"]() or not (
-    HAS_CUBLAS or HAS_METAL
-)  # the `or not` arm is dead (USE_GEMM_ATTENTION is false there)
-comptime LEGACY_METAL_GEMM = HAS_METAL and not HAL_ATTN_GEMM
-
-
-def _hal_attn_fp32_strict[dt: DType]() -> Bool:
-    # hal.gemm's fp32 path is always TF32 (mma m16n8k8); it has no strict-fp32
-    # mode. With LLMM_NO_TF32 on NVIDIA the opt-in route therefore hands fp32 to
-    # cuBLAS (COMPUTE_32F), so the flag keeps meaning "strict IEEE fp32" for the
-    # attention GEMMs too. Metal has no cuBLAS, so it keeps hal.gemm.
-    return HAS_CUBLAS and dt == DType.float32 and not USE_TF32
-
+# tensor-core throughput. Whether a build takes this path is decided in the
+# routing section near the top of this file.
 
 # Softmax-forward vectorized-load A/B (item 3): width=1 is the original
 # scalar-per-thread-per-iteration load (bit-identical baseline); True switches
@@ -1423,93 +1528,6 @@ def _attention_softmax_causal_gpu[
                         * inv_s
                     )
                     att_ptr[unsafe_offset=idx] = p.cast[dtype]()
-
-
-# hal flash attention routing (see docs/ai/structured_kernels_flash_attention.md).
-# HAL_FLASH_FWD / HAL_FLASH_BWD select the hal flash kernels (head_dim 64; bf16,
-# or fp32 when TF32 is on; any other shape keeps the existing kernels).
-#   portable GPU (not USE_GEMM_ATTENTION)  ON: nothing but the old scalar kernels
-#       exists there; -D LLMM_LEGACY_PORTABLE_ATTN=1 keeps those (A/B baseline).
-#   NVIDIA GB10 (sm_121*)                  ON: measured faster end to end than the
-#       cuBLAS GEMM attention (docs/ai/structured_kernels_flash_attention.md);
-#       -D LLMM_GEMM_ATTENTION=1 restores the GEMM path (A/B baseline).
-#   other NVIDIA (sm_120, ...)             OFF until measured; opt in with
-#       -D LLMM_HAL_FLASH_FWD=1 and -D LLMM_HAL_FLASH_BWD=1.
-#   Metal                                  OFF: slower than the legacy kernels
-#       on M4 Max (bwd 1.8-4.5x, fp32 train step 2.09x); same opt-in flags.
-# The forward alone is NOT a win on GB10 (it stores no P, so the GEMM backward
-# recomputes QK^T): enable the two flags together.
-# The flash kernels read the Mma register accumulator (acc.g), which only the
-# NVIDIA and Apple backends provide, and assume 32-wide warps. Any other GPU
-# keeps the legacy kernels (also under the opt-in flags).
-comptime _FLASH_ARCH_OK = (
-    has_nvidia_gpu_accelerator() or has_apple_gpu_accelerator()
-)
-comptime _PORTABLE_HAL_FLASH = (
-    _FLASH_ARCH_OK
-    and (not USE_GEMM_ATTENTION)
-    and not is_defined["LLMM_LEGACY_PORTABLE_ATTN"]()
-)
-comptime _GB10_HAL_FLASH = (
-    HAS_CUBLAS
-    and _accelerator_arch().startswith("nvidia:sm_121")
-    and not is_defined["LLMM_GEMM_ATTENTION"]()
-)
-comptime HAL_FLASH_FWD = _FLASH_ARCH_OK and (
-    is_defined["LLMM_HAL_FLASH_FWD"]()
-    or (_PORTABLE_HAL_FLASH or _GB10_HAL_FLASH)
-)
-comptime HAL_FLASH_BWD = _FLASH_ARCH_OK and (
-    is_defined["LLMM_HAL_FLASH_BWD"]()
-    or (_PORTABLE_HAL_FLASH or _GB10_HAL_FLASH)
-)
-
-
-@always_inline
-def _hal_flash_dtype_ok[dtype: DType]() -> Bool:
-    """fp32 runs the tensor cores in TF32, so only when the build allows TF32.
-    """
-    return dtype == DType.bfloat16 or (dtype == DType.float32 and USE_TF32)
-
-
-# The single definition of "this call takes the hal flash route". The forward
-# and backward dispatch sites AND train_gpt2's att_probs allocation all use
-# these, so they cannot drift. `head_dim` is the runtime head dim (the kernels
-# are head_dim 64 only).
-@always_inline
-def hal_flash_fwd_route[dtype: DType](head_dim: Int) -> Bool:
-    """Forward runs the hal flash kernel (no P stored). On the portable path
-    (not USE_GEMM_ATTENTION) only the default-on flag counts, as in
-    attention_fwd; on the GEMM path (NVIDIA / Metal) HAL_FLASH_FWD does."""
-    comptime on = HAL_FLASH_FWD if USE_GEMM_ATTENTION else _PORTABLE_HAL_FLASH
-    comptime if on and _hal_flash_dtype_ok[dtype]():
-        return head_dim == 64
-    else:
-        return False
-
-
-@always_inline
-def hal_flash_bwd_route[dtype: DType](head_dim: Int) -> Bool:
-    comptime if HAL_FLASH_BWD and _hal_flash_dtype_ok[dtype]():
-        return head_dim == 64
-    else:
-        return False
-
-
-@always_inline
-def hal_flash_skips_att_probs[
-    dtype: DType, target: StaticString
-](head_dim: Int) -> Bool:
-    """True when neither the forward nor the backward touches the stored P
-    plane (acts.att_probs): both take the flash route. A forward-only opt-in
-    (backward recomputes from the GEMM path) keeps the allocation, as does the
-    CPU target and any head_dim != 64."""
-    comptime if is_gpu[target]():
-        return hal_flash_fwd_route[dtype](head_dim) and hal_flash_bwd_route[
-            dtype
-        ](head_dim)
-    else:
-        return False
 
 
 # ===----------------------------------------------------------------------=== #
