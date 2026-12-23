@@ -7,11 +7,11 @@ ARMS (one process, one window, so a shared tenant's load cancels in the ratios):
   2.. hal flash forward `_launch_flash_fwd_hal`, one arm per (BR, BC) in `_run_arm`
 
 Each round times ITERS launches per arm between synchronize()s. The paired ratio
-is arm_k / arm_0 per round (median, min, max over ROUNDS); decision 1 of Swarm C
-says an arm is "not slower" iff median(arm_k/arm_0) <= 1 + |median(arm_1/arm_0) - 1|.
+is arm_k / arm_0 per round (median, min, max over ROUNDS); an arm is
+"not slower" iff median(arm_k/arm_0) <= 1 + |median(arm_1/arm_0) - 1|.
 
-  mojo build -I . bench_attn_flash.mojo -o bench_attn_flash   (via the build slot)
-  gpu_slot ./bench_attn_flash        # check nvidia-smi for a heavy tenant first
+  mojo build -I . bench_attn_flash.mojo -o bench_attn_flash && ./bench_attn_flash
+  # check nvidia-smi for a heavy tenant first
 """
 
 from std.math import sqrt

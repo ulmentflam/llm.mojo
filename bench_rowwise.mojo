@@ -1,4 +1,4 @@
-"""Rowwise / optimizer kernel bench + golden-output harness (Swarm C, C3).
+"""Rowwise / optimizer kernel bench + golden-output harness.
 
 Calls the HOST entry points of layernorm, encoder, softmax, crossentropy,
 fused_classifier, adamw (the code path the trainer takes), so the same file
@@ -7,7 +7,6 @@ a golden hash of the outputs from the first call on fresh data (bitwise
 comparison old vs new) and 5 timed blocks (us/launch, back to back enqueue,
 one sync per block).
 
-  gpu_slot.sh ./bench_rowwise   (shared GPU lock), A/B via the interleave script in the swarm scratchpad
   ./bench_rowwise [ROWS_SMALL] [ROWS_VOCAB] [all|ln|enc|vocab|adamw]
 
 Output lines: `case name=<n> dt=<d> us=<a,b,c,d,e> hash=<h> sum=<s>`.
@@ -127,7 +126,6 @@ def report(name: String, dt: String, t: Timer, h: String, det: Int = 1):
     print("case name=" + name + " dt=" + dt + " det=" + String(det) + " us=" + t.res + " hash=" + h)
 
 
-# --------------------------------------------------------------------------- #
 def bench_ln[dt: DType](ctx: DeviceContext, rows: Int, C: Int) raises:
     var B = 4
     var T = rows // 4
@@ -139,7 +137,6 @@ def bench_ln[dt: DType](ctx: DeviceContext, rows: Int, C: Int) raises:
     var rstd = zeros[DType.float32](ctx, rows)
     var eps = Scalar[DType.float32](1e-5)
     var name = String(dt)
-    # fwd
     var tm = Timer()
     layernorm_fwd[dt, TGT](_mut(o), _imm(x), _imm(g), _imm(b), eps, _mut(mean), _mut(rstd), Int64(B), Int64(T), Int64(C), ctx)
     var h = hash_buf(ctx, o, rows * C) + "|" + hash_buf(ctx, rstd, rows)
@@ -151,7 +148,6 @@ def bench_ln[dt: DType](ctx: DeviceContext, rows: Int, C: Int) raises:
             layernorm_fwd[dt, TGT](_mut(o), _imm(x), _imm(g), _imm(b), eps, _mut(mean), _mut(rstd), Int64(B), Int64(T), Int64(C), ctx)
         tm.stop(ctx)
     report("layernorm_fwd", name, tm, h)
-    # fused residual fwd
     var x2 = rnd[dt](ctx, rows * C, 1.0)
     var res = zeros[dt](ctx, rows * C)
     var tm2 = Timer()
@@ -165,7 +161,6 @@ def bench_ln[dt: DType](ctx: DeviceContext, rows: Int, C: Int) raises:
             layernorm_fused_residual_fwd[dt, TGT](_mut(res), _mut(o), _imm(x), _imm(x2), _imm(g), _imm(b), eps, _mut(mean), _mut(rstd), Int64(B), Int64(T), Int64(C), ctx)
         tm2.stop(ctx)
     report("layernorm_fused_residual_fwd", name, tm2, h2)
-    # bwd
     var dout = rnd[dt](ctx, rows * C, 1.0)
     var dinp = zeros[dt](ctx, rows * C)
     var dg = zeros[dt](ctx, C)
@@ -289,7 +284,7 @@ def bench_vocab[dt: DType](ctx: DeviceContext, rows: Int, V: Int, Vp: Int) raise
             softmax_bwd[dt, TGT](_mut(dlog), _imm(dprobs), _imm(probs), Int64(B), Int64(T), Int64(V), Int64(Vp), ctx)
         tm2.stop(ctx)
     report("softmax_bwd", name, tm2, h2)
-    # crossentropy (on probs)
+    # crossentropy over the softmax probs (probs [rows, Vp])
     var losses = zeros[DType.float32](ctx, rows)
     var dloss = rnd[DType.float32](ctx, rows, 0.5, 0.5)
     var tm3 = Timer()

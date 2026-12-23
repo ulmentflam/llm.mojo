@@ -2,7 +2,7 @@
 harness can call: global_norm (squared partials + aggregate, deterministic) and
 muon_momentum_gpu (block reduction + one fp32 atomic per block, NOT
 deterministic). Same case-line format as bench_rowwise.mojo so ab.py works on
-it. Compiled against both the pre-hal tree and the hal tree.
+it.
 
   ./bench_norm_muon
 """

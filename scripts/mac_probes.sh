@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One-command Apple-Silicon probe pack (Swarm C, owner C6). Run on the Mac with
+# One-command Apple-Silicon probe pack. Run on the Mac with
 # `make mac-probes`; paste the whole block between the "BEGIN/END mac_probes" markers.
 #
 # Builds and runs each probe in tests/mac/ under a timeout, so a hang (the Metal
@@ -50,7 +50,7 @@ PROBES=(
   "pb_pipe_own_relaxed|tests/mac/pb_pipe_own.mojo|@XFAIL"
   "pb_pipe_own_acqrel|tests/mac/pb_pipe_own.mojo|-D ACQREL=1 @METAL4"
 )
-# Extra entries (hal tests, kernel checks) are appended below by later versions:
+# Extra entries (hal tests, kernel checks) use the form:
 #   "t:<name>|<tests/test_hal_x.mojo>|<flags>" builds with -I . and runs as a test file.
 EXTRA_PROBES=(
   "t:test_hal_mma|tests/test_hal_mma.mojo|-I tests"
