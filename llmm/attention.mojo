@@ -24,7 +24,7 @@ from llmm.cublas_ext import (
 )
 from _cublas.dtype import DataType
 from linalg.matmul.vendor.blas import _get_global_handle
-from layout.tensor_core import TensorCore, shape_16x8x16
+from layout.tensor_core import TensorCore
 from max.gpu.primitives import warp
 from max.gpu.primitives import block
 from extensibility import InputTensor
@@ -2405,8 +2405,6 @@ def attention_fwd_gemm[
     var attention_scale = Scalar[DType.float32](1.0) / sqrt(
         Scalar[DType.float32](hd)
     )
-    var device_ctx = ctx
-
     # Fused hal flash forward (default on GB10 and portable GPUs, opt-in
     # elsewhere with -D LLMM_HAL_FLASH_FWD=1): no [B*nh, T, T] scores/probabilities;
     # produces the same attn + lse the GEMM backward
@@ -2423,7 +2421,7 @@ def attention_fwd_gemm[
                 BH,
                 T,
                 hd,
-                device_ctx,
+                ctx,
                 cache,
                 head_max,
                 NH,
@@ -2441,15 +2439,13 @@ def attention_fwd_gemm[
     if cache:
         scores_addr = cache.value()[].gemm_scores_addr
         att_addr = cache.value()[].gemm_att_addr
-    var scores = _gemm_scratch_buffer[dtype](
-        scores_addr, BH * T * T, device_ctx
-    )
+    var scores = _gemm_scratch_buffer[dtype](scores_addr, BH * T * T, ctx)
     # The probability buffer's above-diagonal half is zeroed once at allocation:
     # the causal softmax then writes only the lower triangle each step (the upper
     # stays structurally zero), and A·V / the backward read it as zero. Halves
     # the softmax's store traffic.
     var att = _gemm_scratch_buffer[dtype](
-        att_addr, BH * T * T, device_ctx, zero_on_alloc=True
+        att_addr, BH * T * T, ctx, zero_on_alloc=True
     )
     if cache:
         if att_addr == 0:
@@ -2459,14 +2455,14 @@ def attention_fwd_gemm[
         cache.value()[].gemm_att_addr = att[0]
     var scores_base = scores[1]
     var scores_immut = rebind[ImmutKernelPtr[dtype]](scores_base)
-    var att_base = _causal_probs_plane[dtype](att[1], cache, BH, T, device_ctx)
+    var att_base = _causal_probs_plane[dtype](att[1], cache, BH, T, ctx)
 
     # Step 1: QKᵀ for all heads in one cublasGemmStridedBatchedEx call. bf16 Q/K
     # in, bf16 scores out; the scale is applied in the softmax so Q/K stay
     # unscaled for backward. Batching all heads lifts the tensor-core utilization
     # the per-head (head_dim=64) launches left on the table.
     _attention_bmm_scoreout[dtype, dtype, target](
-        query_ptr, key_ptr, scores_base, BH, T, hd, device_ctx
+        query_ptr, key_ptr, scores_base, BH, T, hd, ctx
     )
     # No fence needed: cuBLAS (via the vendor handle bound to ctx's stream) and
     # the softmax kernel run on the *same* stream, so the softmax's read of the
@@ -2506,7 +2502,7 @@ def attention_fwd_gemm[
             NH,
             T,
             attention_scale,
-            device_ctx,
+            ctx,
         )
     else:
         _launch_causal_softmax[dtype, 1](
@@ -2519,7 +2515,7 @@ def attention_fwd_gemm[
             NH,
             T,
             attention_scale,
-            device_ctx,
+            ctx,
         )
 
     # Step 3: A·V for all heads in one batched call. bf16 probabilities × bf16 V
@@ -2527,7 +2523,7 @@ def attention_fwd_gemm[
     # probabilities is ordered after the softmax's write).
     var att_immut = rebind[ImmutKernelPtr[dtype]](att_base)
     _attention_bmm_headout[dtype, target](
-        att_immut, value_ptr, output_ptr, BH, T, hd, device_ctx
+        att_immut, value_ptr, output_ptr, BH, T, hd, ctx
     )
 
 
@@ -5261,8 +5257,6 @@ def attention_bwd_gemm[
     var attention_scale = Scalar[DType.float32](1.0) / sqrt(
         Scalar[DType.float32](hd)
     )
-    var device_ctx = ctx
-
     # Persistent scratch (allocated once, kept alive in the KVCache), all in
     # `dtype` except the fp32 row sums D: P shares the forward's probability
     # plane (gemm_att_addr), then dS, the recomputed QKᵀ scores and dP = dO·Vᵀ.
@@ -5279,15 +5273,13 @@ def attention_bwd_gemm[
         d_addr = cache.value()[].gemm_d_addr
     # P and dS are causal: their above-diagonal half must stay zero for the dense
     # gradient GEMMs while the P+dS kernel writes only the lower triangle.
-    var p = _gemm_scratch_buffer[dtype](
-        p_addr, plane, device_ctx, zero_on_alloc=True
-    )
+    var p = _gemm_scratch_buffer[dtype](p_addr, plane, ctx, zero_on_alloc=True)
     var ds = _gemm_scratch_buffer[dtype](
-        ds_addr, plane, device_ctx, zero_on_alloc=True
+        ds_addr, plane, ctx, zero_on_alloc=True
     )
-    var scores = _gemm_scratch_buffer[dtype](scores_addr, plane, device_ctx)
-    var dp = _gemm_scratch_buffer[dtype](dp_addr, plane, device_ctx)
-    var d = _gemm_scratch_buffer[DType.float32](d_addr, BH * T, device_ctx)
+    var scores = _gemm_scratch_buffer[dtype](scores_addr, plane, ctx)
+    var dp = _gemm_scratch_buffer[dtype](dp_addr, plane, ctx)
+    var d = _gemm_scratch_buffer[DType.float32](d_addr, BH * T, ctx)
     if cache:
         cache.value()[].gemm_att_addr = p[0]
         cache.value()[].gemm_ds_addr = ds[0]
@@ -5331,7 +5323,7 @@ def attention_bwd_gemm[
 
     comptime BLOCK_SIZE = 256
     comptime SM_OVERPROVISION = 32
-    var num_sm = device_ctx.get_attribute(DeviceAttribute.MULTIPROCESSOR_COUNT)
+    var num_sm = ctx.get_attribute(DeviceAttribute.MULTIPROCESSOR_COUNT)
 
     def _grid(work: Int) {imm} -> Int:
         return max(min(ceildiv(work, BLOCK_SIZE), SM_OVERPROVISION * num_sm), 1)
@@ -5348,13 +5340,13 @@ def attention_bwd_gemm[
     # probs were NOT stored — otherwise we read them directly (skip a big matmul).
     if not use_stored:
         _attention_bmm_scoreout[dtype, dtype, target](
-            query_ptr, key_ptr, scores_buf, BH, T, hd, device_ctx
+            query_ptr, key_ptr, scores_buf, BH, T, hd, ctx
         )
     _attention_bmm_scoreout[dtype, dtype, target](
-        d_output_ptr, value_ptr, dp_buf, BH, T, hd, device_ctx
+        d_output_ptr, value_ptr, dp_buf, BH, T, hd, ctx
     )
     comptime if _PROF:
-        device_ctx.synchronize()
+        ctx.synchronize()
         var _n = global_perf_counter_ns()
         print("  A scoreout(dP)", Float64(_n - _tp) / 1e6, "ms")
         _tp = _n
@@ -5364,8 +5356,8 @@ def attention_bwd_gemm[
     # Phase B (default-stream kernels, ordered with no inter-fences): D_i, then
     # the fused P-recompute + dS over the scores plane.
     comptime d_kernel = _attention_bwd_rowdot_gpu[dtype]
-    var d_compiled = device_ctx.compile_function[d_kernel]()
-    device_ctx.enqueue_function(
+    var d_compiled = ctx.compile_function[d_kernel]()
+    ctx.enqueue_function(
         d_compiled,
         Int64(BH * T),
         Int64(hd),
@@ -5376,7 +5368,7 @@ def attention_bwd_gemm[
         block_dim=(BLOCK_SIZE,),
     )
     comptime if _PROF:
-        device_ctx.synchronize()
+        ctx.synchronize()
         var _n = global_perf_counter_ns()
         print("  B rowdot(D)", Float64(_n - _tp) / 1e6, "ms")
         _tp = _n
@@ -5393,8 +5385,8 @@ def attention_bwd_gemm[
         comptime kernel = _attention_bwd_p_and_ds_gpu[
             dtype, PDS_WIDTH, stored_p=stored_p, aligned=aligned
         ]
-        var compiled = device_ctx.compile_function[kernel]()
-        device_ctx.enqueue_function(
+        var compiled = ctx.compile_function[kernel]()
+        ctx.enqueue_function(
             compiled,
             Int64(pds_blocks),
             Int64(T),
@@ -5421,7 +5413,7 @@ def attention_bwd_gemm[
             launch_p_and_ds[False, False]()
 
     comptime if _PROF:
-        device_ctx.synchronize()
+        ctx.synchronize()
         var _n = global_perf_counter_ns()
         print("  B pds(P+dS)", Float64(_n - _tp) / 1e6, "ms")
         _tp = _n
@@ -5434,10 +5426,10 @@ def attention_bwd_gemm[
     # Metal route has dedicated transposed-A kernels below).
     var ds_immut = rebind[ImmutKernelPtr[dtype]](ds_buf)
     _attention_bmm_headout[dtype, target](
-        ds_immut, key_ptr, d_query_ptr, BH, T, hd, device_ctx
+        ds_immut, key_ptr, d_query_ptr, BH, T, hd, ctx
     )
     comptime if _PROF:
-        device_ctx.synchronize()
+        ctx.synchronize()
         var _n = global_perf_counter_ns()
         print("  C dQ=dS.K headout", Float64(_n - _tp) / 1e6, "ms")
         _tp = _n
@@ -5454,13 +5446,13 @@ def attention_bwd_gemm[
         #   dK[T,HD] = dSᵀ · Q   (A=dS[BH,T,T], B=Q[BH,T,HD])
         #   dV[T,HD] = Pᵀ · dO    (A=P [BH,T,T], B=dO[BH,T,HD])
         _launch_headout4_transA[dtype](
-            ds_immut, query_ptr, d_key_ptr, BH, T, hd, device_ctx
+            ds_immut, query_ptr, d_key_ptr, BH, T, hd, ctx
         )
         _launch_headout4_transA[dtype](
-            p_immut, d_output_ptr, d_value_ptr, BH, T, hd, device_ctx
+            p_immut, d_output_ptr, d_value_ptr, BH, T, hd, ctx
         )
         comptime if _PROF:
-            device_ctx.synchronize()
+            ctx.synchronize()
             var _n = global_perf_counter_ns()
             print("  C dK/dV (2 transA GEMM)", Float64(_n - _tp) / 1e6, "ms")
             _tp = _n
@@ -5477,7 +5469,7 @@ def attention_bwd_gemm[
             T * hd,
             False,
             BH,
-            device_ctx,
+            ctx,
             transpose_a=True,
         )
         _attn_gemm_batched[dtype, dtype, dtype](
@@ -5492,7 +5484,7 @@ def attention_bwd_gemm[
             T * hd,
             False,
             BH,
-            device_ctx,
+            ctx,
             transpose_a=True,
         )
     # NOTE: No explicit fence needed here — all kernels are on the same stream
