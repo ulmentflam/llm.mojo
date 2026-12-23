@@ -3675,6 +3675,13 @@ struct GPT2[
         )
         self.rotary_rows = T_max
 
+    def _att_probs_addr(self) -> Int:
+        """Where attention stores / reads the softmax probs P, or 0 when the
+        allocation was skipped (hal flash route: see `allocate_activations`)."""
+        if self.act_sizes[Activations.att_probs] == 0:
+            return 0
+        return Int(self.acts.att_probs)
+
     def allocate_activations(mut self, batch_size: Int, seq_len: Int) raises:
         self.batch_size = batch_size
         self.seq_len = seq_len
@@ -4358,12 +4365,10 @@ struct GPT2[
             # kernels: measured +3.5% step time (fp32 736.6→762.9 ms, bf16
             # 587.1→606.8 ms, B=4 T=1024) — the att_probs store is no longer the
             # bottleneck, so the extra backward QKᵀ GEMM costs more than the store
-            # saves. Flip these two assignments to `if not HAS_METAL` /
-            # att_probs_addr=0 to trade that 3.5% for ~2.4 GB (fp32) less memory
+            # saves. Make `_att_probs_addr` return 0 on Metal (`if not HAS_METAL`)
+            # to trade that 3.5% for ~2.4 GB (fp32) less memory
             # if T-scaling (att_probs grows as T²) ever makes the store dominate.
-            self.kv_cache.att_probs_addr = 0 if self.act_sizes[
-                Activations.att_probs
-            ] == 0 else Int(self.acts.att_probs)
+            self.kv_cache.att_probs_addr = self._att_probs_addr()
             self.kv_cache.att_probs_layer = layer
             self.kv_cache.att_probs_stride = (
                 batch_size * num_heads * seq_len * seq_len
@@ -5787,9 +5792,7 @@ struct GPT2[
             # Attention backward — read the forward-stored probs P from
             # acts.att_probs[layer] (see the forward store note; recompute is
             # correct but a net perf loss with the current Metal GEMM kernels).
-            self.kv_cache.att_probs_addr = 0 if self.act_sizes[
-                Activations.att_probs
-            ] == 0 else Int(self.acts.att_probs)
+            self.kv_cache.att_probs_addr = self._att_probs_addr()
             self.kv_cache.att_probs_layer = layer
             self.kv_cache.att_probs_stride = (
                 batch_size * num_heads * seq_len * seq_len
