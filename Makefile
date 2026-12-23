@@ -7,7 +7,7 @@ LATEX_SOURCES := docs/backprop.tex
 # Auto-detect python library for Mojo standard library python interop.
 # Keep this a repo-relative path — absolute iCloud paths contain spaces and
 # break Mojo's libpython discovery if MOJO_PYTHON_LIBRARY is unset at runtime.
-MOJO_PYTHON_LIBRARY ?= $(shell find .pixi/envs/default/lib -maxdepth 1 \( -name 'libpython3*.dylib' -o -name 'libpython3*.so' \) -print -quit 2>/dev/null)
+MOJO_PYTHON_LIBRARY ?= $(shell scripts/_find_libpython.sh . 2>/dev/null)
 export MOJO_PYTHON_LIBRARY
 
 TRAIN_MOJO_SRC := train_gpt2.mojo
