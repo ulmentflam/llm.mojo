@@ -26,8 +26,8 @@
 # Why this abstraction. MMA is where the backends differ most: fragment
 # layout, instruction shape and accumulator ownership are all different, so
 # before the hal the 4 Metal attention GEMMs were scalar-FMA near-copies and
-# NVIDIA had no hand-written MMA GEMM at all (every NVIDIA GEMM was
-# cuBLASLt).
+# NVIDIA had no hand-written MMA GEMM at all (every NVIDIA GEMM went
+# through cuBLAS or cuBLASLt).
 #
 # - Why a warp-level atom and an opaque `Acc`: the recipe (K loop, masking,
 #   epilogue math) is identical across backends; only the register layout

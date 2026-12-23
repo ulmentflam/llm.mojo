@@ -33,10 +33,11 @@
 #   full/empty counters only ever increase and are compared against (phase
 #   +/- 1) times the arrival count, so there is no flag to reset between
 #   laps.
-# - Why release/acquire on every target: relaxed ordering fails on Apple
-#   (`pb_pipe_own_relaxed`, 32/32 lanes), and no threadgroup-fence intrinsic
-#   was found in the MAX API to fix it. Release/acquire needs a Metal 4
-#   deployment target.
+# - Why release/acquire ordering in the SMEM-counter backend (Metal; NVIDIA
+#   uses hardware mbarriers, which carry their own ordering): relaxed ordering
+#   fails on Apple (`pb_pipe_own_relaxed`, 32/32 lanes), and no
+#   threadgroup-fence intrinsic was found in the MAX API to fix it.
+#   Release/acquire needs a Metal 4 deployment target.
 # - Why Metal defaults to stages=1 plus `barrier()`: with no async copy there
 #   is nothing to overlap, and Apple gives no forward-progress guarantee
 #   between simdgroups, so one spinning on another can hang.
@@ -55,7 +56,7 @@ from structured_kernels.pipeline_backend import (
 
 from .target import Device
 
-# Memory ordering of the counter protocol: release/acquire on every GPU target.
+# Memory ordering of the SMEM-counter protocol (Metal backend): release/acquire.
 # Apple needs a Metal 4 deployment target for that, which the compile gate
 # `--target-accelerator apple-m4-metal4` provides (plain `metal:4` does not).
 comptime ARRIVE_ORD = Ordering.release
