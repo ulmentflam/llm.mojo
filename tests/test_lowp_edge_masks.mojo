@@ -1,6 +1,6 @@
 # ===----------------------------------------------------------------------=== #
 # Edge-mask tests for the three 32x32-tile transpose kernels at sizes that are
-# NOT multiples of 32 (V6 LOW-1): `_quantize_transpose_kernel_devscale`,
+# NOT multiples of 32: `_quantize_transpose_kernel_devscale`,
 # `_quantize_dual_kernel_devscale` (llmm/lowp.mojo) and
 # `_rht_transpose_tiled_kernel` (llmm/matmul.mojo).
 #

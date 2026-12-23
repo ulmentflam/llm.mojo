@@ -47,8 +47,8 @@ def test_traced_kernel_result_and_events() raises:
     # A non-empty path enables the profiler; the test never calls close(), and the
     # path is a fresh mkdtemp dir, not a fixed /tmp file.
     var prof = TraceProfiler(mkdtemp(prefix="llmm_gpu_trace_") + "/trace.json")
-    # A host event first, so the profiler already has a host t0 (V4 M1: the GPU
-    # stamps used to be rebased against it and wrapped UInt64).
+    # A host event first, so the profiler already has a host t0 (GPU stamps are
+    # rebased against it; an underflow would wrap UInt64).
     var h0 = global_perf_counter_ns()
     prof.complete("host_step", "cpu", h0, h0 + 1000)
     var ev = tr.emit(ctx, prof, "affine")

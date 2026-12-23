@@ -77,7 +77,7 @@ def test_very_negative_logits_do_not_hit_fallback() -> None:
     logits = (-110.0 - rng.random(n) * 110.0).astype(np.float32)
     argmax = int(np.argmax(logits))
     assert float(logits.max()) < -100.0
-    # The old algorithm degenerates to the fallback for every coin.
+    # The unstabilised algorithm degenerates to the fallback for every coin.
     assert all(
         sample_softmax_llmc_original(logits, c) == n - 1 for c in (0.0, 0.5, 0.9)
     )
@@ -112,7 +112,7 @@ def test_matches_original_llmc_in_normal_range(seed: int) -> None:
     old = [sample_softmax_llmc_original(logits, float(c)) for c in coins]
     new = [sample_softmax_c(logits, float(c)) for c in coins]
     # Every mismatch must sit at a cdf boundary: the float64 scaled coin is
-    # within 1e-6 (relative) of the boundary cdf at the old or new pick.
+    # within 1e-6 (relative) of the boundary cdf at the unstabilised or stabilised pick.
     x = logits.astype(np.float32)
     cdf = np.cumsum(np.exp(x - x.max()).astype(np.float64))
     mismatches = 0

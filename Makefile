@@ -15,8 +15,8 @@ TRAIN_BIN := build/train_gpt2
 TRAIN_RUNNER := scripts/run_train_gpt2.sh
 # macOS only: build for the Metal 4 deployment target of this chip
 # (apple-m<N>-metal4). Release/acquire atomics (hal CounterPipeline) are
-# rejected on plain metal:N, and relaxed atomics are wrong on Apple (Mac probe
-# runs 1-2, pb_pipe_own). Empty on Linux, so NVIDIA/CPU builds are unchanged.
+# rejected on plain metal:N, and relaxed atomics are wrong on Apple (verified
+# by the tests/mac probes). Empty on Linux, so NVIDIA/CPU builds are unchanged.
 METAL4_CHIP := $(shell [ "$$(uname -s)" = Darwin ] && sysctl -n machdep.cpu.brand_string 2>/dev/null | sed -n 's/^Apple M\([0-9][0-9]*\).*/\1/p')
 MOJO_TARGET_FLAGS := $(if $(METAL4_CHIP), --target-accelerator apple-m$(METAL4_CHIP)-metal4,)
 MOJO_INCLUDES := -I .$(MOJO_TARGET_FLAGS)
@@ -138,12 +138,12 @@ IS_APPLE_SILICON := $(shell [ "$$(uname -s)" = "Darwin" ] && [ "$$(uname -m)" = 
 # 1 when this host has an NVIDIA GPU. Mojo resolves has_nvidia_gpu_accelerator(),
 # and with it llmm/vendor.mojo's HAS_CUBLAS, from the build host, so cuBLAS-only
 # code compiles only where this is 1. Detection must not depend on a responsive
-# bare nvidia-smi: under GPU load `timeout 2 nvidia-smi` timed out and
-# compile-rest silently skipped the NVIDIA-only builds while `make check` went
-# green. So a populated /proc/driver/nvidia/gpus (driver bound to a GPU, no
-# userspace call) counts as a GPU, else `nvidia-smi -L` (enumeration only) with
-# a 30s timeout. A GPU that is present but slow is therefore still built for,
-# and a real failure is loud instead of a skip.
+# bare nvidia-smi: under GPU load `timeout 2 nvidia-smi` can time out, and
+# compile-rest would then silently skip the NVIDIA-only builds while `make
+# check` went green. So a populated /proc/driver/nvidia/gpus (driver bound to a
+# GPU, no userspace call) counts as a GPU, else `nvidia-smi -L` (enumeration
+# only) with a 30s timeout. A GPU that is present but slow is therefore still
+# built for, and a real failure is loud instead of a skip.
 HAS_NVIDIA_GPU := $(shell \
   if [ -n "$$(ls /proc/driver/nvidia/gpus 2>/dev/null)" ]; then echo 1; \
   elif command -v nvidia-smi >/dev/null 2>&1 && timeout 30 nvidia-smi -L 2>/dev/null | grep -q '^GPU '; then echo 1; \
@@ -1501,15 +1501,15 @@ test-mojo: | $(PIXI_STAMP)
 # the box — upstream bug, see docs/ai/max_cpu_custom_op_crash_2026-07-24.md.
 # Warn up front; retry failures twice to absorb one-off flakes on a quiet box.
 #
-# Collection errors must NEVER be masked. On a cold env the first parallel run
-# used to die at collection (xdist "Different tests were collected between gwN
-# and gwM": workers race to compile max/_kv_cache_ops/__mojocache__), and the
-# --last-failed retry then re-ran pytest's tiny last-failed set and exited 0 --
-# ~400 tests never ran and the gate was green. So: (1) warm the MAX kernel
-# cache serially first; (2) only plain test FAILURES (pytest exit 1, no
-# "error" in the summary) are retried; (3) the retry must re-pass at least as
-# many tests as failed, and the verdict reports the first run's collected
-# count. Logs: build/test-python/{run1,retry}.log.
+# Collection errors must NEVER be masked. On a cold env parallel workers race
+# to compile max/_kv_cache_ops/__mojocache__ and xdist dies at collection
+# ("Different tests were collected between gwN and gwM"). A --last-failed retry
+# would then re-run only pytest's tiny last-failed set and exit 0 -- ~400 tests
+# never ran and the gate was green. So: (1) warm
+# the MAX kernel cache serially first; (2) only plain test FAILURES (pytest
+# exit 1, no "error" in the summary) are retried; (3) the retry must re-pass at
+# least as many tests as failed, and the verdict reports the first run's
+# collected count. Logs: build/test-python/{run1,retry}.log.
 test-python: build-mojo
 	@if pgrep -f 'build/train_gpt2' >/dev/null 2>&1; then \
 		echo "WARNING: a train_gpt2 process is running — CPU custom-op tests"; \
@@ -1772,7 +1772,7 @@ clean:
 	rm -rf build/llmc
 	@# figures/ holds dated, hardware-stamped benchmark PNGs — kept on purpose.
 
-# Apple-Silicon probe pack (Swarm C): builds and runs tests/mac/*.mojo and prints one
+# Apple-Silicon probe pack: builds and runs tests/mac/*.mojo and prints one
 # pasteable result block. Run on the Mac; see scripts/mac_probes.sh for knobs.
 mac-probes: | $(PIXI_STAMP)
 	@PIXI="$(PIXI)" ./scripts/mac_probes.sh

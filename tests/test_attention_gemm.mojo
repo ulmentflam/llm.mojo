@@ -253,7 +253,7 @@ comptime TOL_BF16 = 1.5e-2  # bf16 output rounding (8-bit mantissa)
 # True where _attn_gemm_batched rejects transpose_a (default Metal): the dK/dV
 # cases then run _launch_headout4_transA, which needs dense (unpadded) batches.
 # -D LLMM_TEST_TA_KERNEL=1 forces that route on any GPU (the kernel is portable),
-# which is how it is exercised without a Mac.
+# which lets it be exercised without Apple hardware.
 comptime LEGACY_TA_KERNEL = LEGACY_METAL_GEMM or is_defined[
     "LLMM_TEST_TA_KERNEL"
 ]()
@@ -631,7 +631,7 @@ def _gpu_body_notf32_default_route_is_strict_fp32[on: Bool]() raises:
     # so a 1e-5 bound only passes when fp32 went to cuBLAS COMPUTE_32F. Odd T
     # only: for 16-aligned shapes cuBLAS itself may pick a TF32 kernel under
     # COMPUTE_32F (the global handle enables TF32 math; measured 2.4e-4 at
-    # 128x64x128 with no hal involved), which is outside this fix.
+    # 128x64x128 with no hal involved), which is outside what this test checks.
     comptime if HAS_CUBLAS and not USE_TF32:
         var c = shared_gpu_ctx()
         _check[DType.float32, False, False, 3, True](
@@ -656,9 +656,8 @@ def test_notf32_default_route_is_strict_fp32() raises:
 
 
 def test_cpu_metal_fn_rejects_transpose_a() raises:
-    # Latent bug (fixed): the function ignored transpose_a and returned the
-    # non-transposed product. It must refuse, on a CPU context, before touching
-    # any device (so this is reachable without a GPU).
+    # Silently ignoring transpose_a would return the non-transposed product, so
+    # the function must refuse, on a CPU context, before touching any device.
     var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
     var buf = ctx.enqueue_create_buffer[DType.float32](64)
     var raised = False

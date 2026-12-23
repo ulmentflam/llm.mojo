@@ -180,7 +180,7 @@ def test_dataloader_shards() raises:
 def test_dataloader_missing_shard_raises() raises:
     # A shard that vanishes before a rollover must surface as a catchable error
     # from next_batch (Mojo 1.2: "invalid file handle"). With the Optional
-    # FileHandle it used to hit Optional.value() on empty and ABORT the process.
+    # FileHandle, Optional.value() on empty would ABORT the process.
     var os = Python.import_module("os")
     var utils = Python.import_module("data.utils")
     utils.write_datafile(

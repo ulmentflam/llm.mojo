@@ -5,16 +5,15 @@
 #   NVIDIA sm_120/121: `mma.sync` m16n8k16 (bf16/fp16) or m16n8k8 (fp32 via
 #       TF32), through max.gpu.compute.mma. Two n-halves make a 16x16 tile.
 #       Fragment loads are element reads through the TileTensor (any layout,
-#       SMEM or DRAM), so the reference is slow-but-correct; hal-v2 swaps in
-#       ldmatrix/swizzled loads behind the same signatures.
+#       SMEM or DRAM), so this is slow-but-correct; ldmatrix/swizzled loads
+#       could replace them behind the same signatures.
 #   Apple (Metal 4): simdgroup_matrix 8x8x8 (`_mma_apple_8x8`), four per 16x16
 #       tile step. NOT the 16x16x16 MmaOpApple: that needs GPUFamily10 (M5+)
-#       and fails pipeline creation on M4 (family 9), found on the first Mac
-#       run. Fragments are element reads with the simdgroup_matrix lane map
-#       (see `_apple_rc`); probe pa_mma_apple checks that map on the device.
+#       and fails pipeline creation on M4 (family 9). Fragments are element reads with the simdgroup_matrix lane map
+#       (see `_apple_rc`).
 #       The accumulator keeps the SIMD[out, 8] per 16x16 tile shape: lanes
 #       [2s, 2s+1] are the 8x8 sub-tile s = (s // 2, s % 2) (row block, col block).
-#       Compile-verified for apple-m4-metal4; Mac run-verification pending.
+#       Only compile-verified for apple-m4-metal4.
 #   CPU: one worker owns the whole tile; scalar fp32-accumulating loops.
 #
 # `Acc` is opaque. Epilogues go through `store_apply`, which is portable. The

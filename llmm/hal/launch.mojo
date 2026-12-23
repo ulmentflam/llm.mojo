@@ -1,17 +1,11 @@
 # ===----------------------------------------------------------------------=== #
 # hal.launch: launch geometry shared by every rowwise / elementwise kernel.
 #
-# Replaces the "grid = min(rows, 32 * SMs)" heuristic that is copy-pasted in 16
-# places and the aligned/unaligned dispatch test. Host side only.
-#
-# Not provided (design 2.7 listed them, Mojo 1.3 cannot express them well):
-#   * `launch_rows` / `for_target`: forwarding a `*args` pack into
-#     `enqueue_function` plus a kernel *function* parameter is not supported,
-#     and `is_cpu[target]` / `is_gpu[target]` already is the host dispatch.
-#   * `KernelCache`: `compile_function` is cached by MAX; the address caching
-#     in attention's KVCache stays where it is.
-# `llmm/vendor.mojo` stays the host-routing module (HAS_CUBLAS, HAS_METAL,
-# USE_TF32, ctx targets); it is coordinator-owned and not re-exported here.
+# Host side only. There is no `launch_rows` / `for_target`: Mojo 1.3 cannot
+# forward a `*args` pack into `enqueue_function` together with a kernel
+# *function* parameter, and `is_cpu[target]` / `is_gpu[target]` already is the
+# host dispatch. `llmm/vendor.mojo` stays the host-routing module (HAS_CUBLAS,
+# HAS_METAL, USE_TF32, ctx targets) and is not re-exported here.
 # ===----------------------------------------------------------------------=== #
 
 from max.gpu.host import DeviceAttribute, DeviceContext
@@ -73,7 +67,7 @@ def grid_elems(n: Int, block: Int, width: Int = 1) -> Int:
 def is_aligned[dt: DType, width: Int](*strides: Int) -> Bool:
     """Host side of the aligned/unaligned kernel split: every stride (row
     pitch, channel count, ...) is a multiple of the vector width. Pointer
-    alignment is the caller's allocator's guarantee, as today."""
+    alignment is the caller's allocator's guarantee."""
     for i in range(len(strides)):
         if strides[i] % width != 0:
             return False

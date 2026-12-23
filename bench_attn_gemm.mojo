@@ -15,7 +15,7 @@ ARMS (all in ONE process so a shared tenant's load cancels in the ratios):
 Each round runs arm0, arm1 and the hal arms back to back, ITERS launches each, timed
 by wall clock around a synchronize. The paired ratio is arm_k / arm_0 per round;
 we report median [min,max] over ROUNDS, plus A/A. The arm order alternates
-every round (0,1,hal... on even rounds, hal...,1,0 on odd ones). Decision 1 of Swarm C: hal is
+every round (0,1,hal... on even rounds, hal...,1,0 on odd ones). hal is
 "not slower" iff median(arm2/arm0) <= 1 + |median(arm1/arm0) - 1| (the A/A noise
 measured in the same window) on EVERY shape and dtype.
 
@@ -160,8 +160,8 @@ def _run_arm[
         # production wrappers bypass it: PV runs _launch_headout4, dK/dV the fused
         # _launch_headout4_transA (_attn_gemm_batched raises on transpose_a there), and
         # QK^T the batched scoreout kernel up to T=SCOREOUT_MAX_T. Calling
-        # _attn_gemm_batched directly timed the per-head linalg fallback for PV and
-        # crashed on dK/dV, so arm 0 was never the Metal route.
+        # _attn_gemm_batched directly would time the per-head linalg fallback for
+        # PV and crash on dK/dV, so it is not the Metal route.
         if ta:
             comptime if LEGACY_METAL_GEMM:
                 # Dense [BH,T,T]^T . [BH,T,HD] only (the bench's strides are dense).

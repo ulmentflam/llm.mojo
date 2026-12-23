@@ -49,10 +49,10 @@ bf16 (bf16 in/out, fp32 accumulate) and fp32 (TF32 tensor cores).
 
 Output: key=value lines. One `sample` line per (shape, dtype, round, arm) with
 the mean us per GEMM, and one `check` line per non-cuBLAS arm with its max abs
-error against the cuBLAS output. Summarise the samples with scratch tooling
+error against the cuBLAS output. Summarise the samples externally
 (median of the per-round paired ratio arm/cublas, and cublas2/cublas for A/A).
 
-Build and run (NVIDIA only; on the shared box, under the GPU lock):
+Build and run (NVIDIA only; check nvidia-smi for a heavy tenant first):
   pixi run mojo build -I . -Xlinker -lm -o build/bench_hal_vs_cublas \
       bench_hal_vs_cublas.mojo && build/bench_hal_vs_cublas
   -D B1_SWEEP=1  hal tile-config sweep (cublas, hal, cublas2 arms only)
@@ -98,7 +98,7 @@ comptime SWEEP_ROUNDS = 5
 # spans many scheduler time slices when the GPU is shared.
 comptime SAMPLE_TARGET_US = 1000.0 if QUICK else 25000.0
 # hal configs for the main run, picked per shape family from the
-# -D B1_SWEEP=1 sweeps (handoff doc): (BM, BN, BK bf16, BK fp32, WM, WN,
+# -D B1_SWEEP=1 sweeps: (BM, BN, BK bf16, BK fp32, WM, WN,
 # STAGES, fragment API + ldmatrix swizzle). All use the staged epilogue.
 comptime HAL_QK = (128, 64, 32, 16, 64, 32, 3, False)
 comptime HAL_PV = (64, 64, 64, 32, 32, 32, 2, True)
@@ -776,7 +776,7 @@ def main() raises:
     comptime C4 = 4 * C_MODEL
     comptime if SWEEP:
         # hal tile configs (BM, BN, BK, WM, WN, STAGES, staged epilogue,
-        # fragment API). See the handoff doc for the earlier sweeps.
+        # fragment API).
         comptime for di in range(2):
             comptime dt = DType.bfloat16 if di == 0 else DType.float32
             comptime BKs = 32 if di == 0 else 16
