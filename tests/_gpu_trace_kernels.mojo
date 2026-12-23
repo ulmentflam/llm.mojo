@@ -21,3 +21,12 @@ def _kernel(
     if i < Int(n):
         a[unsafe_offset=i] = Float32(i) * 2.0 + 1.0
     gpu_trace_end(trace)
+
+
+def _kernel_2d(a: MutKernelPtr[DType.float32], trace: KernelTrace):
+    """Same bracket on a 2-D grid: every block (x, y) writes its own slots."""
+    gpu_trace_begin(trace)
+    var i = Int(thread_idx.x)
+    if i == 0:
+        a[unsafe_offset=Int(block_idx.x + block_idx.y * 2)] = 1.0
+    gpu_trace_end(trace)

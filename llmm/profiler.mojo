@@ -4,7 +4,7 @@ from std.sys import is_defined
 from std.ffi import external_call
 from std.time import global_perf_counter_ns
 from max.algorithm import sync_parallelize
-from max.gpu import block_idx, thread_idx
+from max.gpu import block_idx, grid_dim, thread_idx
 from max.gpu.host import DeviceBuffer, DeviceContext
 from structured_kernels.trace_buf import GmemTrace, NullTrace, TraceBuf
 from llmm.hal.trace import KernelTrace, TRACE_GPU as GPU_TRACE_ON, trace_event
@@ -304,8 +304,9 @@ struct TraceProfiler(Movable):
 # `comptime if`, so the PTX is byte-identical to the kernel without the
 # argument (proved in docs/ai/structured_kernels_cleanup.md with a PTX diff).
 # With the define, `GmemTrace` points at a device buffer of two UInt64 slots
-# per block holding the begin and end `globaltimer` (NVIDIA only; Metal has no
-# timer, so there the stamps stay 0 and `emit` skips them, producing no events).
+# per block (blocks of a 2-D/3-D grid are linearised x-fastest) holding the
+# begin and end `globaltimer` (NVIDIA only; Metal has no timer, so there the
+# stamps stay 0 and `emit` skips them, producing no events).
 #
 # Host side: build a `GpuKernelTrace` per launch, pass `.kernel_arg()` to the
 # kernel, then `.emit(...)` after the launch to append one Perfetto "X" event
@@ -318,24 +319,44 @@ comptime GPU_TRACE_SLOTS_PER_BLOCK = 2
 
 
 @always_inline
+def _linear_block_id() -> Int:
+    """Row-major block index over the whole grid, x fastest:
+    x + grid.x * (y + grid.y * z), in [0, grid.x*grid.y*grid.z). Using block_idx.x
+    alone would make blocks (0,0) and (0,1) of a 2-D grid share slots."""
+    return Int(
+        block_idx.x + grid_dim.x * (block_idx.y + grid_dim.y * block_idx.z)
+    )
+
+
+@always_inline
+def _is_trace_writer() -> Bool:
+    """True for exactly one thread per block, so a 2-D/3-D block does not have
+    several threads racing on the same slot."""
+    return thread_idx.x == 0 and thread_idx.y == 0 and thread_idx.z == 0
+
+
+@always_inline
 def gpu_trace_begin[TraceBufT: TraceBuf](trace: TraceBufT):
-    """Stamp this block's begin time (thread 0 of each block)."""
+    """Stamp this block's begin time (one writer per block: thread (0,0,0))."""
     comptime if GPU_TRACE_ON:
-        if thread_idx.x == 0:
-            trace_event(trace, Int(block_idx.x) * GPU_TRACE_SLOTS_PER_BLOCK)
+        if _is_trace_writer():
+            trace_event(trace, _linear_block_id() * GPU_TRACE_SLOTS_PER_BLOCK)
 
 
 @always_inline
 def gpu_trace_end[TraceBufT: TraceBuf](trace: TraceBufT):
-    """Stamp this block's end time (thread 0 of each block)."""
+    """Stamp this block's end time (one writer per block: thread (0,0,0))."""
     comptime if GPU_TRACE_ON:
-        if thread_idx.x == 0:
-            trace_event(trace, Int(block_idx.x) * GPU_TRACE_SLOTS_PER_BLOCK + 1)
+        if _is_trace_writer():
+            trace_event(
+                trace, _linear_block_id() * GPU_TRACE_SLOTS_PER_BLOCK + 1
+            )
 
 
 struct GpuKernelTrace(Movable):
     """Host owner of one launch's trace slots. Allocates nothing unless built
-    with `-D LLMM_TRACE_GPU=1`."""
+    with `-D LLMM_TRACE_GPU=1`. `num_blocks` must be the TOTAL block count of the
+    traced launch (grid.x * grid.y * grid.z), not just grid.x."""
 
     var num_blocks: Int
     var buf: Optional[DeviceBuffer[DType.uint64]]

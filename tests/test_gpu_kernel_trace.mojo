@@ -18,7 +18,7 @@ from llmm.memory import MutKernelPtr
 from llmm.vendor import has_apple_gpu_accelerator, has_nvidia_gpu_accelerator
 from llmm.profiler import GPU_TRACE_ON, GpuKernelTrace, TraceProfiler
 from tests._gpu_test_common import shared_gpu_ctx
-from tests._gpu_trace_kernels import _kernel
+from tests._gpu_trace_kernels import _kernel, _kernel_2d
 
 comptime N = 4096
 comptime BLOCK = 128
@@ -68,6 +68,46 @@ def test_traced_kernel_result_and_events() raises:
     else:
         assert_equal(ev, 0)
         assert_equal(prof.n_events, 1)
+
+
+def test_traced_kernel_2d_grid_distinct_slots() raises:
+    """A (2, 3) grid has 6 blocks. Slots must be indexed by the linearised block
+    id (x + gx * y); indexing by block_idx.x alone would make (0,y) share slots
+    for every y and leave the rest at zero."""
+    var ctx = shared_gpu_ctx()
+    comptime GX = 2
+    comptime GY = 3
+    comptime NBLK = GX * GY
+    var buf = ctx.enqueue_create_buffer[DType.float32](N)
+    ctx.enqueue_memset(buf, Float32(-1.0))
+    var tr = GpuKernelTrace(ctx, NBLK)
+    var kern = ctx.compile_function[_kernel_2d]()
+    ctx.enqueue_function(
+        kern,
+        rebind[MutKernelPtr[DType.float32]](buf.unsafe_ptr()),
+        tr.kernel_arg(),
+        grid_dim=(GX, GY),
+        block_dim=(BLOCK,),
+    )
+    ctx.synchronize()
+    var prof = TraceProfiler(mkdtemp(prefix="llmm_gpu_trace_") + "/trace.json")
+    var ev = tr.emit(ctx, prof, "affine2d")
+    comptime if GPU_TRACE_ON:
+        # Every one of the 6 blocks left a begin/end pair (no slot left zero),
+        # so emit() sees 6 distinct events with t1 >= t0 > 0.
+        assert_equal(ev, NBLK)
+        assert_equal(prof.n_events, NBLK + 1)
+        var tids = prof.body.split('"tid":')
+        assert_equal(len(tids), NBLK + 1)
+        var seen = List[Int]()
+        for i in range(1, len(tids)):
+            var t = Int(atof(String(tids[i].split(",")[0].split("}")[0])))
+            assert_true(t >= 0 and t < NBLK)
+            for j in range(len(seen)):
+                assert_true(seen[j] != t)
+            seen.append(t)
+    else:
+        assert_equal(ev, 0)
 
 
 def main() raises:

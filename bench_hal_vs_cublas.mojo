@@ -59,7 +59,7 @@ Build and run (NVIDIA only; check nvidia-smi for a heavy tenant first):
   -D B1_QUICK=1  one short round per arm, for nsys kernel-name capture
 """
 
-from std.math import ceildiv
+from std.math import ceildiv, isfinite, nan
 from std.sys import size_of, is_defined
 from std.time import global_perf_counter_ns
 from std.memory import Pointer
@@ -423,7 +423,9 @@ def _max_err[
     got: DeviceBuffer[dt],
     n: Int,
 ) raises -> Tuple[Float64, Float64]:
-    """(max |got - ref|, max |ref|)."""
+    """(max |got - ref|, max |ref|). If either buffer holds a NaN or inf, the
+    error is returned as NaN so a broken arm cannot look like a perfect one:
+    `max` would otherwise silently drop NaN and report an error of 0."""
     var hr = ctx.enqueue_create_host_buffer[dt](n)
     var hg = ctx.enqueue_create_host_buffer[dt](n)
     ref_buf.enqueue_copy_to(hr)
@@ -431,11 +433,17 @@ def _max_err[
     ctx.synchronize()
     var e = Float64(0)
     var m = Float64(0)
+    var bad = False
     for i in range(n):
         var r = Float64(hr.unsafe_ptr()[unsafe_offset=i].cast[DType.float64]())
         var g = Float64(hg.unsafe_ptr()[unsafe_offset=i].cast[DType.float64]())
+        if not (isfinite(r) and isfinite(g)):
+            bad = True
+            continue
         e = max(e, abs(g - r))
         m = max(m, abs(r))
+    if bad:
+        e = nan[DType.float64]()
     return (e, m)
 
 
@@ -712,6 +720,11 @@ def bench_shape[
             "max_abs_err=" + String(em[0]),
             "max_abs_ref=" + String(em[1]),
         )
+        if not isfinite(em[0]):
+            raise Error(
+                "arm " + _arm_name(arm) + " produced NaN/inf (or ref did) for "
+                + name
+            )
 
     # Per-arm launch count so each sample lasts about SAMPLE_TARGET_US.
     var iters = List[Int]()
