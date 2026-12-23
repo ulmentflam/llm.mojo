@@ -2,6 +2,7 @@
 Common utilities for data processing.
 """
 
+import contextlib
 import functools
 import os
 from typing import Any, TYPE_CHECKING
@@ -35,36 +36,49 @@ def get_gpt2_encoding() -> "tiktoken.Encoding":
     return tiktoken.Encoding(**openai_public.ENCODING_CONSTRUCTORS["gpt2"]())
 
 
+@contextlib.contextmanager
+def atomic_output(path: str, mode: str = "w"):
+    """Open ``path + ".part"`` for writing; rename it to ``path`` only if the
+    block finishes without raising, else delete it. A failed or interrupted
+    write therefore never leaves a partial file that later runs would mistake
+    for a finished one."""
+    tmp_path = path + ".part"
+    try:
+        with open(tmp_path, mode) as file:
+            yield file
+        os.replace(tmp_path, path)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
+
+
 def download_file(url: str, output_path: str) -> None:
     """Download ``url`` to ``output_path``, failing loudly on any bad response.
 
     Raises on a non-2xx status (a 404 body is never saved as if it were data),
     on an empty body, and on a short read when content-length is advertised (compared in
     encoded wire bytes, so gzip/deflate responses are not falsely rejected).
-    Writes to ``output_path + ".part"`` and renames on success, so a failed or
-    interrupted download never leaves a partial file that later runs would
-    mistake for a finished one.
+    The file appears only once complete (see ``atomic_output``).
     """
-    tmp_path = output_path + ".part"
-    try:
-        response = requests.get(url, stream=True)
-        response.raise_for_status()
-        total = int(response.headers.get("content-length", 0))
-        written = 0
-        with (
-            open(tmp_path, "wb") as file,
-            tqdm(
-                desc=output_path,
-                total=total,
-                unit="B",
-                unit_scale=True,
-                unit_divisor=1024,
-            ) as bar,
-        ):
-            for data in response.iter_content(chunk_size=1024):
-                size = file.write(data)
-                written += size
-                bar.update(size)
+    response = requests.get(url, stream=True)
+    response.raise_for_status()
+    total = int(response.headers.get("content-length", 0))
+    written = 0
+    with (
+        atomic_output(output_path, "wb") as file,
+        tqdm(
+            desc=output_path,
+            total=total,
+            unit="B",
+            unit_scale=True,
+            unit_divisor=1024,
+        ) as bar,
+    ):
+        for data in response.iter_content(chunk_size=1024):
+            size = file.write(data)
+            written += size
+            bar.update(size)
         if written == 0:
             raise RuntimeError(f"empty response downloading {url}")
         # content-length counts the *encoded* bytes on the wire, while
@@ -75,11 +89,6 @@ def download_file(url: str, output_path: str) -> None:
             raise RuntimeError(
                 f"short download of {url}: got {encoded} of {total} bytes"
             )
-        os.replace(tmp_path, output_path)
-    except BaseException:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
-        raise
 
 
 HEADERS_INFO: dict = {

@@ -22,7 +22,7 @@ import os
 import json
 import argparse
 
-from utils import get_gpt2_encoding, write_evalfile
+from utils import atomic_output, get_gpt2_encoding, write_evalfile
 
 DATA_CACHE_DIR = os.path.join(os.path.dirname(__file__), ".hellaswag")
 
@@ -42,36 +42,29 @@ def rows_to_jsonl(rows: "list[dict]", out_path: str) -> int:
 
     The parquet stores ``label`` as a string ("0".."3"); the original jsonl
     (and render_example) use an int. The test split has no labels (empty
-    string), which becomes -1. Written to a temp file and renamed.
+    string), which becomes -1. Written atomically (see utils.atomic_output).
     """
-    tmp_path = out_path + ".part"
     n = 0
-    try:
-        with open(tmp_path, "w") as f:
-            for row in rows:
-                label = row["label"]
-                label = int(label) if str(label).strip() != "" else -1
-                example = {
-                    "ind": int(row["ind"]),
-                    "activity_label": row["activity_label"],
-                    "ctx_a": row["ctx_a"],
-                    "ctx_b": row["ctx_b"],
-                    "ctx": row["ctx"],
-                    "split": row["split"],
-                    "split_type": row["split_type"],
-                    "label": label,
-                    "endings": list(row["endings"]),
-                    "source_id": row["source_id"],
-                }
-                f.write(json.dumps(example) + "\n")
-                n += 1
+    with atomic_output(out_path) as f:
+        for row in rows:
+            label = row["label"]
+            label = int(label) if str(label).strip() != "" else -1
+            example = {
+                "ind": int(row["ind"]),
+                "activity_label": row["activity_label"],
+                "ctx_a": row["ctx_a"],
+                "ctx_b": row["ctx_b"],
+                "ctx": row["ctx"],
+                "split": row["split"],
+                "split_type": row["split_type"],
+                "label": label,
+                "endings": list(row["endings"]),
+                "source_id": row["source_id"],
+            }
+            f.write(json.dumps(example) + "\n")
+            n += 1
         if n == 0:
             raise RuntimeError(f"no rows to write to {out_path}")
-        os.replace(tmp_path, out_path)
-    except BaseException:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
-        raise
     return n
 
 
