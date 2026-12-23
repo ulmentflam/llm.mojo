@@ -2387,8 +2387,9 @@ def attention_fwd_gemm[
     )
     var device_ctx = ctx
 
-    # Fused hal flash forward (opt-in, -D LLMM_HAL_FLASH_FWD=1): no [B*nh, T, T]
-    # scores/probabilities; produces the same attn + lse the GEMM backward
+    # Fused hal flash forward (default on GB10 and portable GPUs, opt-in
+    # elsewhere with -D LLMM_HAL_FLASH_FWD=1): no [B*nh, T, T] scores/probabilities;
+    # produces the same attn + lse the GEMM backward
     # consumes, and the per-head max MuonClip wants. It stores no P, so the GEMM
     # backward recomputes it (attention_bwd_gemm ignores the att_probs store).
     comptime if HAL_FLASH_FWD and _hal_flash_dtype_ok[dtype]():

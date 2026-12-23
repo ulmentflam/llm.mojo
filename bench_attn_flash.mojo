@@ -11,8 +11,13 @@ is arm_k / arm_0 per round (median, min, max over ROUNDS); an arm is
 "not slower" iff median(arm_k/arm_0) <= 1 + |median(arm_1/arm_0) - 1|.
 
 Build and run (NVIDIA only; check nvidia-smi for a heavy tenant first):
-  pixi run mojo build -I . -Xlinker -lm -o build/bench_attn_flash \
-      bench_attn_flash.mojo && build/bench_attn_flash
+  pixi run mojo build -D LLMM_GEMM_ATTENTION=1 -I . -Xlinker -lm \
+      -o build/bench_attn_flash bench_attn_flash.mojo && build/bench_attn_flash
+
+-D LLMM_GEMM_ATTENTION=1 is required: on GB10 `attention_fwd_gemm` returns early
+through the hal flash kernel by default, so without the flag arms 0/1 would time
+flash instead of the cuBLAS baseline (a comptime assert rejects that build).
+Arms 2+ launch the hal flash kernel directly, so the flag does not affect them.
 """
 
 from std.math import sqrt
@@ -20,6 +25,7 @@ from std.time import global_perf_counter_ns
 from max.gpu.host import DeviceContext, DeviceBuffer
 
 from llmm.attention import (
+    HAL_FLASH_FWD,
     attention_fwd_gemm,
     _launch_flash_fwd_hal,
     KVCache,
@@ -57,6 +63,11 @@ def _run_arm[
 ) raises:
     var scale = Float32(1.0) / sqrt(Float32(HD))
     comptime if arm < 2:
+        comptime assert not HAL_FLASH_FWD, (
+            "arms 0/1 must time the cuBLAS GEMM forward, but this build routes"
+            " attention_fwd_gemm to hal flash: build with -D"
+            " LLMM_GEMM_ATTENTION=1"
+        )
         attention_fwd_gemm[dt, "gpu"](
             _mk(o),
             _ik(q),

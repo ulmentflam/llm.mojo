@@ -446,6 +446,8 @@ COMPILE_ONLY_MOJO := bench_collectives.mojo bench_gemm.mojo \
 # NVIDIA-only: bench_attn_flash forces BR=BC=64 flash tiles whose SMEM assert
 # fails on Metal (the trainer never routes flash there), and bench_hal_vs_cublas
 # uses sm_80+ mma shapes and cuBLASLt. Both build for the native NVIDIA target.
+# bench_attn_flash also builds with -D LLMM_GEMM_ATTENTION=1 (its GEMM-baseline
+# arm must not be rerouted to flash; a comptime assert enforces it).
 COMPILE_ONLY_MOJO_NVIDIA := bench_attn_flash.mojo bench_hal_vs_cublas.mojo
 
 compile-rest: | $(PIXI_STAMP)
@@ -458,7 +460,9 @@ compile-rest: | $(PIXI_STAMP)
 	if [ "$(HAS_NVIDIA_GPU)" = 1 ]; then \
 		for f in $(COMPILE_ONLY_MOJO_NVIDIA); do \
 			echo "==> compile-only: $$f"; \
-			$(PIXI) run mojo build $(MOJO_INCLUDES) $(MOJO_LINK_FLAGS) \
+			flags=""; \
+			[ "$$f" = bench_attn_flash.mojo ] && flags="-D LLMM_GEMM_ATTENTION=1"; \
+			$(PIXI) run mojo build $$flags $(MOJO_INCLUDES) $(MOJO_LINK_FLAGS) \
 				-o /dev/null "$$f" || fail=1; \
 		done; \
 		echo "==> compile-only: calibrate_fp8_scales.mojo (-D LLMM_PRECISION=fp8)"; \
