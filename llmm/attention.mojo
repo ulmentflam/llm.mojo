@@ -2428,83 +2428,36 @@ def attention_fwd_gemm[
             )
             return
 
-    # Scratch: bf16 scores and bf16 probabilities, one [T, T] plane per head.
-    # scores feed only the softmax's max/sum and exp, so bf16 halves that pass
-    # and matches llm.c's bf16 attention-matrix precision. Allocated once and
-    # kept alive across layers/steps via the KVCache; one shared pair is safe
-    # because each layer fully consumes the scratch in stream order.
-    comptime BufType = type_of(device_ctx.enqueue_create_buffer[dtype](1))
-
+    # Scratch: scores and probabilities, one [T, T] plane per head, both in
+    # `dtype` (bf16 in production). scores feed only the softmax's max/sum and
+    # exp, so bf16 halves that pass and matches llm.c's bf16 attention-matrix
+    # precision. Allocated once and kept alive across layers/steps via the
+    # KVCache; one shared pair is safe because each layer fully consumes the
+    # scratch in stream order.
     var scores_addr = 0
     var att_addr = 0
     if cache:
         scores_addr = cache.value()[].gemm_scores_addr
         att_addr = cache.value()[].gemm_att_addr
-
-    if scores_addr == 0:
-        var scores_buf = device_ctx.enqueue_create_buffer[dtype](BH * T * T)
-        var att_buf = device_ctx.enqueue_create_buffer[dtype](BH * T * T)
-        # Zero the probability buffer's above-diagonal half once: the causal
-        # softmax then writes only the lower triangle each step (the upper stays
-        # structurally zero), and A·V / the backward read it as zero. Halves the
-        # softmax's store traffic.
-        device_ctx.enqueue_memset(att_buf, Scalar[dtype](0))
-        var sptr = heap_alloc[BufType](1)
-        sptr.unsafe_write(scores_buf^)
-        var aptr = heap_alloc[BufType](1)
-        aptr.unsafe_write(att_buf^)
-        scores_addr = Int(sptr)
-        att_addr = Int(aptr)
-        if cache:
-            cache.value()[].gemm_scores_addr = scores_addr
-            cache.value()[].gemm_att_addr = att_addr
+    var scores = _gemm_scratch_buffer[dtype](
+        scores_addr, BH * T * T, device_ctx
+    )
+    # The probability buffer's above-diagonal half is zeroed once at allocation:
+    # the causal softmax then writes only the lower triangle each step (the upper
+    # stays structurally zero), and A·V / the backward read it as zero. Halves
+    # the softmax's store traffic.
+    var att = _gemm_scratch_buffer[dtype](
+        att_addr, BH * T * T, device_ctx, zero_on_alloc=True
+    )
+    if cache:
+        if scores_addr == 0:
             cache.value()[].gemm_att_zero_bh = BH
             cache.value()[].gemm_att_zero_t = T
-
-    var scores_buf_ptr = Pointer[BufType, MutUntrackedOrigin](
-        unsafe_from_address=scores_addr
-    )
-    var att_buf_ptr = Pointer[BufType, MutUntrackedOrigin](
-        unsafe_from_address=att_addr
-    )
-    var scores_base = rebind[MutKernelPtr[dtype]](scores_buf_ptr[].unsafe_ptr())
-    var scores_immut = rebind[ImmutKernelPtr[dtype]](
-        scores_buf_ptr[].unsafe_ptr()
-    )
-    var att_base = rebind[MutKernelPtr[dtype]](att_buf_ptr[].unsafe_ptr())
-    # If a per-layer att_probs buffer is provided, store the softmax probs in
-    # this layer's slice so the backward reads them instead of recomputing.
-    if cache and cache.value()[].att_probs_addr != 0:
-        var c = cache.value()
-        var ap = Pointer[Scalar[dtype], MutUntrackedOrigin](
-            unsafe_from_address=c[].att_probs_addr
-        )
-        att_base = rebind[MutKernelPtr[dtype]](
-            ap.unsafe_offset(c[].att_probs_layer * c[].att_probs_stride)
-        )
-        # Re-zero this layer's slice the first time it is used at a new
-        # (B·nh, T) — see KVCache.att_probs_zero_mask. Training runs one fixed
-        # shape, so this fires once per layer and never again.
-        if c[].att_probs_zero_bh != BH or c[].att_probs_zero_t != T:
-            c[].att_probs_zero_bh = BH
-            c[].att_probs_zero_t = T
-            c[].att_probs_zero_mask = 0
-        var layer = c[].att_probs_layer
-        var layer_bit = UInt64(0)
-        if layer >= 0 and layer < 64:
-            layer_bit = UInt64(1) << UInt64(layer)
-        if layer_bit == 0 or (c[].att_probs_zero_mask & layer_bit) == 0:
-            _zero_device_range[dtype](device_ctx, att_base, BH * T * T)
-            c[].att_probs_zero_mask |= layer_bit
-    elif cache and (
-        cache.value()[].gemm_att_zero_bh != BH
-        or cache.value()[].gemm_att_zero_t != T
-    ):
-        # Same invariant for the shared scratch plane (zeroed at allocation for
-        # the allocation shape only).
-        _zero_device_range[dtype](device_ctx, att_base, BH * T * T)
-        cache.value()[].gemm_att_zero_bh = BH
-        cache.value()[].gemm_att_zero_t = T
+        cache.value()[].gemm_scores_addr = scores[0]
+        cache.value()[].gemm_att_addr = att[0]
+    var scores_base = scores[1]
+    var scores_immut = rebind[ImmutKernelPtr[dtype]](scores_base)
+    var att_base = _causal_probs_plane[dtype](att[1], cache, BH, T, device_ctx)
 
     # Step 1: QKᵀ for all heads in one cublasGemmStridedBatchedEx call. bf16 Q/K
     # in, bf16 scores out; the scale is applied in the softmax so Q/K stay
@@ -2517,13 +2470,7 @@ def attention_fwd_gemm[
     # the softmax kernel run on the *same* stream, so the softmax's read of the
     # scores is already ordered after QKᵀ.
 
-    # Step 2: causal softmax over scores rows + log-sum-exp. (256 threads/block
-    # measured best — 512 lost occupancy.)
-    comptime BLOCK_SIZE = 256
-    comptime SM_OVERPROVISION = 32
-    var num_rows = BH * T
-    var num_sm = device_ctx.get_attribute(DeviceAttribute.MULTIPROCESSOR_COUNT)
-    var num_blocks = max(min(num_rows, SM_OVERPROVISION * num_sm), 1)
+    # Step 2: causal softmax over scores rows + log-sum-exp.
     comptime softmax_width = simd_width_of[
         dtype
     ]() if USE_SOFTMAX_VEC_LOADS else 1
@@ -2547,44 +2494,30 @@ def attention_fwd_gemm[
         head_max_arg = head_max.value()
         track_flag = UInt8(1)
     if T % softmax_width == 0:
-        comptime softmax_kernel = _attention_softmax_causal_gpu[
-            dtype, BLOCK_SIZE, softmax_width
-        ]
-        var compiled = device_ctx.compile_function[softmax_kernel]()
-        device_ctx.enqueue_function(
-            compiled,
-            Int64(num_rows),
-            Int64(T),
-            attention_scale,
+        _launch_causal_softmax[dtype, softmax_width](
             scores_immut,
             att_base,
             log_sum_exp_ptr,
-            Int64(NH),
             head_max_arg,
             track_flag,
-            grid_dim=(num_blocks,),
-            block_dim=(BLOCK_SIZE,),
+            BH,
+            NH,
+            T,
+            attention_scale,
+            device_ctx,
         )
     else:
-        comptime softmax_kernel_scalar = _attention_softmax_causal_gpu[
-            dtype, BLOCK_SIZE, 1
-        ]
-        var compiled_scalar = device_ctx.compile_function[
-            softmax_kernel_scalar
-        ]()
-        device_ctx.enqueue_function(
-            compiled_scalar,
-            Int64(num_rows),
-            Int64(T),
-            attention_scale,
+        _launch_causal_softmax[dtype, 1](
             scores_immut,
             att_base,
             log_sum_exp_ptr,
-            Int64(NH),
             head_max_arg,
             track_flag,
-            grid_dim=(num_blocks,),
-            block_dim=(BLOCK_SIZE,),
+            BH,
+            NH,
+            T,
+            attention_scale,
+            device_ctx,
         )
 
     # Step 3: A·V for all heads in one batched call. bf16 probabilities × bf16 V
@@ -4030,6 +3963,100 @@ def attention_bwd[
 # fed pre-transposed Pᵀ/dSᵀ, which the dS elementwise kernel emits for free.
 
 
+def _att_probs_slice[dtype: DType](c: KVCachePtr) -> MutKernelPtr[dtype]:
+    """This layer's [B·nh, T, T] slice of the model's stored-probabilities
+    buffer (KVCache.att_probs_addr, one slice per layer)."""
+    var base = Pointer[Scalar[dtype], MutUntrackedOrigin](
+        unsafe_from_address=c[].att_probs_addr
+    )
+    return rebind[MutKernelPtr[dtype]](
+        base.unsafe_offset(c[].att_probs_layer * c[].att_probs_stride)
+    )
+
+
+def _causal_probs_plane[
+    dtype: DType
+](
+    shared_plane: MutKernelPtr[dtype],
+    cache: Optional[KVCachePtr],
+    BH: Int,
+    T: Int,
+    ctx: DeviceContext,
+) raises -> MutKernelPtr[dtype]:
+    """The plane the forward softmax writes probabilities into, with its
+    above-diagonal half guaranteed zero: this layer's stored att_probs slice if
+    the model provided one (the backward then reads P instead of recomputing
+    it), else the shared scratch plane. The causal softmax writes only the lower
+    triangle, so the zero must be re-established whenever the plane is used at a
+    new (B·nh, T); training runs one fixed shape, so this fires once."""
+    if cache and cache.value()[].att_probs_addr != 0:
+        var c = cache.value()
+        var plane = _att_probs_slice[dtype](c)
+        # Per-layer bookkeeping: see KVCache.att_probs_zero_mask.
+        if c[].att_probs_zero_bh != BH or c[].att_probs_zero_t != T:
+            c[].att_probs_zero_bh = BH
+            c[].att_probs_zero_t = T
+            c[].att_probs_zero_mask = 0
+        var layer = c[].att_probs_layer
+        var layer_bit = UInt64(0)
+        if layer >= 0 and layer < 64:
+            layer_bit = UInt64(1) << UInt64(layer)
+        if layer_bit == 0 or (c[].att_probs_zero_mask & layer_bit) == 0:
+            _zero_device_range[dtype](ctx, plane, BH * T * T)
+            c[].att_probs_zero_mask |= layer_bit
+        return plane
+    if cache and (
+        cache.value()[].gemm_att_zero_bh != BH
+        or cache.value()[].gemm_att_zero_t != T
+    ):
+        # The shared plane was zeroed at allocation for the allocation shape only.
+        _zero_device_range[dtype](ctx, shared_plane, BH * T * T)
+        cache.value()[].gemm_att_zero_bh = BH
+        cache.value()[].gemm_att_zero_t = T
+    return shared_plane
+
+
+def _launch_causal_softmax[
+    dtype: DType, width: Int
+](
+    scores: ImmutKernelPtr[dtype],
+    att: MutKernelPtr[dtype],
+    log_sum_exp_ptr: MutKernelPtr[DType.float32],
+    head_max_ptr: MutKernelPtr[DType.float32],
+    track_head_max: UInt8,
+    BH: Int,
+    NH: Int,
+    T: Int,
+    attention_scale: Scalar[DType.float32],
+    ctx: DeviceContext,
+) raises:
+    """One block per row-group over the BH·T score rows. 256 threads/block
+    measured best (512 lost occupancy)."""
+    comptime BLOCK_SIZE = 256
+    comptime SM_OVERPROVISION = 32
+    var num_rows = BH * T
+    var num_sm = ctx.get_attribute(DeviceAttribute.MULTIPROCESSOR_COUNT)
+    var num_blocks = max(min(num_rows, SM_OVERPROVISION * num_sm), 1)
+    comptime softmax_kernel = _attention_softmax_causal_gpu[
+        dtype, BLOCK_SIZE, width
+    ]
+    var compiled = ctx.compile_function[softmax_kernel]()
+    ctx.enqueue_function(
+        compiled,
+        Int64(num_rows),
+        Int64(T),
+        attention_scale,
+        scores,
+        att,
+        log_sum_exp_ptr,
+        Int64(NH),
+        head_max_ptr,
+        track_head_max,
+        grid_dim=(num_blocks,),
+        block_dim=(BLOCK_SIZE,),
+    )
+
+
 @always_inline
 def _zero_device_range[
     dtype: DType
@@ -5344,13 +5371,7 @@ def attention_bwd_gemm[
         if hal_flash_fwd_route[dtype](hd):
             use_stored = False
     if use_stored:
-        var c = cache.value()
-        var ap = Pointer[Scalar[dtype], MutUntrackedOrigin](
-            unsafe_from_address=c[].att_probs_addr
-        )
-        var att_slice = ap.unsafe_offset(
-            c[].att_probs_layer * c[].att_probs_stride
-        )
+        var att_slice = _att_probs_slice[dtype](cache.value())
         scores_immut = rebind[ImmutKernelPtr[dtype]](att_slice)
         p_immut = rebind[ImmutKernelPtr[dtype]](att_slice)
     # NOTE (Metal): do NOT reuse the forward's gemm_att scratch (p_buf) as the
