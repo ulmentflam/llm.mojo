@@ -68,11 +68,11 @@ Per kernel route:
 |---|---|---|---|---|
 | attention batched GEMMs | cuBLAS (hal opt-in; fp32 under `LLMM_NO_TF32` stays on cuBLAS) | legacy headout4/scoreout kernels (hal opt-in) | n/a (GEMM path off) | n/a: `USE_GEMM_ATTENTION = HAS_CUBLAS or HAS_METAL` is false, so the trainer runs the flash/naive kernels and never reaches `_attn_gemm_batched` |
 
-Metal is compile-verified only: hal.gemm emits AIR for all four transpose
-variants under `--target-accelerator apple-m4-metal4`, but nothing has run on a
-Mac. The old Metal kernels (`_attn_headout4_gpu`, `_attn_headout4_transA_gpu`,
-`_attn_batched_scoreout_gpu` and launchers) stay until a Mac run shows hal.gemm
-is correct and not slower; the checks are in `requests/c6.md`. (`HAS_METAL` is true under `apple-mN-metal4` since hal-v1.1's vendor.mojo fix.)
+Metal: hal.gemm emits AIR for all four transpose variants under
+`--target-accelerator apple-m4-metal4` and Mac batch 2 ran it on an M4 Max: correct, but
+slower than the old kernels (see "Mac batch 2"). The old Metal kernels
+(`_attn_headout4_gpu`, `_attn_headout4_transA_gpu`, `_attn_batched_scoreout_gpu` and
+launchers) therefore stay the route and hal.gemm stays opt-in. (`HAS_METAL` is true under `apple-mN-metal4` since hal-v1.1's vendor.mojo fix.)
 
 ## Debugging notes worth keeping
 
@@ -86,6 +86,34 @@ is correct and not slower; the checks are in `requests/c6.md`. (`HAS_METAL` is t
 - `Mma` has no bf16 accumulator; accumulate fp32 and cast in the epilogue.
 - CPU `DeviceContext` + `linalg.matmul` hung in a test; the CPU test only checks
   the `transpose_a` rejection.
+
+## Mac batch 2 (M4 Max, GPU family 9, Metal 4, commit 875fa7c)
+
+**Bench fix (mac/run2, 6fa7414).** On default Metal, `bench_attn_gemm` arms 0/1 timed the
+wrong thing: arm 0 called `_attn_gemm_batched`, which on Metal is the per-head linalg
+fallback for PV rather than `_launch_headout4`, and it crashed on dK/dV (transpose_a
+unsupported). Arms 0/1 now make the same calls production makes (scoreout / headout4 /
+headout4_transA wrappers). On NVIDIA those reduce to the same `_attn_gemm_batched`, so the
+GB10 numbers in this doc are unchanged. The Metal numbers below come from the fixed bench.
+
+**Legacy transA error.** The legacy `_launch_headout4_transA` kernel (default Metal dK/dV)
+has worst bf16 relative error 2.31e-2 against a 4e-2 bound; fp32 is exact. The Metal
+transposed-A tests (gated in sc/r1 to run this route) pass.
+
+**A/B**, 6 interleaved rounds, rotated order. Ratio = hal.gemm / current Metal route, so >1
+means hal is slower:
+
+| GEMM | bf16 | fp32 |
+| --- | --- | --- |
+| QK^T | 4.878 | 1.932 |
+| PV | 2.048 | 1.294 |
+| dK/dV | 2.049 | 1.274 |
+
+A/A spread is about +-2%. With the best hal tile config (cfg4), run in-process, only fp32
+dK/dV wins (0.966); everything else stays slower.
+
+Decision (coordinator, no-regression rule): Metal keeps the legacy kernels, hal.gemm stays
+opt-in (`-D LLMM_HAL_ATTN_GEMM=1`). No routing code changed.
 
 ## Open risks
 
@@ -101,3 +129,5 @@ is correct and not slower; the checks are in `requests/c6.md`. (`HAS_METAL` is t
 - ldmatrix `.trans` in hal `Mma` would likely close the remaining dK/dV gap.
 
 Written with AI assistance (Claude Code, Sonnet 5.5 agent in a coordinated swarm), directed by Evan Owen.
+
+Mac batch 2 section written with AI assistance (Claude Code, Sonnet 5.5 agent Z2), directed by Evan Owen; numbers are the Mac agent's batch 2 report (M4 Max, family 9, Metal 4, commit 875fa7c), not re-run on the dev box.

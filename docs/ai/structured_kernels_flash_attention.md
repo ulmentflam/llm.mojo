@@ -11,8 +11,8 @@ and `hal.TileIO` is **1.4x faster end to end than the cuBLAS GEMM attention on
 GB10** (bf16 and TF32 fp32; V9's paired step ratio 0.718 / 0.712, C1's own 1.5x was against a heavier tenant), and ~200x faster than the old scalar portable
 kernels. The forward alone is NOT a win (the GEMM backward then has to recompute
 QK^T because no P is stored), so the two ship together. The old TensorCore flash
-forward and `USE_FLASH_FWD` are deleted. Metal is compile-verified only (not run
-on a Mac); sm_120 is unmeasured.
+forward and `USE_FLASH_FWD` are deleted. On Metal it runs and is correct but is
+measured slower than the legacy route (see "Mac batch 2"), so it stays opt-in; sm_120 is unmeasured.
 
 ## Routing after this change
 
@@ -20,7 +20,7 @@ on a Mac); sm_120 is unmeasured.
 | --- | --- | --- | --- |
 | NVIDIA GB10 (`sm_121*`) | hal flash (default) | hal flash (default) | measured, below |
 | NVIDIA other (sm_120, ...) | cuBLAS GEMM attention | cuBLAS GEMM attention | cannot be measured from GB10 (decision 2); opt in with `-D LLMM_HAL_FLASH_FWD=1 -D LLMM_HAL_FLASH_BWD=1` |
-| Metal | legacy scalar GEMM attention (or hal.gemm with `-D LLMM_HAL_ATTN_GEMM=1`) | same | hal flash is compile-verified only; opt in with the two flags above after a Mac run |
+| Metal | legacy scalar GEMM attention (or hal.gemm with `-D LLMM_HAL_ATTN_GEMM=1`) | same | hal flash passes on M4 Max but is slower end to end (Mac batch 2), so it stays opt-in with the two flags above |
 | Portable GPU on NVIDIA/Apple hardware (`-D LLMM_FORCE_PORTABLE_GPU=1`) | hal flash (default) | hal flash (default) | the replaced kernels are scalar; `-D LLMM_LEGACY_PORTABLE_ATTN=1` keeps them |
 | Any other GPU (AMD, ...) | legacy kernels | legacy kernels | `_FLASH_ARCH_OK` (NVIDIA or Apple accelerator) gates every `HAL_FLASH_*` flag, opt-ins included: Mma has no register accumulator there (the kernels read `acc.g`) and the kernels assume 32-wide warps; both are also comptime-asserted in `_flash_smem_bytes_ok` |
 | CPU | unchanged (`attention_fwd_cpu`, vectorized row kernel) | unchanged | see "CPU" |
@@ -229,6 +229,30 @@ every row, so no A/A column was needed to call it).
   LLMM_HAL_FLASH_BWD=1`, and `tests/test_attention_flash.mojo`, all build. The
   fp32 tiles fit 32 KB (asserted at compile time). **Not run on a Mac.**
 
+## Mac batch 2 (M4 Max, GPU family 9, Metal 4, commit 875fa7c)
+
+`test_attention_flash` and the rest of `make test-mojo` pass on the Mac (46 files, 0 failed,
+378 passed), so the Apple lane map and `simd_shuffle_xor` groups are correct. A/B against
+the current default-Metal route (legacy scalar GEMM attention), 6 interleaved rounds in
+rotated order; ratio = hal flash / current route, so >1 means hal is slower:
+
+| Kernel | ratio | note |
+| --- | --- | --- |
+| fwd bf16 | 0.674 | hal faster |
+| bwd bf16 | 1.823 | |
+| fwd fp32 | 1.472 | |
+| bwd fp32 | 4.544 | |
+
+A/A spread is +-0.6%. The forward bf16 win does not carry: as on GB10 the forward alone
+is not the product, and the backward is slower. Train step, B=4 T=1024 fp32:
+flash/GEMM 2.086 [2.058, 2.097] against A/A 1.001 [0.992, 1.005], so flash makes the
+step about 2.1x slower on the M4 Max. Loss trajectories match (max diff 5e-6 against an
+A/A of 4e-6), so it is correct, just slow.
+
+Decision (coordinator, no-regression rule): Metal keeps the legacy route; hal flash stays
+opt-in with `-D LLMM_HAL_FLASH_FWD=1 -D LLMM_HAL_FLASH_BWD=1`. No routing code changed.
+Untested: bf16 train step, family 10 (M5) hardware.
+
 ## Pre-existing Metal 4 build failure (fixed)
 
 `train_gpt2.mojo` did not build for apple-m4-metal4: "Int and UInt do not conform
@@ -338,10 +362,10 @@ Metal, which only the Mac probe can detect.
 - sm_120 (RTX PRO 6000) is unmeasured: flash is OFF there. `bench_attn_flash`
   and a trainer A/B on that box would decide. Expect a smaller win (more memory
   bandwidth); the kernels use only mma.sync and cp.async.
-- Metal: nothing here has run on a device. The Apple path depends on the
-  `_apple_rc` lane map and on `simd_shuffle_xor` lane groups (xor 1 and 8).
-  `test_attention_flash` on the Mac checks both. Until it passes the Metal route
-  stays on the legacy kernels.
+- Metal: ran in Mac batch 2 (correct, loss trajectories match) but slower, see that
+  section. The Apple path depends on the `_apple_rc` lane map and on
+  `simd_shuffle_xor` lane groups (xor 1 and 8); `test_attention_flash` passes on the
+  Mac, so those hold. The Metal route stays on the legacy kernels for speed.
 - head_dim 128 (MAX_HEAD_DIM) and other values fall back to the old kernels. The
   kernels are templated on HD; 128 needs a smem budget pass (K/V tiles of 32).
 - Forward throughput is ~8 TFLOP/s. Untested levers: double-buffered K/V
@@ -356,3 +380,5 @@ Metal, which only the Mac probe can detect.
 ## AI use statement
 
 Written with AI assistance (Claude Code, Sonnet 5.5 agent in a coordinated swarm), directed by Evan Owen.
+
+Mac batch 2 section written with AI assistance (Claude Code, Sonnet 5.5 agent Z2), directed by Evan Owen; numbers are the Mac agent's batch 2 report (M4 Max, family 9, Metal 4, commit 875fa7c), not re-run on the dev box.

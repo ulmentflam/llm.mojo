@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Flash attention (FlashAttention-2 fwd+bwd on hal, head_dim 64) is the GB10 default**: trainer step 0.718x bf16 and 0.712x fp32 of the cuBLAS GEMM attention, `acts.att_probs` no longer allocated (-1152 MiB bf16 at B=4, T=1024); sm_120 and Metal keep the GEMM route, opt in with `-D LLMM_HAL_FLASH_FWD=1 -D LLMM_HAL_FLASH_BWD=1`; `-D LLMM_GEMM_ATTENTION=1` restores the old route. `docs/ai/structured_kernels_flash_attention.md`.
 - Attention batched GEMMs on `hal.gemm` (opt-in `-D LLMM_HAL_ATTN_GEMM=1`): 0.94-1.00x of cuBLAS across QK^T, P.V, dK/dV in bf16 and TF32, parity within noise, so cuBLAS stays the NVIDIA route. `docs/ai/structured_kernels_attention_gemm.md`.
 - `make mac-probes` (`scripts/mac_probes.sh`, `tests/mac/`): one-command Apple Silicon probe pack with `MAC_PROBES_CROSS=1` for a Linux cross-compile check; first run on an M4 Max found that 16x16 simdgroup MMA needs GPU family 10 and relaxed atomics fail (hal uses 8x8 and release/acquire).
+- Mac batch 2 on an M4 Max: hal tests, probes and gates pass, but hal flash and hal.gemm measured slower than the legacy Metal attention routes (train step 2.09x fp32), so Metal stays on the legacy routes and hal stays opt-in there.
 - `make build-infer-notf32` builds the strict-fp32 inference binary behind the 15-token HF generation pin; `bench_rowwise.mojo` and `bench_norm_muon.mojo` join the compile-only coverage.
 
 ### Changed

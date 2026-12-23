@@ -13,7 +13,7 @@ cross-compile targets.
 | --- | --- |
 | NVIDIA sm_121 (GB10) | Run-verified: `tests/test_hal_{mma,pipeline,reduce,tile_io,gemm,launch,trace}.mojo` all pass (final tree: mma 9, pipeline 4, reduce 11, tile_io 3, gemm 13, launch 5, trace 2). |
 | NVIDIA sm_120a | Compile-verified (PTX emitted for every hal kernel). |
-| Apple Metal 4 | Probes run once on an M4 Max (see "First Mac run"): release/acquire pipeline, reduce and tile I/O pass; the 16x16 MMA failed and was replaced by 8x8 (hal-v1.1, compile-verified, awaiting the second Mac run). The hal test files themselves have not yet run on the Mac. |
+| Apple Metal 4 | Probes run once on an M4 Max (see "First Mac run"): release/acquire pipeline, reduce and tile I/O pass; the 16x16 MMA failed and was replaced by 8x8 (hal-v1.1); Mac batch 2 ran the hal tests and probes and all pass (see "Mac batch 2"). |
 | CPU | Run-verified for Mma, gemm_tile, reduce, tile copy, launch. |
 
 The Metal gate is `apple-m4-metal4`, not `metal:4`: `metal:N` is the Apple GPU
@@ -97,6 +97,26 @@ Xcode 27.3 removed the Metal toolchain. Every probe build then fails with
 "missing Metal Toolchain" until you run `xcodebuild -downloadComponent
 MetalToolchain`. If a Mac run fails to build everything, check this first.
 
+## Mac batch 2 (M4 Max, GPU family 9, Metal 4, commit 875fa7c)
+
+- `mac_probes`: 14 pass, 0 fail, 1 xfail, 0 hung. `pa_mma_apple` now passes with the 8x8x8
+  `simdgroup_matrix` Mma and zero error (full, bounded and bounded+transpose_b against the
+  CPU reference), confirming the lane map. `pb_pipe_own_relaxed` is XFAIL as expected and
+  `pb_pipe_own` acquire/release passes, so the release/acquire pipeline stands.
+- `make test-mojo` on the Mac: 46 files run, 7 skipped, 0 failed; 378 passed, 1 skipped.
+  Every skip is NVIDIA-only (the cuBLAS, fp8 and NVFP4 files, and test_zero's GPU
+  collectives case). The hal tests (mma, tile_io, reduce, pipeline) are among the passes.
+- `verify` cpu and gpu gates pass. Both first failed STALE DEBUG STATE: the Mac clone had an
+  old fixture; regenerated from `train_gpt2.py` it was byte-identical to the September
+  regen, so a local issue.
+- `infer_gpt2 gpt2_124M.bin 16 1337` prints the same text on GPU and with
+  `LLMM_INFER_TARGET=cpu`; no EOT runs, so the sampler fix holds.
+- Perf note: correctness is settled but hal on Metal is not faster than the legacy routes
+  (see the flash and attention-gemm docs), so no Metal kernel moved onto hal for speed.
+  The element-read fragment loads (`apple_mma_load_8x8` is the faster form) are untried.
+- Side note: `scripts/run_train_gpt2.sh` looks for libpython in the repo's `.pixi`, which
+  detached pixi envs lack; the Mac agent set `MOJO_PYTHON_LIBRARY` by hand, script unchanged.
+
 ## Mojo 1.3 facts found on the way
 
 - `Int` kernel args are not `DevicePassable` (use `Int64`). Kernels with no
@@ -118,11 +138,13 @@ MetalToolchain`. If a Mac run fails to build everything, check this first.
 
 - hal-v2: `ldmatrix` + swizzled fragment loads for `Mma`, fp8 16x8x32, any
   signature requests from C1-C6 (`requests/c0.md`).
-- First Mac batch must pass `test_hal_mma`, `test_hal_tile_io`, `test_hal_reduce`
-  and `test_hal_pipeline` (with `@METAL4`) before any Metal path relies on them.
+- (Done by Mac batch 2: the hal test files and probes pass on the M4 Max; Metal
+  routing stayed on the legacy kernels for speed, not correctness.)
 - (Done by C3: `BlockReducer`, `OnlineSoftmax`, `PartialsReduce` and `fast_exp`
   now run in production kernels, see structured_kernels_rowwise.md.)
 
 ## AI use statement
 
 Written with AI assistance (Claude Code, Sonnet 5.5 agent in a coordinated swarm), directed by Evan Owen.
+
+Mac batch 2 section written with AI assistance (Claude Code, Sonnet 5.5 agent Z2), directed by Evan Owen; numbers are the Mac agent's batch 2 report (M4 Max, family 9, Metal 4, commit 875fa7c), not re-run on the dev box.

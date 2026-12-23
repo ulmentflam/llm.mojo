@@ -571,19 +571,19 @@ or as an opt-in. Docs, one per family:
 ### 8.1 Routing after Swarm C
 
 Compile-verified means `--target-accelerator apple-m4-metal4` cross-compiles
-only; nothing in the Metal column that is hal-based has run on a Mac except the
-reduce, tile-copy and release/acquire probes. sm_120 has never been measured
+only. Mac batch 2 (below) ran the hal tests, probes, flash and hal.gemm on an M4 Max;
+where it measured a route the cell says "measured slower on M4 Max, stays opt-in". sm_120 has never been measured
 (no such card on the dev box), so it keeps the pre-Swarm-C route wherever the
 rule needed a measurement.
 
 | Kernel family | NVIDIA GB10 (sm_121) | NVIDIA sm_120 (RTX PRO 6000) | Metal | Portable GPU (`LLMM_FORCE_PORTABLE_GPU`) | CPU |
 | --- | --- | --- | --- | --- | --- |
-| Attention fwd+bwd, head_dim 64 | hal flash (default) | cuBLAS GEMM attention; flash opt-in via `-D LLMM_HAL_FLASH_FWD=1 -D LLMM_HAL_FLASH_BWD=1` | legacy scalar GEMM attention; hal flash opt-in, compile-verified | hal flash (default) | unchanged vectorized row kernel |
+| Attention fwd+bwd, head_dim 64 | hal flash (default) | cuBLAS GEMM attention; flash opt-in via `-D LLMM_HAL_FLASH_FWD=1 -D LLMM_HAL_FLASH_BWD=1` | legacy scalar GEMM attention; hal flash measured slower on M4 Max, stays opt-in | hal flash (default) | unchanged vectorized row kernel |
 | Attention, head_dim != 64 or fp32 with `LLMM_NO_TF32` | legacy GEMM route | same | same | legacy scalar kernels | unchanged |
-| Attention batched GEMMs (GEMM route only) | cuBLAS strided-batched; `-D LLMM_HAL_ATTN_GEMM=1` opts in | same | legacy kernels; hal.gemm opt-in, compile-verified | not reached (flash route) | not reached |
+| Attention batched GEMMs (GEMM route only) | cuBLAS strided-batched; `-D LLMM_HAL_ATTN_GEMM=1` opts in | same | legacy kernels; hal.gemm measured slower on M4 Max, stays opt-in | not reached (flash route) | not reached |
 | Linear-layer GEMMs | cuBLAS / cuBLASLt (untouched) | same | existing Metal path (untouched) | untouched | untouched |
-| fp8 / fp4 GEMMs and quantize | cuBLASLt; the transpose kernels use `hal.TransposeTile` | same, unmeasured | none (no fp8/fp4 path); wgrad transpose-add uses `TransposeTile`, compile-verified | none | none |
-| Row-wise: softmax, fused classifier, LayerNorm, global norm, Muon momentum | hal `BlockReducer` / `OnlineSoftmax` / `fast_exp` (`ex2.approx.ftz`) | same, unmeasured | same source, accurate `exp`; compile-verified, `pc_reduce` probe passed on M4 Max | same source | softmax keeps its SIMD `vectorize` path; `CpuReducer` elsewhere |
+| fp8 / fp4 GEMMs and quantize | cuBLASLt; the transpose kernels use `hal.TransposeTile` | same, unmeasured | none (no fp8/fp4 path); wgrad transpose-add uses `TransposeTile`, compile-verified only | none | none |
+| Row-wise: softmax, fused classifier, LayerNorm, global norm, Muon momentum | hal `BlockReducer` / `OnlineSoftmax` / `fast_exp` (`ex2.approx.ftz`) | same, unmeasured | same source, accurate `exp`; `pc_reduce` and the hal reduce tests pass on M4 Max, not A/B'd | same source | softmax keeps its SIMD `vectorize` path; `CpuReducer` elsewhere |
 | Dead code, trace hook, ctx/target guard | all targets (trace is NVIDIA-only; `-D LLMM_TRACE_GPU=1`) | same | guard yes, trace stamps 0 | yes | guard yes |
 
 Headline numbers (each from its doc, GB10 shared with a tenant, paired
@@ -592,17 +592,38 @@ versus GEMM attention (V9); row-wise kernels new/old within A/A noise, most with
 byte-identical PTX; fp8 transposes byte-identical gradients on all 148 tensors;
 attention GEMMs on hal 0.94-1.00x of cuBLAS, parity within noise, so cuBLAS stays.
 
+**Mac batch 2** (M4 Max, GPU family 9, Metal 4, commit 875fa7c; mac/run2 fixed
+`bench_attn_gemm`). Correctness: `mac_probes` 14 pass, 0 fail, 1 xfail
+(`pb_pipe_own_relaxed`, expected), 0 hung; `pa_mma_apple` passes at 8x8x8 with zero
+error. `make test-mojo`: 46 files, 7 skipped, 0 failed, 378 passed, 1 skipped (all skips
+NVIDIA-only). `verify` cpu and gpu gates pass. The legacy `_launch_headout4_transA`
+(default Metal dK/dV) worst bf16 relative error is 2.31e-2 against a 4e-2 bound, fp32
+exact. `infer_gpt2` text is identical on GPU and CPU (the sampler fix holds). Speed
+(ratio = hal / current Metal route, so >1 means hal is slower; 6 interleaved rounds,
+rotated order): attention GEMM QK^T bf16 4.878, fp32 1.932; PV bf16 2.048, fp32 1.294;
+dK/dV bf16 2.049, fp32 1.274 (A/A about +-2%); with the best hal tile config (cfg4) only
+fp32 dK/dV wins (0.966). Flash against the current route: fwd bf16 0.674 (hal faster),
+bwd bf16 1.823, fwd fp32 1.472, bwd fp32 4.544 (A/A +-0.6%). Train step B=4 T=1024 fp32:
+flash/GEMM 2.086 [2.058, 2.097], A/A 1.001 [0.992, 1.005]; loss trajectories match
+(max diff 5e-6 against A/A 4e-6). Both verify gates first failed STALE DEBUG STATE from
+an old fixture in the Mac clone; regenerating it from `train_gpt2.py` gave a file
+byte-identical to the September regen, so a local issue, not a code bug.
+
 ### 8.2 Open items
 
 1. **The RTX PRO 6000 (sm_120) has not been measured.** Flash, `hal.gemm` and the
    hal row-wise kernels were only A/B'd on GB10; sm_120 keeps cuBLAS GEMM attention
    until `bench_attn_flash` and a trainer A/B run on that card.
-2. **Mac run 2 is pending.** Run 1 (M4 Max, family 9) passed the reduce, tile I/O and
-   release/acquire probes, failed the 16x16 MMA (needs GPU family 10) and the relaxed
-   atomics. hal-v1.1 replaced the 16x16 form with 8x8 `simdgroup_matrix`; it is
-   compile-verified only. Run 2 must pass `test_hal_mma`, `test_hal_tile_io`,
-   `test_hal_reduce`, `test_hal_pipeline`, `test_attention_flash` and the
-   `pa_mma_apple` probe before any Metal route moves onto hal (`make mac-probes`).
+2. **Mac run 2: done, Metal stays on the legacy routes.** Run 2 (batch 2 above) passed
+   the hal tests, `pa_mma_apple` (8x8x8, zero error) and the probe pack, so hal is
+   correct on Metal. It is not fast enough: hal.gemm is slower for every attention GEMM
+   in bf16 and fp32 except fp32 dK/dV at the best tile config (0.966), and hal flash
+   is faster only in bf16 forward (0.674); backward is 1.8-4.5x slower and the fp32 train
+   step is 2.09x slower. Under the no-regression rule the coordinator decided: Metal keeps
+   its legacy attention-GEMM and attention routes, and hal flash and hal.gemm stay opt-in
+   there (`-D LLMM_HAL_FLASH_FWD=1 -D LLMM_HAL_FLASH_BWD=1`, `-D LLMM_HAL_ATTN_GEMM=1`). No
+   routing code changed. Not measured on M5/family 10 (16x16 MMA) or with `ldmatrix`-style
+   fragment loads; those could change the ratios.
 3. **fp8 val loss shifts under flash.** 74-step fp8 val is 3.5196 with flash against
    3.5361 with GEMM attention, both deterministic; `verify-fp8-grads` (already a FAIL
    on mojo-1.3 and main) changes its table: median cosine improves, the worst
@@ -633,3 +654,4 @@ the CUDA 13.0 headers (the cuBLAS bindings), not from release notes alone.
 
 Section 8 (Swarm C routing and open items) was written by agent Z1 (Sonnet) from the
 `structured_kernels_*.md` docs and the integration tree, directed by Evan Owen.
+The Mac batch 2 paragraph and open item 2 were written by agent Z2 (Sonnet) from the Mac agent's report.
