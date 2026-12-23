@@ -48,8 +48,8 @@ def test_traced_kernel_result_and_events() raises:
     # path is a fresh mkdtemp dir, not a fixed /tmp file.
     var prof = TraceProfiler(mkdtemp(prefix="llmm_gpu_trace_") + "/trace.json")
     # A host event first, so the profiler already has a host t0. GPU globaltimer
-    # stamps must NOT share it: they rebase to their own origin (the first GPU
-    # event), because the two clocks are unrelated and a shared origin wraps
+    # stamps must NOT share it: they rebase to their own origin (the earliest block
+    # start), because the two clocks are unrelated and a shared origin wraps
     # UInt64.
     var h0 = global_perf_counter_ns()
     prof.complete("host_step", "cpu", h0, h0 + 1000)

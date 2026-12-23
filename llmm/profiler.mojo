@@ -195,7 +195,7 @@ struct TraceProfiler(Movable):
     # raw nanoseconds from `global_perf_counter_ns()`; they are rebased to the
     # first event and emitted in microseconds (the trace format's unit) so the
     # values stay small and keep full float precision. `gpu_clock=True` marks
-    # device `globaltimer` stamps: they are rebased to the first GPU event, not
+    # device `globaltimer` stamps: they are rebased to the GPU origin, not
     # the host t0 (the two clocks are unrelated, so sharing one origin wraps).
     def complete(
         mut self,
@@ -221,7 +221,9 @@ struct TraceProfiler(Movable):
                 self.t0_ns = start_ns
                 self.has_t0 = True
             base = self.t0_ns
-        var ts_us = Float64(start_ns - base) / 1000.0
+        # Signed: a later batch can start before the origin (blocks of one
+        # launch need not begin in index order); UInt64 subtraction would wrap.
+        var ts_us = Float64(Int64(start_ns) - Int64(base)) / 1000.0
         var dur_us = Float64(end_ns - start_ns) / 1000.0
         var frag = (
             '{"name":"'
@@ -309,8 +311,8 @@ struct TraceProfiler(Movable):
 # kernel, then `.emit(...)` after the launch to append one Perfetto "X" event
 # per block to a `TraceProfiler` (lane pid=1, tid=block). `globaltimer` and the
 # host `global_perf_counter_ns` are different clocks, so the GPU lane has its
-# own origin (the profiler's `gpu_t0_ns`, the first GPU event) rather than
-# being aligned with the CPU lanes.
+# own origin (the profiler's `gpu_t0_ns`, the earliest block start of the first
+# emitted launch) rather than being aligned with the CPU lanes.
 
 comptime GPU_TRACE_SLOTS_PER_BLOCK = 2
 
@@ -379,6 +381,20 @@ struct GpuKernelTrace(Movable):
             if prof.enabled and not prof.gpu_lane_named:
                 prof.gpu_lane_named = True
                 prof.process_name(pid, "GPU kernels (globaltimer)")
+            if prof.enabled and not prof.has_gpu_t0:
+                # Origin = the earliest block start, not the first block in
+                # index order, so every block of this launch has ts >= 0.
+                var first = UInt64(0)
+                for blk in range(self.num_blocks):
+                    var t0 = host[blk * GPU_TRACE_SLOTS_PER_BLOCK]
+                    var t1 = host[blk * GPU_TRACE_SLOTS_PER_BLOCK + 1]
+                    if t0 == 0 or t1 < t0:
+                        continue
+                    if first == 0 or t0 < first:
+                        first = t0
+                if first != 0:
+                    prof.gpu_t0_ns = first
+                    prof.has_gpu_t0 = True
             for blk in range(self.num_blocks):
                 var t0 = host[blk * GPU_TRACE_SLOTS_PER_BLOCK]
                 var t1 = host[blk * GPU_TRACE_SLOTS_PER_BLOCK + 1]
