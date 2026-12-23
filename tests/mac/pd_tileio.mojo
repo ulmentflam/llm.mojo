@@ -1,6 +1,10 @@
-# Mac probe pd_tileio: layout.tile_io.copy_dram_to_sram_async (cp.async on NVIDIA, documented sync
-# fallback on Apple) with masked tail rows, then copy_sram_to_dram back. 64x64 bf16 tile,
-# 128 threads, last tile has only VALID rows. Checks the tail is zero-filled.
+# Mac probe pd_tileio / pd_tileio_masked: layout.tile_io.copy_dram_to_sram_async (cp.async on
+# NVIDIA, documented sync fallback on Apple) with a row bound, then copy_sram_to_dram back.
+# 64x64 bf16 tile, 128 threads, last tile has only VALID rows.
+#   default        masked=False: only the valid rows are contractual; the tail is reported
+#                  as informational (NVIDIA leaves stale SMEM there).
+#   -D MASKED=1    masked=True (what hal always passes): the tail must read back as zero on
+#                  every backend (sync fallback on Metal); this is the pass criterion.
 from layout import TileTensor
 from layout.layout import row_major
 from layout.tile_tensor import stack_allocation as tile_stack_allocation
@@ -13,10 +17,12 @@ from max.gpu.memory import (
 )
 from max.gpu import thread_idx, barrier
 from std.memory import Pointer
+from std.sys import is_defined
 
 comptime R = 64
 comptime C = 64
 comptime VALID = 37
+comptime MASKED = is_defined["MASKED"]()
 
 
 def tile_kernel(
@@ -29,7 +35,7 @@ def tile_kernel(
         DType.bfloat16, address_space=AddressSpace.shared
     ](row_major[R, C]())
     # 128 threads, 8 bf16 (16 B) per thread per row-chunk
-    copy_dram_to_sram_async[thread_layout=row_major[16, 8]()](
+    copy_dram_to_sram_async[thread_layout=row_major[16, 8](), masked=MASKED](
         sm.vectorize[1, 8](), src.vectorize[1, 8](), VALID
     )
     async_copy_commit_group()
@@ -66,14 +72,15 @@ def main() raises:
                     bad_valid += 1
             elif o[r * C + c] != BFloat16(0.0):
                 tail_vals += 1
-    # Unmasked: only the valid rows are contractual; the tail content is informational
-    # (NVIDIA leaves stale SMEM, hal always passes masked=True, see pd_tileio_masked).
+    var ok = bad_valid == 0 and (tail_vals == 0 or not MASKED)
     print(
-        "probe=pd_tileio status="
-        + ("pass" if bad_valid == 0 else "fail")
+        "probe=pd_tileio"
+        + ("_masked" if MASKED else "")
+        + " status="
+        + ("pass" if ok else "fail")
         + " detail=bad_valid="
         + String(bad_valid)
         + " nonzero_tail="
         + String(tail_vals)
-        + " (informational)"
+        + ("" if MASKED else " (informational)")
     )

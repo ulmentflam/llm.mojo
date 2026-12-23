@@ -35,7 +35,8 @@ from llmm.attention import (
     _attn_gemm_batched_hal_cfg,
     _launch_headout4_transA,
 )
-from llmm.memory import MutKernelPtr, ImmutKernelPtr
+
+from bench_common import _mut, _imm, median, min_of, max_of
 
 comptime BH = 48
 comptime T = 1024
@@ -46,12 +47,53 @@ comptime USE_HAL = is_defined["BENCH_HAL"]()
 comptime NCFG = 5  # hal tile configs, see _run_arm
 
 
-def _mk[dt: DType](b: DeviceBuffer[dt]) -> MutKernelPtr[dt]:
-    return rebind[MutKernelPtr[dt]](b.unsafe_ptr().as_unsafe_any_origin())
+@fieldwise_init
+struct _Problem(ImplicitlyCopyable):
+    """One batched GEMM, C[M,N] = op(A) . op(B), over BH heads of dense
+    row-major matrices (ta / tb: A / B are stored transposed)."""
+
+    var M: Int
+    var N: Int
+    var K: Int
+    var ta: Bool
+    var tb: Bool
+
+    def a_stride(self) -> Int:
+        return self.M * self.K
+
+    def b_stride(self) -> Int:
+        return self.K * self.N
+
+    def c_stride(self) -> Int:
+        return self.M * self.N
 
 
-def _ik[dt: DType](b: DeviceBuffer[dt]) -> ImmutKernelPtr[dt]:
-    return rebind[ImmutKernelPtr[dt]](b.unsafe_ptr().as_unsafe_any_origin())
+def _hal_cfg[
+    dt: DType, BM: Int, BN: Int, BK: Int, NUM_M: Int, NUM_N: Int, stages: Int
+](
+    ctx: DeviceContext,
+    a: DeviceBuffer[dt],
+    b: DeviceBuffer[dt],
+    c: DeviceBuffer[dt],
+    p: _Problem,
+) raises:
+    """The hal.gemm batched route with one tile config; the warp tile is
+    16*NUM_M x 16*NUM_N."""
+    _attn_gemm_batched_hal_cfg[dt, BM, BN, BK, NUM_M, NUM_N, stages](
+        _imm(a),
+        _imm(b),
+        _mut(c),
+        p.M,
+        p.N,
+        p.K,
+        p.a_stride(),
+        p.b_stride(),
+        p.c_stride(),
+        p.tb,
+        BH,
+        ctx,
+        p.ta,
+    )
 
 
 def _run_arm[
@@ -61,99 +103,23 @@ def _run_arm[
     a: DeviceBuffer[dt],
     b: DeviceBuffer[dt],
     c: DeviceBuffer[dt],
-    M: Int,
-    N: Int,
-    K: Int,
-    ta: Bool,
-    tb: Bool,
-    a_stride: Int,
-    b_stride: Int,
-    c_stride: Int,
+    p: _Problem,
 ) raises:
     comptime bk = 32 if dt != DType.float32 else 16
     comptime if arm >= 2:
         comptime if USE_HAL:
-            # (BM, BN, BK, NUM_M, NUM_N, stages); warp tile = 16*NUM_M x 16*NUM_N
+            # Tile configs, indexed by arm - 2 (NCFG of them):
+            # (BM, BN, BK, NUM_M, NUM_N, stages)
             comptime if arm == 2:
-                _attn_gemm_batched_hal_cfg[dt, 128, 64, bk, 4, 2, 3](
-                    _ik(a),
-                    _ik(b),
-                    _mk(c),
-                    M,
-                    N,
-                    K,
-                    a_stride,
-                    b_stride,
-                    c_stride,
-                    tb,
-                    BH,
-                    ctx,
-                    ta,
-                )
+                _hal_cfg[dt, 128, 64, bk, 4, 2, 3](ctx, a, b, c, p)
             elif arm == 3:
-                _attn_gemm_batched_hal_cfg[dt, 64, 64, bk, 2, 2, 3](
-                    _ik(a),
-                    _ik(b),
-                    _mk(c),
-                    M,
-                    N,
-                    K,
-                    a_stride,
-                    b_stride,
-                    c_stride,
-                    tb,
-                    BH,
-                    ctx,
-                    ta,
-                )
+                _hal_cfg[dt, 64, 64, bk, 2, 2, 3](ctx, a, b, c, p)
             elif arm == 4:
-                _attn_gemm_batched_hal_cfg[dt, 64, 64, 2 * bk, 2, 2, 2](
-                    _ik(a),
-                    _ik(b),
-                    _mk(c),
-                    M,
-                    N,
-                    K,
-                    a_stride,
-                    b_stride,
-                    c_stride,
-                    tb,
-                    BH,
-                    ctx,
-                    ta,
-                )
+                _hal_cfg[dt, 64, 64, 2 * bk, 2, 2, 2](ctx, a, b, c, p)
             elif arm == 5:
-                _attn_gemm_batched_hal_cfg[dt, 64, 64, bk, 2, 2, 4](
-                    _ik(a),
-                    _ik(b),
-                    _mk(c),
-                    M,
-                    N,
-                    K,
-                    a_stride,
-                    b_stride,
-                    c_stride,
-                    tb,
-                    BH,
-                    ctx,
-                    ta,
-                )
+                _hal_cfg[dt, 64, 64, bk, 2, 2, 4](ctx, a, b, c, p)
             else:
-                _attn_gemm_batched_hal_cfg[dt, 128, 64, bk, 2, 2, 3](
-                    _ik(a),
-                    _ik(b),
-                    _mk(c),
-                    M,
-                    N,
-                    K,
-                    a_stride,
-                    b_stride,
-                    c_stride,
-                    tb,
-                    BH,
-                    ctx,
-                    ta,
-                )
+                _hal_cfg[dt, 128, 64, bk, 2, 2, 3](ctx, a, b, c, p)
     else:
         # Arms 0/1 make the exact call training makes for each shape. On NVIDIA that
         # is _attn_gemm_batched (cuBLAS) for all three. On default-flags Metal the
@@ -162,37 +128,37 @@ def _run_arm[
         # QK^T the batched scoreout kernel up to T=SCOREOUT_MAX_T. Calling
         # _attn_gemm_batched directly would time the per-head linalg fallback for
         # PV and crash on dK/dV, so it is not the Metal route.
-        if ta:
+        if p.ta:
             comptime if LEGACY_METAL_GEMM:
                 # Dense [BH,T,T]^T . [BH,T,HD] only (the bench's strides are dense).
                 _launch_headout4_transA[dt](
-                    _ik(a), _ik(b), _mk(c), BH, M, N, ctx
+                    _imm(a), _imm(b), _mut(c), BH, p.M, p.N, ctx
                 )
             else:
                 _attn_gemm_batched[dt, dt, dt](
-                    _ik(a),
-                    _ik(b),
-                    _mk(c),
-                    M,
-                    N,
-                    K,
-                    a_stride,
-                    b_stride,
-                    c_stride,
-                    tb,
+                    _imm(a),
+                    _imm(b),
+                    _mut(c),
+                    p.M,
+                    p.N,
+                    p.K,
+                    p.a_stride(),
+                    p.b_stride(),
+                    p.c_stride(),
+                    p.tb,
                     BH,
                     ctx,
-                    ta,
+                    p.ta,
                 )
-        elif tb:
+        elif p.tb:
             # QK^T: C[T,T] = Q[T,hd] . K[T,hd]^T  (M = N = T, K = hd)
             _attention_bmm_scoreout[dt, dt, "gpu"](
-                _ik(a), _ik(b), _mk(c), BH, M, K, ctx
+                _imm(a), _imm(b), _mut(c), BH, p.M, p.K, ctx
             )
         else:
             # P.V: C[T,hd] = P[T,T] . V[T,hd]  (M = K = T, N = hd)
             _attention_bmm_headout[dt, "gpu"](
-                _ik(a), _ik(b), _mk(c), BH, M, N, ctx
+                _imm(a), _imm(b), _mut(c), BH, p.M, p.N, ctx
             )
 
 
@@ -203,42 +169,20 @@ def _time_arm[
     a: DeviceBuffer[dt],
     b: DeviceBuffer[dt],
     c: DeviceBuffer[dt],
-    M: Int,
-    N: Int,
-    K: Int,
-    ta: Bool,
-    tb: Bool,
-    a_stride: Int,
-    b_stride: Int,
-    c_stride: Int,
+    p: _Problem,
 ) raises -> Float64:
+    """Mean milliseconds per launch over ITERS back-to-back launches."""
     ctx.synchronize()
     var t0 = global_perf_counter_ns()
     for _ in range(ITERS):
-        _run_arm[dt, arm](
-            ctx, a, b, c, M, N, K, ta, tb, a_stride, b_stride, c_stride
-        )
+        _run_arm[dt, arm](ctx, a, b, c, p)
     ctx.synchronize()
     return Float64(global_perf_counter_ns() - t0) / 1e6 / Float64(ITERS)
 
 
-def _median(mut v: List[Float64]) -> Float64:
-    sort(v)
-    return v[len(v) // 2]
-
-
-def _min(v: List[Float64]) -> Float64:
-    var m = v[0]
-    for x in v:
-        m = min(m, x)
-    return m
-
-
-def _max(v: List[Float64]) -> Float64:
-    var m = v[0]
-    for x in v:
-        m = max(m, x)
-    return m
+def _spread(mut v: List[Float64]) -> String:
+    """`median [min,max]` of the per-round values."""
+    return String(median(v), " [", min_of(v), ",", max_of(v), "]")
 
 
 def _bench_shape[
@@ -252,12 +196,10 @@ def _bench_shape[
     ta: Bool,
     tb: Bool,
 ) raises:
-    var a_stride = M * K
-    var b_stride = K * N
-    var c_stride = M * N
-    var a = ctx.enqueue_create_buffer[dt](BH * a_stride)
-    var b = ctx.enqueue_create_buffer[dt](BH * b_stride)
-    var c = ctx.enqueue_create_buffer[dt](BH * c_stride)
+    var p = _Problem(M, N, K, ta, tb)
+    var a = ctx.enqueue_create_buffer[dt](BH * p.a_stride())
+    var b = ctx.enqueue_create_buffer[dt](BH * p.b_stride())
+    var c = ctx.enqueue_create_buffer[dt](BH * p.c_stride())
     ctx.enqueue_memset(a, Scalar[dt](0.5))
     ctx.enqueue_memset(b, Scalar[dt](0.25))
     ctx.enqueue_memset(c, Scalar[dt](0))
@@ -268,15 +210,11 @@ def _bench_shape[
     for _ in range(NCFG):
         rh.append(List[Float64]())
         th.append(List[Float64]())
-    _ = _time_arm[dt, 0](
-        ctx, a, b, c, M, N, K, ta, tb, a_stride, b_stride, c_stride
-    )
+    # Warm-up: one launch of every arm.
+    _ = _time_arm[dt, 0](ctx, a, b, c, p)
     comptime if USE_HAL:
         comptime for k in range(NCFG):
-            _ = _time_arm[dt, 2 + k](
-                ctx, a, b, c, M, N, K, ta, tb, a_stride, b_stride, c_stride
-            )
-    var t1s = List[Float64]()
+            _ = _time_arm[dt, 2 + k](ctx, a, b, c, p)
     var tt = List[Float64](length=NCFG, fill=0)
     for rnd in range(ROUNDS):
         var t0 = Float64(0)
@@ -284,61 +222,26 @@ def _bench_shape[
         # Alternate the arm order every round (0,1,hal... / hal...,1,0) so a
         # drifting tenant load or clock cannot favour one arm.
         if rnd % 2 == 0:
-            t0 = _time_arm[dt, 0](
-                ctx, a, b, c, M, N, K, ta, tb, a_stride, b_stride, c_stride
-            )
-            t1 = _time_arm[dt, 1](
-                ctx, a, b, c, M, N, K, ta, tb, a_stride, b_stride, c_stride
-            )
+            t0 = _time_arm[dt, 0](ctx, a, b, c, p)
+            t1 = _time_arm[dt, 1](ctx, a, b, c, p)
             comptime if USE_HAL:
                 comptime for k in range(NCFG):
-                    tt[k] = _time_arm[dt, 2 + k](
-                        ctx,
-                        a,
-                        b,
-                        c,
-                        M,
-                        N,
-                        K,
-                        ta,
-                        tb,
-                        a_stride,
-                        b_stride,
-                        c_stride,
-                    )
+                    tt[k] = _time_arm[dt, 2 + k](ctx, a, b, c, p)
         else:
             comptime if USE_HAL:
                 comptime for kk in range(NCFG):
                     comptime k = NCFG - 1 - kk
-                    tt[k] = _time_arm[dt, 2 + k](
-                        ctx,
-                        a,
-                        b,
-                        c,
-                        M,
-                        N,
-                        K,
-                        ta,
-                        tb,
-                        a_stride,
-                        b_stride,
-                        c_stride,
-                    )
-            t1 = _time_arm[dt, 1](
-                ctx, a, b, c, M, N, K, ta, tb, a_stride, b_stride, c_stride
-            )
-            t0 = _time_arm[dt, 0](
-                ctx, a, b, c, M, N, K, ta, tb, a_stride, b_stride, c_stride
-            )
+                    tt[k] = _time_arm[dt, 2 + k](ctx, a, b, c, p)
+            t1 = _time_arm[dt, 1](ctx, a, b, c, p)
+            t0 = _time_arm[dt, 0](ctx, a, b, c, p)
         t0s.append(t0)
-        t1s.append(t1)
         r1.append(t1 / t0)
         comptime if USE_HAL:
             for k in range(NCFG):
                 th[k].append(tt[k])
                 rh[k].append(tt[k] / t0)
     var flops = 2.0 * Float64(M) * Float64(N) * Float64(K) * Float64(BH)
-    var m0 = _median(t0s)
+    var m0 = median(t0s)
     print(
         "gemm shape=",
         name,
@@ -347,18 +250,13 @@ def _bench_shape[
         " base_ms=",
         m0,
         " [",
-        _min(t0s),
+        min_of(t0s),
         ",",
-        _max(t0s),
+        max_of(t0s),
         "] base_tflops=",
         flops / (m0 * 1e-3) / 1e12,
         " aa_ratio=",
-        _median(r1),
-        " [",
-        _min(r1),
-        ",",
-        _max(r1),
-        "]",
+        _spread(r1),
         sep="",
     )
     comptime if USE_HAL:
@@ -367,18 +265,9 @@ def _bench_shape[
                 "  cfg=",
                 k,
                 " hal_ms=",
-                _median(th[k]),
-                " [",
-                _min(th[k]),
-                ",",
-                _max(th[k]),
-                "] hal_ratio=",
-                _median(rh[k]),
-                " [",
-                _min(rh[k]),
-                ",",
-                _max(rh[k]),
-                "]",
+                _spread(th[k]),
+                " hal_ratio=",
+                _spread(rh[k]),
                 sep="",
             )
 

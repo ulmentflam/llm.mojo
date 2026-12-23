@@ -108,17 +108,27 @@ comptime _LegacyMutIn[dtype: DType, rank: Int] = ManagedTensorSlice[
 ]
 
 
-def as_input_tensor[
+def _dense_shape[
     dtype: DType, rank: Int
-](t: Some[Input & TileTensorable]) -> _LegacyIn[dtype, rank]:
+](t: Some[TileTensorable]) -> IndexList[rank]:
+    """Checked [d0, ..., d(rank-1)] extents of a MAX trait-bound tensor."""
     comptime assert type_of(t).dtype == dtype, "tensor dtype mismatch"
     comptime assert type_of(t).rank == rank, "tensor rank mismatch"
     var tt = t.to_tile_tensor[dtype]()
     var shape = IndexList[rank]()
     comptime for i in range(rank):
         shape[i] = Int(tt.dim[i]())
+    return shape
+
+
+def as_input_tensor[
+    dtype: DType, rank: Int
+](t: Some[Input & TileTensorable]) -> _LegacyIn[dtype, rank]:
+    var shape = _dense_shape[dtype, rank](t)
     return _LegacyIn[dtype, rank](
-        tt.ptr.unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin](),
+        t.to_tile_tensor[dtype]()
+        .ptr.unsafe_mut_cast[True]()
+        .unsafe_origin_cast[MutAnyOrigin](),
         shape,
     )
 
@@ -126,13 +136,10 @@ def as_input_tensor[
 def as_mutable_tensor[
     dtype: DType, rank: Int
 ](t: Some[MutableInput & TileTensorable]) -> _LegacyMutIn[dtype, rank]:
-    comptime assert type_of(t).dtype == dtype, "tensor dtype mismatch"
-    comptime assert type_of(t).rank == rank, "tensor rank mismatch"
-    var tt = t.to_tile_tensor[dtype]()
-    var shape = IndexList[rank]()
-    comptime for i in range(rank):
-        shape[i] = Int(tt.dim[i]())
+    var shape = _dense_shape[dtype, rank](t)
     return _LegacyMutIn[dtype, rank](
-        tt.ptr.unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin](),
+        t.to_tile_tensor[dtype]()
+        .ptr.unsafe_mut_cast[True]()
+        .unsafe_origin_cast[MutAnyOrigin](),
         shape,
     )

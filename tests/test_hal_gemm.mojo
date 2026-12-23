@@ -2,32 +2,22 @@
 
 Ragged shapes (m, n, k not multiples of the tile), bf16 and TF32, plain,
 transpose_b and transpose_a (the dK/dV "TN" form), multi-stage cp.async rings
-and the tuned attention configs, on the GPU and on the CPU backend. Inputs are small multiples of
-1/8, so every product and partial sum is exact and the comparison is bit-level
-up to fp32 summation order. Metal is compile-verified only.
+and the tuned attention configs, on the GPU and on the CPU backend. Inputs are
+small multiples of 1/8, so every product and partial sum is exact and the
+comparison is bit-level up to fp32 summation order. Metal is compile-verified
+only.
 """
 
 from layout import TileTensor
 from layout.layout import row_major
 from llmm.hal.gemm import gemm, gemm_tile
 from llmm.memory import heap_alloc, as_mut_kernel
-from llmm.vendor import has_nvidia_gpu_accelerator, has_apple_gpu_accelerator
+from llmm.vendor import has_nvidia_gpu_accelerator
 from std.math import nan
 from std.memory import bitcast
 from std.testing import assert_true, TestSuite
 
-from _gpu_test_common import shared_gpu_ctx
-
-
-def has_gpu() -> Bool:
-    return has_nvidia_gpu_accelerator() or has_apple_gpu_accelerator()
-
-
-def _fill[dt: DType](p: Pointer[Scalar[dt], MutAnyOrigin], n: Int, salt: Int):
-    for i in range(n):
-        p[unsafe_offset=i] = Scalar[dt](
-            Float32(((i * 7 + salt * 3) % 17) - 8) * 0.125
-        )
+from _gpu_test_common import HAS_TEST_GPU, fill_eighths, shared_gpu_ctx
 
 
 def _fill_rand[
@@ -95,6 +85,37 @@ def _pad(m: Int, n: Int, k: Int) -> Int:
     return 128 * max(max(max(m, n), k), 64) + 4096
 
 
+def _cpu_tiles[
+    dt: DType, ta: Bool, tb: Bool
+](
+    ap: Pointer[Scalar[dt], MutAnyOrigin],
+    bp: Pointer[Scalar[dt], MutAnyOrigin],
+    gp: Pointer[Float32, MutAnyOrigin],
+    m: Int,
+    n: Int,
+    k: Int,
+):
+    """C[m,n] = op(A) . op(B) on the CPU backend, one 64x64 output tile at a
+    time (gemm_tile is the per-block body the GPU launcher runs). A is stored
+    [k,m] when `ta` else [m,k]; B is stored [n,k] when `tb` else [k,n]."""
+    var ct = TileTensor(gp, row_major(m, n))
+    var at = TileTensor(ap, row_major(k if ta else m, m if ta else k))
+    var bt = TileTensor(bp, row_major(n if tb else k, k if tb else n))
+    for bi in range((m + 63) // 64):
+        for bj in range((n + 63) // 64):
+            gemm_tile[
+                dt,
+                DType.float32,
+                64,
+                64,
+                32,
+                2,
+                2,
+                transpose_a=ta,
+                transpose_b=tb,
+            ](at, bt, ct, bi * 64, bj * 64, m, n, k)
+
+
 def _run[
     dt: DType,
     tb: Bool,
@@ -128,8 +149,8 @@ def _run[
         _fill_rand[dt](ap, m * k, 1)
         _fill_rand[dt](bp, k * n, 2)
     else:
-        _fill[dt](ap, m * k, 1)
-        _fill[dt](bp, k * n, 2)
+        fill_eighths[dt](ap, m * k, 1)
+        fill_eighths[dt](bp, k * n, 2)
     # NVIDIA rounds fp32 inputs to TF32 (cvt.rna) before the MMA; Apple's 8x8
     # simdgroup MMA multiplies fp32 in full fp32, so there the reference is exact.
     comptime if has_nvidia_gpu_accelerator():
@@ -182,69 +203,7 @@ def _run[
         for i in range(nc):
             got[unsafe_offset=i] = c_h[i]
     else:
-        var ct = TileTensor(gp, row_major(m, n))
-        comptime if ta:
-            var at = TileTensor(ap, row_major(k, m))
-            comptime if tb:
-                var bt = TileTensor(bp, row_major(n, k))
-                for bi in range((m + 63) // 64):
-                    for bj in range((n + 63) // 64):
-                        gemm_tile[
-                            dt,
-                            DType.float32,
-                            64,
-                            64,
-                            32,
-                            2,
-                            2,
-                            transpose_a=True,
-                            transpose_b=True,
-                        ](at, bt, ct, bi * 64, bj * 64, m, n, k)
-            else:
-                var bt = TileTensor(bp, row_major(k, n))
-                for bi in range((m + 63) // 64):
-                    for bj in range((n + 63) // 64):
-                        gemm_tile[
-                            dt,
-                            DType.float32,
-                            64,
-                            64,
-                            32,
-                            2,
-                            2,
-                            transpose_a=True,
-                            transpose_b=False,
-                        ](at, bt, ct, bi * 64, bj * 64, m, n, k)
-        else:
-            var at = TileTensor(ap, row_major(m, k))
-            comptime if tb:
-                var bt = TileTensor(bp, row_major(n, k))
-                for bi in range((m + 63) // 64):
-                    for bj in range((n + 63) // 64):
-                        gemm_tile[
-                            dt,
-                            DType.float32,
-                            64,
-                            64,
-                            32,
-                            2,
-                            2,
-                            transpose_b=True,
-                        ](at, bt, ct, bi * 64, bj * 64, m, n, k)
-            else:
-                var bt = TileTensor(bp, row_major(k, n))
-                for bi in range((m + 63) // 64):
-                    for bj in range((n + 63) // 64):
-                        gemm_tile[
-                            dt,
-                            DType.float32,
-                            64,
-                            64,
-                            32,
-                            2,
-                            2,
-                            transpose_b=False,
-                        ](at, bt, ct, bi * 64, bj * 64, m, n, k)
+        _cpu_tiles[dt, ta, tb](ap, bp, gp, m, n, k)
     var bad = 0
     var worst = Float32(0)
     var tol = Float32(1e-3)
@@ -298,22 +257,22 @@ def test_cpu_fp32_transpose_b_ragged() raises:
 
 
 def test_gpu_bf16_aligned() raises:
-    comptime if has_gpu():
+    comptime if HAS_TEST_GPU:
         _run[DType.bfloat16, False, True](128, 128, 128)
 
 
 def test_gpu_bf16_ragged() raises:
-    comptime if has_gpu():
+    comptime if HAS_TEST_GPU:
         _run[DType.bfloat16, False, True](77, 100, 50)
 
 
 def test_gpu_bf16_transpose_b_ragged() raises:
-    comptime if has_gpu():
+    comptime if HAS_TEST_GPU:
         _run[DType.bfloat16, True, True](130, 70, 90)  # k % 32 != 0: B K-mask
 
 
 def test_gpu_fp32_tf32_ragged() raises:
-    comptime if has_gpu():
+    comptime if HAS_TEST_GPU:
         _run[DType.float32, False, True](77, 100, 50)
 
 
@@ -322,13 +281,13 @@ def test_gpu_fp32_tf32_rounds_to_nearest() raises:
     round-to-nearest reference by ~1e-3. On Apple the MMA is full fp32, so the
     same inputs are checked against the exact fp32 reference (tight
     tolerance)."""
-    comptime if has_gpu():
+    comptime if HAS_TEST_GPU:
         _run[DType.float32, False, True, True](64, 64, 64)
         _run[DType.float32, True, True, True](37, 50, 67)
 
 
 def test_gpu_fp32_tf32_transpose_b() raises:
-    comptime if has_gpu():
+    comptime if HAS_TEST_GPU:
         _run[DType.float32, True, True](64, 64, 64)
 
 
@@ -341,14 +300,14 @@ def test_gpu_bf16_transpose_a_ragged_k() raises:
     # TN (dK/dV): m is a tile multiple, so the cp.async fast path runs with a
     # ragged K; its row mask min(BK, k - k0) is the only thing keeping the last
     # K tile (rows past the end of A, NaN guard) out of the sum.
-    comptime if has_gpu():
+    comptime if HAS_TEST_GPU:
         _run[DType.bfloat16, False, True, False, True](128, 64, 100)
         _run[DType.float32, False, True, False, True](128, 64, 100)
 
 
 def test_gpu_transpose_a_ragged_m() raises:
     # ragged m and k: the slow (element-load) path
-    comptime if has_gpu():
+    comptime if HAS_TEST_GPU:
         _run[DType.bfloat16, False, True, False, True](77, 100, 50)
         _run[DType.float32, False, True, False, True](37, 64, 37)
         _run[DType.bfloat16, True, True, False, True](70, 65, 90)
@@ -356,7 +315,7 @@ def test_gpu_transpose_a_ragged_m() raises:
 
 def test_gpu_multistage_ring() raises:
     # STAGES >= 2: the cp.async ring (NVIDIA full tiles) and its tails
-    comptime if has_gpu():
+    comptime if HAS_TEST_GPU:
         _run[DType.bfloat16, False, True, False, False, 64, 64, 32, 2, 2, 2](
             128, 128, 100
         )
@@ -378,7 +337,7 @@ def test_gpu_tuned_attention_configs() raises:
     # The two per-shape configs _attn_gemm_batched_hal_tuned selects, at ragged
     # and aligned sizes: NT 128x64 (4x2 warps, 3 stages) and NN/TN 64x64
     # (2x2 warps, 2 stages, BK 2x).
-    comptime if has_gpu():
+    comptime if HAS_TEST_GPU:
         _run[DType.bfloat16, True, True, False, False, 128, 64, 32, 4, 2, 3](
             130, 70, 100
         )

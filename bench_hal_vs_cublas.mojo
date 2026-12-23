@@ -81,6 +81,7 @@ from max.gpu.memory import (
 from max.gpu import block_idx, thread_idx, barrier, WARP_SIZE
 
 from llmm.memory import ImmutKernelPtr, MutKernelPtr
+from bench_common import _mut, _imm
 from llmm.attention import _attn_gemm_batched
 from llmm.matmul import _matmul_cublaslt
 
@@ -412,16 +413,6 @@ def _fill[
         h.unsafe_ptr()[unsafe_offset=i] = u.cast[dt]()
     buf.enqueue_copy_from(h)
     ctx.synchronize()
-
-
-def _imm[dt: DType](buf: DeviceBuffer[dt]) -> ImmutKernelPtr[dt]:
-    return rebind[ImmutKernelPtr[dt]](
-        buf.unsafe_ptr().as_imm().as_unsafe_any_origin()
-    )
-
-
-def _mut[dt: DType](buf: DeviceBuffer[dt]) -> MutKernelPtr[dt]:
-    return rebind[MutKernelPtr[dt]](buf.unsafe_ptr().as_unsafe_any_origin())
 
 
 def _max_err[

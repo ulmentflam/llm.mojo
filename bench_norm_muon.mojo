@@ -9,7 +9,8 @@ it.
 
 from std.math import ceildiv
 from max.gpu.host import DeviceContext, DeviceBuffer, DeviceAttribute
-from bench_rowwise import _mut, _imm, rnd, zeros, hash_buf, Timer, report, REPS, BLOCKS, WARM
+from bench_common import _mut, _imm
+from bench_rowwise import rnd, zeros, hash_buf, Timer, report, REPS, BLOCKS, WARM
 from llmm.global_norm import global_norm_squared_gpu, global_norm_aggregate_gpu
 from llmm.muon import muon_momentum_gpu, muon_zero_gpu
 
@@ -39,7 +40,7 @@ def bench_gn[dt: DType, width: Int](ctx: DeviceContext, n: Int) raises:
         tm.start(ctx)
         for _ in range(REPS):
             gn_once[dt, BS, width](ctx, outb, data, n, grid_x)
-        tm.stop(ctx)
+        tm.stop(ctx, REPS)
     report("global_norm", String(dt), tm, h)
 
 
@@ -71,7 +72,7 @@ def bench_muon[dt: DType](ctx: DeviceContext, count: Int, n: Int) raises:
         tm.start(ctx)
         for _ in range(REPS):
             mu_once[dt, W, BLK](ctx, g, m, x, norms, count, n)
-        tm.stop(ctx)
+        tm.stop(ctx, REPS)
     # norms are fp32-atomic sums: order varies, so the hash covers x only.
     report("muon_momentum", String(dt), tm, h, det=0)
 

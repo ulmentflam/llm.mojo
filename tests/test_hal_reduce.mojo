@@ -21,18 +21,14 @@ from llmm.hal.reduce import (
     fast_exp,
 )
 from llmm.memory import heap_alloc, as_mut_kernel
-from llmm.vendor import has_nvidia_gpu_accelerator, has_apple_gpu_accelerator
+from llmm.vendor import has_nvidia_gpu_accelerator
 from max.gpu import block_idx, thread_idx
 from max.gpu.host import DeviceContext
 from std.math import exp
 from std.memory import Pointer
 from std.testing import assert_true, TestSuite
 
-from _gpu_test_common import shared_gpu_ctx
-
-
-def has_gpu() -> Bool:
-    return has_nvidia_gpu_accelerator() or has_apple_gpu_accelerator()
+from _gpu_test_common import HAS_TEST_GPU, shared_gpu_ctx
 
 
 comptime ROWS = 64
@@ -162,17 +158,17 @@ def _gpu_stats[which: Int, grid: Int, block: Int](tol: Float64) raises:
 
 
 def test_gpu_block_reducer() raises:
-    comptime if has_gpu():
+    comptime if HAS_TEST_GPU:
         _gpu_stats[0, ROWS, 128](2e-6)
 
 
 def test_gpu_warp_reducer() raises:
-    comptime if has_gpu():
+    comptime if HAS_TEST_GPU:
         _gpu_stats[1, ROWS // 4, 128](2e-6)
 
 
 def test_gpu_lane_group_reducer() raises:
-    comptime if has_gpu():
+    comptime if HAS_TEST_GPU:
         _gpu_stats[2, ROWS // 32, 128](2e-6)
 
 
@@ -212,15 +208,19 @@ def test_online_softmax_merge_matches_one_pass() raises:
     assert_true(abs(Float64(t1[1]) - s) / s < 1e-6)
 
 
+def _rel_err_or_huge(got: Float64, want: Float64) -> Float64:
+    """|got - want| / want, with NaN mapped to a huge error so `max()` (which
+    ignores NaN) cannot hide it and the caller's bound rejects it."""
+    var rel = abs(got - want) / want
+    return rel if rel == rel else Float64(1e30)
+
+
 def test_fast_exp_accuracy() raises:
     var worst = Float64(0)
     for i in range(-200, 100):
         var x = Float32(i) * 0.1
         var e = fast_exp[1](SIMD[DType.float32, 1](x))[0]
-        var r = exp(Float64(x))
-        var rel = abs(Float64(e) - r) / r
-        # max() ignores NaN; map it to a huge error so the bound rejects it
-        worst = max(worst, rel if rel == rel else Float64(1e30))
+        worst = max(worst, _rel_err_or_huge(Float64(e), exp(Float64(x))))
     assert_true(worst < 2e-6, String("worst rel err ", worst))
 
 
@@ -261,19 +261,18 @@ def _gpu_fast_exp[w: Int]() raises -> Tuple[Float64, Int]:
     var worst = Float64(0)
     var differs = 0
     for i in range(FE_N):
-        var r = exp(Float64(x_h[i]))
-        var rel = abs(Float64(y_h[i]) - r) / r
-        # max() ignores NaN; map it to a huge error so the bound rejects it
-        worst = max(worst, rel if rel == rel else Float64(1e30))
+        worst = max(
+            worst, _rel_err_or_huge(Float64(y_h[i]), exp(Float64(x_h[i])))
+        )
         if y_h[i] != exp(x_h[i]):
             differs += 1
     return (worst, differs)
 
 
 def test_gpu_fast_exp_accuracy() raises:
-    """fast_exp on the device: the `ex2.approx` path on NVIDIA, the exact exp
+    """Device `fast_exp`: the `ex2.approx` path on NVIDIA, the exact exp
     elsewhere. The host test above cannot tell the two apart."""
-    comptime if has_gpu():
+    comptime if HAS_TEST_GPU:
         var r1 = _gpu_fast_exp[1]()
         var r4 = _gpu_fast_exp[4]()
         assert_true(r1[0] < 5e-6, String("w=1 worst rel err ", r1[0]))
@@ -390,17 +389,17 @@ def _partials_gpu[op: Int]() raises:
 
 
 def test_gpu_partials_sum() raises:
-    comptime if has_gpu():
+    comptime if HAS_TEST_GPU:
         _partials_gpu[OP_SUM]()
 
 
 def test_gpu_partials_max() raises:
-    comptime if has_gpu():
+    comptime if HAS_TEST_GPU:
         _partials_gpu[OP_MAX]()
 
 
 def test_gpu_atomic_add_per_block() raises:
-    comptime if has_gpu():
+    comptime if HAS_TEST_GPU:
         var n = NB * 64
         var ctx = shared_gpu_ctx()
         var s_d = ctx.enqueue_create_buffer[DType.float32](n)

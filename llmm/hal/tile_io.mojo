@@ -6,7 +6,7 @@
 # `commit` / `wait_all` so recipes never spell vendor calls, plus
 # `TransposeTile`. `load` ALWAYS passes `masked=True` when a bound is given,
 # because MMA recipes rely on zero tails (unmasked leaves the tail stale;
-# tests/mac/pd_tileio_masked.mojo shows it). Callers pass tiles already
+# tests/mac/pd_tileio.mojo -D MASKED=1 shows it). Callers pass tiles already
 # `.vectorize[1, W]()`-ed, as tests/mac/pd_tileio.mojo does;
 # `thread_layout` distributes the vectors over the block.
 #

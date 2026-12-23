@@ -18,7 +18,7 @@ from std.sys import argv, get_defined_int
 from std.time import perf_counter_ns
 from std.math import ceildiv
 from max.gpu.host import DeviceContext, DeviceBuffer
-from llmm.memory import MutKernelPtr, ImmutKernelPtr
+from bench_common import _mut, _imm
 from llmm.layernorm import (
     layernorm_fwd,
     layernorm_fused_residual_fwd,
@@ -37,14 +37,6 @@ comptime REPS = get_defined_int["BENCH_REPS", 200]()
 comptime SLOW_REPS = max(REPS // 4, 1)
 comptime BLOCKS = get_defined_int["BENCH_BLOCKS", 5]()
 comptime WARM = get_defined_int["BENCH_WARM", 20]()
-
-
-def _mut[dt: DType](b: DeviceBuffer[dt]) -> MutKernelPtr[dt]:
-    return rebind[MutKernelPtr[dt]](b.unsafe_ptr().as_unsafe_any_origin())
-
-
-def _imm[dt: DType](b: DeviceBuffer[dt]) -> ImmutKernelPtr[dt]:
-    return rebind[ImmutKernelPtr[dt]](b.unsafe_ptr().as_unsafe_any_origin())
 
 
 def rnd[

@@ -422,6 +422,17 @@ def _add_inplace_gpu[
 comptime _ADD_BLOCK = 256
 
 
+@always_inline
+def _imm_any[
+    dtype: DType, origin: Origin
+](p: Pointer[Scalar[dtype], origin]) -> Pointer[Scalar[dtype], ImmAnyOrigin]:
+    """Read-only, origin-erased view of `p`: the source operand type of
+    `enqueue_copy` / the `_add_inplace_gpu` launches below."""
+    return rebind[Pointer[Scalar[dtype], ImmAnyOrigin]](
+        p.as_unsafe_any_origin()
+    )
+
+
 # ===----------------------------------------------------------------------=== #
 # ZeRO Context
 # ===----------------------------------------------------------------------=== #
@@ -861,9 +872,7 @@ struct ZeroContext[
                         self.ctx.enqueue_function(
                             compiled_add,
                             my_slice,
-                            rebind[Pointer[Scalar[dtype], ImmAnyOrigin]](
-                                scr.as_unsafe_any_origin()
-                            ),
+                            _imm_any(scr),
                             Int64(shard),
                             grid_dim=(ceildiv(shard, _ADD_BLOCK), 1),
                             block_dim=(_ADD_BLOCK,),
@@ -955,10 +964,8 @@ struct ZeroContext[
                     # Own slice seeds the accumulator (same-device copy).
                     self.ctx.enqueue_copy(
                         dst_ptr=output_ptr,
-                        src_ptr=rebind[Pointer[Scalar[dtype], ImmAnyOrigin]](
-                            (
-                                input_ptr.unsafe_offset(self.rank * shard)
-                            ).as_unsafe_any_origin()
+                        src_ptr=_imm_any(
+                            input_ptr.unsafe_offset(self.rank * shard)
                         ),
                         size=shard,
                     )
@@ -994,9 +1001,7 @@ struct ZeroContext[
                         self.ctx.enqueue_function(
                             compiled_add,
                             output_ptr,
-                            rebind[Pointer[Scalar[dtype], ImmAnyOrigin]](
-                                scr.as_unsafe_any_origin()
-                            ),
+                            _imm_any(scr),
                             Int64(shard),
                             grid_dim=(ceildiv(shard, _ADD_BLOCK), 1),
                             block_dim=(_ADD_BLOCK,),
@@ -1088,9 +1093,7 @@ struct ZeroContext[
                         self.ctx.enqueue_function(
                             compiled_add,
                             my_slice,
-                            rebind[Pointer[Scalar[dtype], ImmAnyOrigin]](
-                                scr.as_unsafe_any_origin()
-                            ),
+                            _imm_any(scr),
                             Int64(shard),
                             grid_dim=(ceildiv(shard, _ADD_BLOCK), 1),
                             block_dim=(_ADD_BLOCK,),
@@ -1272,9 +1275,7 @@ struct ZeroContext[
             # Seed accumulator with my own pool slice (same-device copy).
             self.ctx.enqueue_copy(
                 dst_ptr=acc,
-                src_ptr=rebind[Pointer[Scalar[dtype], ImmAnyOrigin]](
-                    (pool_ptr.unsafe_offset(my_pool_off)).as_unsafe_any_origin()
-                ),
+                src_ptr=_imm_any(pool_ptr.unsafe_offset(my_pool_off)),
                 size=seg,
             )
             for step in range(1, Self.N):
@@ -1298,9 +1299,7 @@ struct ZeroContext[
                 self.ctx.enqueue_function(
                     compiled_add,
                     acc,
-                    rebind[Pointer[Scalar[dtype], ImmAnyOrigin]](
-                        stg.as_unsafe_any_origin()
-                    ),
+                    _imm_any(stg),
                     Int64(seg),
                     grid_dim=(ceildiv(seg, _ADD_BLOCK), 1),
                     block_dim=(_ADD_BLOCK,),
@@ -1309,9 +1308,7 @@ struct ZeroContext[
             self.ctx.enqueue_function(
                 compiled_add,
                 shard_ptr.unsafe_offset((f0 - lo)),
-                rebind[Pointer[Scalar[dtype], ImmAnyOrigin]](
-                    acc.as_unsafe_any_origin()
-                ),
+                _imm_any(acc),
                 Int64(seg),
                 grid_dim=(ceildiv(seg, _ADD_BLOCK), 1),
                 block_dim=(_ADD_BLOCK,),
@@ -1518,14 +1515,10 @@ struct ZeroContext[
                                     continue
                                 self.ctx.enqueue_copy(
                                     dst_ptr=d,
-                                    src_ptr=rebind[
-                                        Pointer[Scalar[dtype], ImmAnyOrigin]
-                                    ](
-                                        (
-                                            shard_base.unsafe_offset(
-                                                (lo - p * shard_size)
-                                            )
-                                        ).as_unsafe_any_origin()
+                                    src_ptr=_imm_any(
+                                        shard_base.unsafe_offset(
+                                            (lo - p * shard_size)
+                                        )
                                     ),
                                     size=n,
                                 )
@@ -1568,10 +1561,8 @@ struct ZeroContext[
                         continue  # in-place: identity
                     self.ctx.enqueue_copy(
                         dst_ptr=dst_base.unsafe_offset(dst_offsets[i]),
-                        src_ptr=rebind[Pointer[Scalar[dtype], ImmAnyOrigin]](
-                            (
-                                shard_base.unsafe_offset(flat_starts[i])
-                            ).as_unsafe_any_origin()
+                        src_ptr=_imm_any(
+                            shard_base.unsafe_offset(flat_starts[i])
                         ),
                         size=lengths[i],
                     )

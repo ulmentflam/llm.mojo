@@ -31,6 +31,10 @@ class _FakeResponse:
         yield self._body
 
 
+def _assert_no_part_file(out) -> None:
+    assert not os.path.exists(str(out) + ".part")
+
+
 def test_download_file_refuses_404(tmp_path):
     out = tmp_path / "x.jsonl"
     with mock.patch.object(
@@ -39,7 +43,7 @@ def test_download_file_refuses_404(tmp_path):
         with pytest.raises(Exception):
             utils.download_file("http://example/x", str(out))
     assert not out.exists()
-    assert not os.path.exists(str(out) + ".part")
+    _assert_no_part_file(out)
 
 
 def test_download_file_refuses_empty_and_cleans_up(tmp_path):
@@ -48,7 +52,7 @@ def test_download_file_refuses_empty_and_cleans_up(tmp_path):
         with pytest.raises(RuntimeError):
             utils.download_file("http://example/x", str(out))
     assert not out.exists()
-    assert not os.path.exists(str(out) + ".part")
+    _assert_no_part_file(out)
 
 
 def test_download_file_success_renames(tmp_path):
@@ -58,7 +62,7 @@ def test_download_file_success_renames(tmp_path):
     ):
         utils.download_file("http://example/x", str(out))
     assert out.read_bytes() == b"abc"
-    assert not os.path.exists(str(out) + ".part")
+    _assert_no_part_file(out)
 
 
 def test_download_file_gzip_encoded_content_length_is_compressed_size(tmp_path):
@@ -93,7 +97,7 @@ def test_download_file_gzip_encoded_content_length_is_compressed_size(tmp_path):
         server.server_close()
     assert len(gz) != len(body)
     assert out.read_bytes() == body
-    assert not os.path.exists(str(out) + ".part")
+    _assert_no_part_file(out)
 
 
 def test_download_file_refuses_truncated_identity_body(tmp_path):
@@ -104,7 +108,7 @@ def test_download_file_refuses_truncated_identity_body(tmp_path):
         with pytest.raises(RuntimeError, match="short download"):
             utils.download_file("http://example/x", str(out))
     assert not out.exists()
-    assert not os.path.exists(str(out) + ".part")
+    _assert_no_part_file(out)
 
 
 def _row(label):
