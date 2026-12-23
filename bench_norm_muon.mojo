@@ -39,7 +39,7 @@ def bench_gn[dt: DType, width: Int](ctx: DeviceContext, n: Int) raises:
         tm.start(ctx)
         for _ in range(REPS):
             gn_once[dt, BS, width](ctx, outb, data, n, grid_x)
-        tm.stop(ctx)
+        tm.stop(ctx, REPS)
     report("global_norm", String(dt), tm, h)
 
 
@@ -71,7 +71,7 @@ def bench_muon[dt: DType](ctx: DeviceContext, count: Int, n: Int) raises:
         tm.start(ctx)
         for _ in range(REPS):
             mu_once[dt, W, BLK](ctx, g, m, x, norms, count, n)
-        tm.stop(ctx)
+        tm.stop(ctx, REPS)
     # norms are fp32-atomic sums: order varies, so the hash covers x only.
     report("muon_momentum", String(dt), tm, h, det=0)
 
