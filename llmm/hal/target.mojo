@@ -2,7 +2,7 @@
 # hal.target: which backend a kernel body is being compiled for.
 #
 # `Device` is evaluated per compilation target, so one recipe instantiates as
-# `Nvidia` in PTX and `Apple` in AIR from the same source (probe (a)/(b3)).
+# `Nvidia` in PTX and `Apple` in AIR from the same source.
 # Host code that must choose between a CPU worker and a GPU launch keeps using
 # `is_cpu[target]` / `is_gpu[target]`; `HAS_CUBLAS` / `HAS_METAL` stay in
 # llmm/vendor.mojo and are for host library routing only.
@@ -35,7 +35,7 @@ struct Apple(HalTarget):
     comptime MAX_SMEM_BYTES = 32 * 1024
     comptime HAS_ASYNC_COPY = False
     comptime HAS_MBARRIER = False
-    comptime HAS_RELEASE_ACQUIRE = True  # Metal 4 deployment target (decision 3)
+    comptime HAS_RELEASE_ACQUIRE = True  # Metal 4 deployment target
 
 
 struct Cpu(HalTarget):

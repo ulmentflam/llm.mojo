@@ -5,9 +5,8 @@
 # NVIDIA, the documented synchronous fallback on Apple. The hal only adds
 # `commit` / `wait_all` so recipes never spell vendor calls, plus
 # `TransposeTile`. `load` ALWAYS passes `masked=True` when a bound is given,
-# because MMA recipes rely on zero tails (probe d: unmasked leaves the tail
-# stale). Callers pass tiles already `.vectorize[1, W]()`-ed, exactly as the
-# probes do; `thread_layout` distributes the vectors over the block.
+# because MMA recipes rely on zero tails (unmasked leaves the tail stale).
+# Callers pass tiles already `.vectorize[1, W]()`-ed; `thread_layout` distributes the vectors over the block.
 #
 # CPU: no SMEM. `load` / `store` are plain element copies, so a CPU recipe can
 # tile for cache through a stack buffer, or just read DRAM directly.
@@ -98,8 +97,8 @@ def cpu_copy_tile(
 
 
 struct TransposeTile[dtype: DType, TILE: Int = 32]:
-    """The 32x33 padded SMEM tile used for 32x32 block transposes (4 copies
-    today in matmul/lowp). `PAD` removes the bank conflict of a column read.
+    """The 32x33 padded SMEM tile used for 32x32 block transposes. `PAD`
+    removes the bank conflict of a column read.
 
     Usage inside a kernel (block of TILE x 8 threads, or any layout that
     covers the tile): `t = TransposeTile[dt].alloc()`, then

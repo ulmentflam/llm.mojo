@@ -2,16 +2,16 @@
 # hal.pipeline: producer/consumer stage ring over SMEM.
 #
 # NVIDIA: structured_kernels' ProducerConsumerPipeline over NvidiaMbarBackend
-#   (mbarrier.init/arrive/try_wait.parity; probe b: 256 iters x 4 stages exact).
+#   (mbarrier.init/arrive/try_wait.parity).
 # Metal 4 / portable: our SmemCounterBackend (int32 counters in SMEM, no
-#   mbarrier, no s_sleep). Probe b3: exact on GB10 with release/acquire; on
-#   apple-m4-metal4 it cross-compiles with release/acquire. NOT run on a Mac. AmdCounterBackend does not compile on
-#   NVIDIA (LLVM cannot select llvm.amdgcn.s.sleep), so it is not used.
+#   mbarrier, no s_sleep). Exact on GB10 with release/acquire; on
+#   apple-m4-metal4 it only cross-compiles (not run on Apple hardware).
+#   AmdCounterBackend does not compile on NVIDIA (LLVM cannot select llvm.amdgcn.s.sleep), so it is not used.
 # CPU: no pipeline. CPU recipes run producer and consumer steps inline.
 #
-# Phase convention (measured, probe b3 -D TRACE=1, pinned by
-# tests/test_hal_pipeline.mojo): ProducerConsumerPipeline hands the producer
-# phase = lap + 1 and the consumer phase = lap.
+# Phase convention (pinned by tests/test_hal_pipeline.mojo):
+# ProducerConsumerPipeline hands the producer phase = lap + 1 and the
+# consumer phase = lap.
 #
 # Metal has no forward-progress guarantee between simdgroups, and no async
 # copy to overlap, so recipes keep stages=1 + barrier() there by default

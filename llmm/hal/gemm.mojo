@@ -1,5 +1,5 @@
 # ===----------------------------------------------------------------------=== #
-# hal.gemm: the shared structured-kernel GEMM tile (C2).
+# hal.gemm: the shared structured-kernel GEMM tile.
 #
 # C[m, n] = sum_k op_a(A)[m, k] * op_b(B)[k, n]   (row-major, any m, n, k)
 #   A is stored [m, k], or [k, m] when `transpose_a`.
@@ -15,7 +15,7 @@
 #       (16-byte masked loads, one commit group per stage) overlapped with the
 #       warp MMAs, then the output tile staged through shared memory so the
 #       stores to C are 16 bytes wide (QK^T writes 96 MB per call; a
-#       2-element-store epilogue is 1.2-1.4x slower, measured by B1).
+#       2-element-store epilogue is 1.2-1.4x slower, measured).
 #   NVIDIA ragged shapes, Metal (no async copy: one stage + barrier), and
 #       STAGES == 1: element loads with zero fill; correct for every shape.
 #   CPU: one worker computes the block tile straight from the operands.
