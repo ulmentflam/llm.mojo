@@ -93,21 +93,16 @@ def test_generation_does_not_crash(seed: int) -> None:
 # [51, 615, 396, 735, 5451, 198, 198, 1899]. Only the first 7 are pinned
 # ("Tavistock Island\n\n"): at token 8 the coin lands close enough to a CDF
 # boundary that TF32-vs-fp32 GEMM differences pick a different token (Mojo
-# gives "For", HF "60"), after which the runs legitimately diverge. V10
-# confirmed the cause is TF32 GEMMs, not flash attention: a NO_TF32 build
-# matches HF 15/15 (second parametrization below), while a TF32 GEMM-attention
-# build still emits "For". The
-# earlier pin ("...Island\n<|endoftext|>After") was a sampler artifact: the
-# raw-expf sampler's n-1 fallback returned <|endoftext|> whenever it
-# underflowed, in the HF reference run and in llm.mojo alike. Pre-fix of the
-# stale-upper-triangle bug, llm.mojo's fp32 output started "ToughTough things".
+# gives "For", HF "60"), after which the runs legitimately diverge. The cause is
+# TF32 GEMMs, not flash attention: a NO_TF32 build matches HF 15/15 (second
+# parametrization below), while a TF32 GEMM-attention build still emits "For".
 _FP32_BIN = "build/infer_gpt2"
 _FP32_CHECKPOINT = "gpt2_124M.bin"
 _HF_REFERENCE_PREFIX = "Tavistock Island\n\n"
 
 
 # Built with -D LLMM_NO_TF32=1 (strict fp32 GEMMs; see the Makefile's
-# build-infer-notf32). V10 verified it matches HF GPT-2 for all 15 tokens
+# build-infer-notf32). It matches HF GPT-2 for all 15 tokens
 # [51,615,396,735,5451,198,198,1899,1528,2084,198,198,15496,612,0] (smallest
 # margin-to-error ratio ~94x), so the full text can be pinned.
 _NOTF32_BIN = "build/infer_gpt2_notf32"

@@ -1,9 +1,9 @@
 """Unit tests for llmm/hal/tile_io.mojo.
 
-TileIO.load (masked: the tail rows must be ZERO, the probe-d trap), commit /
+TileIO.load (masked: the tail rows must be ZERO), commit /
 wait_all, TileIO.store with a row bound, and TransposeTile (the 32x33 padded
 tile) on a 37x45 matrix. CPU form: cpu_copy_tile. Metal is compile-verified
-only (the layout.tile_io synchronous fallback has not run on a Mac).
+only (the layout.tile_io synchronous fallback has not been run on Apple hardware).
 """
 
 from layout import TileTensor

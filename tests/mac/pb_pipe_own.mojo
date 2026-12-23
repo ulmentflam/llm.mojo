@@ -1,4 +1,4 @@
-# Mac probe pb_pipe_own (from C0 probe b3): our OWN PipelineBackend (shared-memory atomic counters, no mbarrier, no
+# Mac probe pb_pipe_own: our OWN PipelineBackend (shared-memory atomic counters, no mbarrier, no
 # s_sleep) plugged into structured_kernels' ProducerConsumerPipeline, run on sm_121.
 # A hang (no probe= line before the script timeout) is reported as status=hang by
 # scripts/mac_probes.sh. This is the shape of the hal Metal pipeline backend. -D TRACE=1 prints the phase
@@ -16,7 +16,7 @@ from std.sys.info import _accelerator_arch, is_apple_gpu
 comptime NUM_STAGES = 2 if is_defined["TRACE"]() else 4
 comptime ITERS = 5 if is_defined["TRACE"]() else 256
 # Metal (pre-Metal-4 deployment) rejects release/acquire atomics: relaxed there, and the
-# hal Metal backend must pair it with a threadgroup fence (open item, see design doc).
+# hal Metal backend must pair it with a threadgroup fence (not yet done).
 # `-D ACQREL=1` forces release/acquire (Metal 4); without it Apple uses relaxed.
 comptime ACQREL = is_defined["ACQREL"]() or not is_apple_gpu()
 comptime ARRIVE_ORD = Ordering.release if ACQREL else Ordering.relaxed
