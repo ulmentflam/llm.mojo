@@ -280,7 +280,8 @@ help:
 	@echo "  eval             Build (bf16) + score CHECKPOINT on HellaSwag (default"
 	@echo "                   CHECKPOINT=log124M/model_19552.bin; override on the command line,"
 	@echo "                   e.g. make eval CHECKPOINT=log124M/model_5000.bin EVAL_B=32)"
-	@echo "  eval-cpu         Same as eval, but the fp32/CPU inference binary"
+	@echo "  eval-cpu         Same as eval, but the fp32 inference binary forced onto the CPU"
+	@echo "                   (LLMM_INFER_TARGET=cpu, even on a host with a GPU; slow)"
 	@echo "  benchmark-eval   Score + render the llm.mojo-vs-llm.c HellaSwag comparison"
 	@echo "                   chart into figures/ (make eval + Wilson CI + plot)"
 	@echo ""
@@ -794,7 +795,7 @@ eval: build-infer-bf16 $(EVAL_BIN)
 	./$(INFER_BIN_BF16) --eval $(CHECKPOINT) $(EVAL_BIN) $(EVAL_B) $(EVAL_T)
 
 eval-cpu: build-infer $(EVAL_BIN)
-	./$(INFER_BIN) --eval $(CHECKPOINT) $(EVAL_BIN) $(EVAL_B) $(EVAL_T)
+	LLMM_INFER_TARGET=cpu ./$(INFER_BIN) --eval $(CHECKPOINT) $(EVAL_BIN) $(EVAL_B) $(EVAL_T)
 
 # Runs `make eval`, computes a Wilson CI, and renders the llm.mojo-vs-llm.c
 # comparison chart into figures/ (see scripts/benchmark_eval.py's docstring).
