@@ -46,7 +46,7 @@ def _get_cublaslt_function[
 
 
 @fieldwise_init
-struct LayoutAttribute(TrivialRegisterPassable, Writable):
+struct LayoutAttribute(TrivialRegisterPassable):
     """Attributes of a cuBLASLt matrix layout (cublasLtMatrixLayoutAttribute_t).
     """
 
@@ -61,18 +61,6 @@ struct LayoutAttribute(TrivialRegisterPassable, Writable):
     comptime STRIDED_BATCH_OFFSET = Self(6)
     """Stride (in elements) to the next matrix of a strided batch (int64_t)."""
     comptime PLANE_OFFSET = Self(7)
-
-    def __eq__(self, other: Self) -> Bool:
-        return self._value == other._value
-
-    def __ne__(self, other: Self) -> Bool:
-        return self._value != other._value
-
-    def write_to(self, mut writer: Some[Writer]):
-        writer.write("LayoutAttribute(", self._value, ")")
-
-    def __int__(self) -> Int:
-        return Int(self._value)
 
 
 def cublasLtMatrixLayoutSetAttribute(
