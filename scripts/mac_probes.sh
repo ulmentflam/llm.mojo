@@ -46,7 +46,7 @@ PROBES=(
   "pa_mma_apple|tests/mac/pa_mma_apple.mojo|-I ."
   "pc_reduce|tests/mac/pc_reduce.mojo|"
   "pd_tileio|tests/mac/pd_tileio.mojo|"
-  "pd_tileio_masked|tests/mac/pd_tileio_masked.mojo|"
+  "pd_tileio_masked|tests/mac/pd_tileio.mojo|-D MASKED=1"
   "pb_pipe_own_relaxed|tests/mac/pb_pipe_own.mojo|@XFAIL"
   "pb_pipe_own_acqrel|tests/mac/pb_pipe_own.mojo|-D ACQREL=1 @METAL4"
 )

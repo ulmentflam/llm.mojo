@@ -16,7 +16,7 @@ from max.gpu.host import DeviceContext
 from std.memory import Pointer
 from std.testing import assert_true, TestSuite
 
-from _gpu_test_common import HAS_TEST_GPU, shared_gpu_ctx
+from _gpu_test_common import HAS_TEST_GPU, fill_eighths, shared_gpu_ctx
 
 
 comptime TM = 32
@@ -30,14 +30,6 @@ comptime VK = 24  # valid k
 @always_inline
 def _epi(row: Int, col: Int, v: Float32) -> Float32:
     return v * 2.0 + Float32(row * 100 + col)
-
-
-def _fill[dt: DType](p: Pointer[Scalar[dt], MutAnyOrigin], n: Int, salt: Int):
-    for i in range(n):
-        # small multiples of 1/8: exact in bf16 and tf32, sums exact in fp32
-        p[unsafe_offset=i] = Scalar[dt](
-            Float32(((i * 7 + salt * 3) % 17) - 8) * 0.125
-        )
 
 
 def mma_kernel[
@@ -113,8 +105,8 @@ def _run[dt: DType, bounded: Bool, tb: Bool, epi: Bool, gpu: Bool]() raises:
     var bp = as_mut_kernel(b)
     var gp = as_mut_kernel(got)
     var wp = as_mut_kernel(want)
-    _fill[dt](ap, TM * TK, 1)
-    _fill[dt](bp, TK * TN, 2)
+    fill_eighths[dt](ap, TM * TK, 1)
+    fill_eighths[dt](bp, TK * TN, 2)
     for i in range(TM * TN):
         got[
             unsafe_offset=i

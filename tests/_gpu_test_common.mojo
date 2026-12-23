@@ -23,8 +23,8 @@
 # the `persistent_device_buffer` global idiom in `llmm/memory.mojo`.
 
 from std.ffi import _get_global_or_null, external_call
-from max.gpu.host import DeviceContext
-from llmm.memory import heap_alloc
+from max.gpu.host import DeviceBuffer, DeviceContext
+from llmm.memory import heap_alloc, ImmutKernelPtr, MutKernelPtr
 from llmm.vendor import has_apple_gpu_accelerator, has_nvidia_gpu_accelerator
 
 # True when this build targets an accelerator the GPU tests can run on. GPU tests
@@ -48,3 +48,25 @@ def shared_gpu_ctx() raises -> DeviceContext[]:
         StringSpan(name), hp.unsafe_bitcast[NoneType]()
     )
     return hp[]
+
+
+def mut_kernel_ptr[dt: DType](b: DeviceBuffer[dt]) -> MutKernelPtr[dt]:
+    """The buffer as the any-origin pointer type the hal/attention launchers take.
+    """
+    return rebind[MutKernelPtr[dt]](b.unsafe_ptr().as_unsafe_any_origin())
+
+
+def imm_kernel_ptr[dt: DType](b: DeviceBuffer[dt]) -> ImmutKernelPtr[dt]:
+    return rebind[ImmutKernelPtr[dt]](b.unsafe_ptr().as_unsafe_any_origin())
+
+
+def fill_eighths[
+    dt: DType
+](p: Pointer[Scalar[dt], MutAnyOrigin], n: Int, salt: Int):
+    """Small multiples of 1/8 in [-1, 1]: exact in bf16 and TF32, and their
+    products and partial sums are exact in fp32, so a GEMM/MMA result can be
+    compared to a reference up to summation order only."""
+    for i in range(n):
+        p[unsafe_offset=i] = Scalar[dt](
+            Float32(((i * 7 + salt * 3) % 17) - 8) * 0.125
+        )

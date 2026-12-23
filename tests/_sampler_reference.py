@@ -6,10 +6,10 @@ sample_softmax_llmc_original keeps the unmodified llm.c algorithm for comparison
 
 Numerics caveat: the algorithm is identical in Mojo and Python, but the float32
 exp primitive is not. Mojo's CPU float32 exp differs from numpy's expf by -1 to
-+4 ulp (22% bit-equal on normal-range inputs) and flushes to 0
-below about -87.3, where numpy returns denormals down to about -103.9. So Mojo
-and Python may differ only when a coin lands within ~2e-7 (relative) of a cdf
-boundary, or at coin == 0 with logits[0] - max in (-103.9, -87.3).
++4 ulp (22% bit-equal on normal-range inputs) and flushes to 0 below about
+-87.3, where numpy returns denormals down to about -103.9. So Mojo and Python
+may differ only when a coin lands within ~2e-7 (relative) of a cdf boundary, or
+at coin == 0 with logits[0] - max in (-103.9, -87.3).
 """
 
 from __future__ import annotations

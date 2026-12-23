@@ -45,27 +45,24 @@ def _alloc(n: Int) -> MutMemPtr[DT]:
     return q
 
 
+# tanh-approximation GELU: 0.5 x (1 + tanh(K (x + A x^3))), K = sqrt(2/pi)
+comptime GELU_K = 0.7978845608028654
+comptime GELU_A = 0.044715
+
+
 def _gelu(x: Float64) -> Float64:
-    var k = 0.7978845608028654
-    return 0.5 * x * (1.0 + tanh(k * (x + 0.044715 * x * x * x)))
+    return 0.5 * x * (1.0 + tanh(GELU_K * (x + GELU_A * x * x * x)))
 
 
 def _gelu_grad(x: Float64) -> Float64:
-    var k = 0.7978845608028654
-    var t = tanh(k * (x + 0.044715 * x * x * x))
-    return 0.5 * (1.0 + t) + 0.5 * x * (1.0 - t * t) * k * (
-        1.0 + 3.0 * 0.044715 * x * x
+    var t = tanh(GELU_K * (x + GELU_A * x * x * x))
+    return 0.5 * (1.0 + t) + 0.5 * x * (1.0 - t * t) * GELU_K * (
+        1.0 + 3.0 * GELU_A * x * x
     )
 
 
 def _close(got: Float32, want: Float64) -> Bool:
-    var d = Float64(got) - want
-    if d < 0:
-        d = -d
-    var m = want
-    if m < 0:
-        m = -m
-    return d <= 2e-5 * (1.0 + m)
+    return abs(Float64(got) - want) <= 2e-5 * (1.0 + abs(want))
 
 
 def _run_fwd[use_gelu: Bool, has_bias: Bool]() raises:
