@@ -11,16 +11,12 @@ from layout import TileTensor
 from layout.layout import row_major
 from llmm.hal.gemm import gemm, gemm_tile
 from llmm.memory import heap_alloc, as_mut_kernel
-from llmm.vendor import has_nvidia_gpu_accelerator, has_apple_gpu_accelerator
+from llmm.vendor import has_nvidia_gpu_accelerator
 from std.math import nan
 from std.memory import bitcast
 from std.testing import assert_true, TestSuite
 
-from _gpu_test_common import shared_gpu_ctx
-
-
-def has_gpu() -> Bool:
-    return has_nvidia_gpu_accelerator() or has_apple_gpu_accelerator()
+from _gpu_test_common import HAS_TEST_GPU, shared_gpu_ctx
 
 
 def _fill[dt: DType](p: Pointer[Scalar[dt], MutAnyOrigin], n: Int, salt: Int):
@@ -298,22 +294,22 @@ def test_cpu_fp32_transpose_b_ragged() raises:
 
 
 def test_gpu_bf16_aligned() raises:
-    comptime if has_gpu():
+    comptime if HAS_TEST_GPU:
         _run[DType.bfloat16, False, True](128, 128, 128)
 
 
 def test_gpu_bf16_ragged() raises:
-    comptime if has_gpu():
+    comptime if HAS_TEST_GPU:
         _run[DType.bfloat16, False, True](77, 100, 50)
 
 
 def test_gpu_bf16_transpose_b_ragged() raises:
-    comptime if has_gpu():
+    comptime if HAS_TEST_GPU:
         _run[DType.bfloat16, True, True](130, 70, 90)  # k % 32 != 0: B K-mask
 
 
 def test_gpu_fp32_tf32_ragged() raises:
-    comptime if has_gpu():
+    comptime if HAS_TEST_GPU:
         _run[DType.float32, False, True](77, 100, 50)
 
 
@@ -322,13 +318,13 @@ def test_gpu_fp32_tf32_rounds_to_nearest() raises:
     round-to-nearest reference by ~1e-3. On Apple the MMA is full fp32, so the
     same inputs are checked against the exact fp32 reference (tight
     tolerance)."""
-    comptime if has_gpu():
+    comptime if HAS_TEST_GPU:
         _run[DType.float32, False, True, True](64, 64, 64)
         _run[DType.float32, True, True, True](37, 50, 67)
 
 
 def test_gpu_fp32_tf32_transpose_b() raises:
-    comptime if has_gpu():
+    comptime if HAS_TEST_GPU:
         _run[DType.float32, True, True](64, 64, 64)
 
 
@@ -341,14 +337,14 @@ def test_gpu_bf16_transpose_a_ragged_k() raises:
     # TN (dK/dV): m is a tile multiple, so the cp.async fast path runs with a
     # ragged K; its row mask min(BK, k - k0) is the only thing keeping the last
     # K tile (rows past the end of A, NaN guard) out of the sum.
-    comptime if has_gpu():
+    comptime if HAS_TEST_GPU:
         _run[DType.bfloat16, False, True, False, True](128, 64, 100)
         _run[DType.float32, False, True, False, True](128, 64, 100)
 
 
 def test_gpu_transpose_a_ragged_m() raises:
     # ragged m and k: the slow (element-load) path
-    comptime if has_gpu():
+    comptime if HAS_TEST_GPU:
         _run[DType.bfloat16, False, True, False, True](77, 100, 50)
         _run[DType.float32, False, True, False, True](37, 64, 37)
         _run[DType.bfloat16, True, True, False, True](70, 65, 90)
@@ -356,7 +352,7 @@ def test_gpu_transpose_a_ragged_m() raises:
 
 def test_gpu_multistage_ring() raises:
     # STAGES >= 2: the cp.async ring (NVIDIA full tiles) and its tails
-    comptime if has_gpu():
+    comptime if HAS_TEST_GPU:
         _run[DType.bfloat16, False, True, False, False, 64, 64, 32, 2, 2, 2](
             128, 128, 100
         )
@@ -378,7 +374,7 @@ def test_gpu_tuned_attention_configs() raises:
     # The two per-shape configs _attn_gemm_batched_hal_tuned selects, at ragged
     # and aligned sizes: NT 128x64 (4x2 warps, 3 stages) and NN/TN 64x64
     # (2x2 warps, 2 stages, BK 2x).
-    comptime if has_gpu():
+    comptime if HAS_TEST_GPU:
         _run[DType.bfloat16, True, True, False, False, 128, 64, 32, 4, 2, 3](
             130, 70, 100
         )

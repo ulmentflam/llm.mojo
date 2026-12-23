@@ -21,18 +21,14 @@ from llmm.hal.reduce import (
     fast_exp,
 )
 from llmm.memory import heap_alloc, as_mut_kernel
-from llmm.vendor import has_nvidia_gpu_accelerator, has_apple_gpu_accelerator
+from llmm.vendor import has_nvidia_gpu_accelerator
 from max.gpu import block_idx, thread_idx
 from max.gpu.host import DeviceContext
 from std.math import exp
 from std.memory import Pointer
 from std.testing import assert_true, TestSuite
 
-from _gpu_test_common import shared_gpu_ctx
-
-
-def has_gpu() -> Bool:
-    return has_nvidia_gpu_accelerator() or has_apple_gpu_accelerator()
+from _gpu_test_common import HAS_TEST_GPU, shared_gpu_ctx
 
 
 comptime ROWS = 64
@@ -162,17 +158,17 @@ def _gpu_stats[which: Int, grid: Int, block: Int](tol: Float64) raises:
 
 
 def test_gpu_block_reducer() raises:
-    comptime if has_gpu():
+    comptime if HAS_TEST_GPU:
         _gpu_stats[0, ROWS, 128](2e-6)
 
 
 def test_gpu_warp_reducer() raises:
-    comptime if has_gpu():
+    comptime if HAS_TEST_GPU:
         _gpu_stats[1, ROWS // 4, 128](2e-6)
 
 
 def test_gpu_lane_group_reducer() raises:
-    comptime if has_gpu():
+    comptime if HAS_TEST_GPU:
         _gpu_stats[2, ROWS // 32, 128](2e-6)
 
 
@@ -273,7 +269,7 @@ def _gpu_fast_exp[w: Int]() raises -> Tuple[Float64, Int]:
 def test_gpu_fast_exp_accuracy() raises:
     """fast_exp on the device: the `ex2.approx` path on NVIDIA, the exact exp
     elsewhere. The host test above cannot tell the two apart."""
-    comptime if has_gpu():
+    comptime if HAS_TEST_GPU:
         var r1 = _gpu_fast_exp[1]()
         var r4 = _gpu_fast_exp[4]()
         assert_true(r1[0] < 5e-6, String("w=1 worst rel err ", r1[0]))
@@ -390,17 +386,17 @@ def _partials_gpu[op: Int]() raises:
 
 
 def test_gpu_partials_sum() raises:
-    comptime if has_gpu():
+    comptime if HAS_TEST_GPU:
         _partials_gpu[OP_SUM]()
 
 
 def test_gpu_partials_max() raises:
-    comptime if has_gpu():
+    comptime if HAS_TEST_GPU:
         _partials_gpu[OP_MAX]()
 
 
 def test_gpu_atomic_add_per_block() raises:
-    comptime if has_gpu():
+    comptime if HAS_TEST_GPU:
         var n = NB * 64
         var ctx = shared_gpu_ctx()
         var s_d = ctx.enqueue_create_buffer[DType.float32](n)
