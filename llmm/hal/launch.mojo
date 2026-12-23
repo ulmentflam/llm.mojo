@@ -6,6 +6,8 @@
 # *function* parameter, and `is_cpu[target]` / `is_gpu[target]` already is the
 # host dispatch. `llmm/vendor.mojo` stays the host-routing module (HAS_CUBLAS,
 # HAS_METAL, USE_TF32, ctx targets) and is not re-exported here.
+# There is no kernel-compile cache either: MAX already caches
+# `compile_function`, and attention's KVCache keeps its own address caching.
 # ===----------------------------------------------------------------------=== #
 
 from max.gpu.host import DeviceAttribute, DeviceContext

@@ -112,7 +112,8 @@ def test_matches_original_llmc_in_normal_range(seed: int) -> None:
     old = [sample_softmax_llmc_original(logits, float(c)) for c in coins]
     new = [sample_softmax_c(logits, float(c)) for c in coins]
     # Every mismatch must sit at a cdf boundary: the float64 scaled coin is
-    # within 1e-6 (relative) of the boundary cdf at the unstabilised or stabilised pick.
+    # within 1e-6 (relative) of the boundary cdf at the unstabilised or
+    # stabilised pick.
     x = logits.astype(np.float32)
     cdf = np.cumsum(np.exp(x - x.max()).astype(np.float64))
     mismatches = 0

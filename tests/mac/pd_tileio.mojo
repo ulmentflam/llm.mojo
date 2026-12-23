@@ -1,4 +1,4 @@
-# Mac probe pd_tileio : layout.tile_io.copy_dram_to_sram_async (cp.async on NVIDIA, documented sync
+# Mac probe pd_tileio: layout.tile_io.copy_dram_to_sram_async (cp.async on NVIDIA, documented sync
 # fallback on Apple) with masked tail rows, then copy_sram_to_dram back. 64x64 bf16 tile,
 # 128 threads, last tile has only VALID rows. Checks the tail is zero-filled.
 from layout import TileTensor

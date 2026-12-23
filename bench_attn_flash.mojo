@@ -10,8 +10,9 @@ Each round times ITERS launches per arm between synchronize()s. The paired ratio
 is arm_k / arm_0 per round (median, min, max over ROUNDS); an arm is
 "not slower" iff median(arm_k/arm_0) <= 1 + |median(arm_1/arm_0) - 1|.
 
-  mojo build -I . bench_attn_flash.mojo -o bench_attn_flash && ./bench_attn_flash
-  # check nvidia-smi for a heavy tenant first
+Build and run (NVIDIA only; check nvidia-smi for a heavy tenant first):
+  pixi run mojo build -I . -Xlinker -lm -o build/bench_attn_flash \
+      bench_attn_flash.mojo && build/bench_attn_flash
 """
 
 from std.math import sqrt

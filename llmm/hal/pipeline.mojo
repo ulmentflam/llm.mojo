@@ -4,12 +4,14 @@
 # NVIDIA: structured_kernels' ProducerConsumerPipeline over NvidiaMbarBackend
 #   (mbarrier.init/arrive/try_wait.parity).
 # Metal 4 / portable: our SmemCounterBackend (int32 counters in SMEM, no
-#   mbarrier, no s_sleep). Exact on GB10 with release/acquire; on
-#   apple-m4-metal4 it only cross-compiles (not run on Apple hardware).
-#   AmdCounterBackend does not compile on NVIDIA (LLVM cannot select llvm.amdgcn.s.sleep), so it is not used.
+#   mbarrier, no s_sleep). Exact on GB10 and on an M4 Max (Metal 4) with
+#   release/acquire; relaxed ordering is wrong on Apple (pb_pipe_own_relaxed
+#   is an expected failure). AmdCounterBackend does not compile on NVIDIA
+#   (LLVM cannot select llvm.amdgcn.s.sleep), so it is not used.
 # CPU: no pipeline. CPU recipes run producer and consumer steps inline.
 #
-# Phase convention (pinned by tests/test_hal_pipeline.mojo):
+# Phase convention (shown by tests/mac/pb_pipe_own.mojo -D TRACE=1, pinned by
+# tests/test_hal_pipeline.mojo):
 # ProducerConsumerPipeline hands the producer phase = lap + 1 and the
 # consumer phase = lap.
 #

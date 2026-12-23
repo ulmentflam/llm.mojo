@@ -5,13 +5,13 @@
 # "row group": a GPU block (BlockReducer), a warp (WarpReducer), a lane group
 # (LaneGroupReducer) or a CPU worker (CpuReducer, lanes() == 1). A recipe
 # written against `R: Reducer` runs on a GPU block and on a CPU worker
-# unchanged (max err 9.5e-7 on both against fp64).
+# unchanged (tests/mac/pc_reduce.mojo: max err 9.5e-7 on both against fp64).
 #
 # Every block/warp call synchronises its group: all lanes must call the same
 # number of times (no early return before it).
 #
-# fp32 atomics change bits from run to run: `PartialsReduce` is deterministic,
-# `atomic_add_per_block` is not.
+# fp32 atomics change bits from run to run: `PartialsReduce` is deterministic
+# (global_norm), `atomic_add_per_block` is not (Muon's momentum norm).
 # ===----------------------------------------------------------------------=== #
 
 from max.gpu import block_idx, thread_idx
@@ -33,8 +33,9 @@ comptime OP_MAX = 1
 @always_inline
 def fast_exp[w: Int](x: SIMD[DType.float32, w]) -> SIMD[DType.float32, w]:
     """exp(x). On an NVIDIA device build: hardware `ex2.approx.ftz.f32` (what
-    std `exp` lowers to for f32 on NVIDIA; the non-ftz form costs a denormal fix-up of 3 SASS
-    instructions per exp, results differ only for exp(x) < 2^-126). Anywhere
+    std `exp` lowers to for f32 on NVIDIA; the non-ftz form costs a denormal
+    fix-up of 3 SASS instructions per exp, results differ only for
+    exp(x) < 2^-126). Anywhere
     else (Metal, CPU, host): the accurate `exp`. Same numerics as
     fused_classifier's HAS_CUBLAS split, chosen by compilation target."""
     comptime if is_nvidia_gpu():
@@ -185,6 +186,10 @@ struct OnlineSoftmax[w: Int = 1](TrivialRegisterPassable):
 
     `reduce` returns the (m, s) of the whole group broadcast to every lane, the
     same quantity as softmax_phase_1_and_2_gpu. s = sum(exp(x - m)).
+
+    Used by softmax and fused_classifier; attention's flash kernels keep their
+    own OnlineSoftmaxState (llmm/attention.mojo), and fused_classifier's host
+    `_chunk_merge` does the same (m, s) merge across vocab chunks.
     """
 
     var m: SIMD[DType.float32, Self.w]

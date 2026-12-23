@@ -523,7 +523,7 @@ def test_metal_fn_ta_false_f32() raises:
 
 
 def _gpu_body_hal_k_tails[on: Bool]() raises:
-    # ragged K (not a multiple of any BK): bf16 transpose_b (K2), plain, and
+    # ragged K (not a multiple of any BK): bf16 transpose_b, plain, and
     # transpose_a with m a tile multiple (the cp.async TN fast path with a K tail)
     var c = shared_gpu_ctx()
     comptime for st in range(1, 4):

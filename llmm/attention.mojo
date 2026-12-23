@@ -1282,7 +1282,9 @@ comptime USE_GEMM_ATTENTION = HAS_CUBLAS or HAS_METAL
 #                        -D LLMM_HAL_ATTN_GEMM=1.
 #   Metal (HAS_METAL)    the existing scalar headout4 / headout4_transA kernels and
 #                        per-head linalg.matmul -- the default (hal.gemm is slower
-#                        on Metal, see docs/ai); opt in with -D LLMM_HAL_ATTN_GEMM=1.
+#                        on Metal, see
+#                        docs/ai/structured_kernels_attention_gemm.md); opt in
+#                        with -D LLMM_HAL_ATTN_GEMM=1.
 #   portable GPU         not reachable: USE_GEMM_ATTENTION is false there, so the
 #                        flash/naive kernels run and no batched GEMM is issued.
 #   (fp32 under -D LLMM_NO_TF32 on NVIDIA stays on cuBLAS even with the opt-in.)
@@ -1433,8 +1435,8 @@ def _attention_softmax_causal_gpu[
 #       -D LLMM_GEMM_ATTENTION=1 restores the GEMM path (A/B baseline).
 #   other NVIDIA (sm_120, ...)             OFF until measured; opt in with
 #       -D LLMM_HAL_FLASH_FWD=1 and -D LLMM_HAL_FLASH_BWD=1.
-#   Metal                                  OFF: slower than the legacy kernels on
-#       Metal; same opt-in flags.
+#   Metal                                  OFF: slower than the legacy kernels
+#       on M4 Max (bwd 1.8-4.5x, fp32 train step 2.09x); same opt-in flags.
 # The forward alone is NOT a win on GB10 (it stores no P, so the GEMM backward
 # recomputes QK^T): enable the two flags together.
 # The flash kernels read the Mma register accumulator (acc.g), which only the

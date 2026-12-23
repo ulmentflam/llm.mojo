@@ -2,8 +2,8 @@
 
 TileIO.load (masked: the tail rows must be ZERO), commit /
 wait_all, TileIO.store with a row bound, and TransposeTile (the 32x33 padded
-tile) on a 37x45 matrix. CPU form: cpu_copy_tile. Metal is compile-verified
-only (the layout.tile_io synchronous fallback has not been run on Apple hardware).
+tile) on a 37x45 matrix. CPU form: cpu_copy_tile. On Metal this exercises the
+layout.tile_io synchronous fallback.
 """
 
 from layout import TileTensor

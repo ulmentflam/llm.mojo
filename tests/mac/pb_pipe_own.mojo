@@ -1,5 +1,5 @@
 # Mac probe pb_pipe_own: our OWN PipelineBackend (shared-memory atomic counters, no mbarrier, no
-# s_sleep) plugged into structured_kernels' ProducerConsumerPipeline, run on sm_121.
+# s_sleep) plugged into structured_kernels' ProducerConsumerPipeline, runs on sm_121 and Apple GPUs.
 # A hang (no probe= line before the script timeout) is reported as status=hang by
 # scripts/mac_probes.sh. This is the shape of the hal Metal pipeline backend. -D TRACE=1 prints the phase
 # values the pipeline hands the backend.

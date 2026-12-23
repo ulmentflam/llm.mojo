@@ -134,8 +134,9 @@ def test_large_vocab_like() raises:
 
 
 def test_very_negative_logits_do_not_hit_fallback() raises:
-    # All logits far below -87.3 (float32 exp underflow): without max subtraction the
-    # sum is zero and every coin returns n - 1. The peak at index 3 must win.
+    # All logits far below -87.3 (float32 exp underflow): without max
+    # subtraction the sum is zero and every coin returns n - 1. The peak at
+    # index 3 must win.
     var n = 50257
     var logits = _alloc_logits(n)
     for i in range(n):

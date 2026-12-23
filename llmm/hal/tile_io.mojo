@@ -5,8 +5,10 @@
 # NVIDIA, the documented synchronous fallback on Apple. The hal only adds
 # `commit` / `wait_all` so recipes never spell vendor calls, plus
 # `TransposeTile`. `load` ALWAYS passes `masked=True` when a bound is given,
-# because MMA recipes rely on zero tails (unmasked leaves the tail stale).
-# Callers pass tiles already `.vectorize[1, W]()`-ed; `thread_layout` distributes the vectors over the block.
+# because MMA recipes rely on zero tails (unmasked leaves the tail stale;
+# tests/mac/pd_tileio_masked.mojo shows it). Callers pass tiles already
+# `.vectorize[1, W]()`-ed, as tests/mac/pd_tileio.mojo does;
+# `thread_layout` distributes the vectors over the block.
 #
 # CPU: no SMEM. `load` / `store` are plain element copies, so a CPU recipe can
 # tile for cache through a stack buffer, or just read DRAM directly.

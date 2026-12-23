@@ -302,8 +302,9 @@ def _want_cpu() -> Bool:
 
 def _check_infer_target():
     """Refuses a LLMM_INFER_TARGET other than unset, `gpu` or `cpu` (a typo
-    such as `CPU` or `host` used to fall through to the GPU silently), and
-    `gpu` in a build without an accelerator (which runs on the CPU)."""
+    such as `CPU` or `host` would otherwise fall through to the GPU
+    silently), and `gpu` in a build without an accelerator (which runs on the
+    CPU)."""
     var t = getenv("LLMM_INFER_TARGET")
     if t != "" and t != "gpu" and t != "cpu":
         print(

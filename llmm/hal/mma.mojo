@@ -9,11 +9,12 @@
 #       could replace them behind the same signatures.
 #   Apple (Metal 4): simdgroup_matrix 8x8x8 (`_mma_apple_8x8`), four per 16x16
 #       tile step. NOT the 16x16x16 MmaOpApple: that needs GPUFamily10 (M5+)
-#       and fails pipeline creation on M4 (family 9). Fragments are element reads with the simdgroup_matrix lane map
-#       (see `_apple_rc`).
+#       and fails pipeline creation on M4 (family 9). Fragments are element
+#       reads with the simdgroup_matrix lane map (see `_apple_rc`);
+#       tests/mac/pa_mma_apple.mojo checks that map on the device.
 #       The accumulator keeps the SIMD[out, 8] per 16x16 tile shape: lanes
 #       [2s, 2s+1] are the 8x8 sub-tile s = (s // 2, s % 2) (row block, col block).
-#       Only compile-verified for apple-m4-metal4.
+#       Verified on an M4 Max (tests/mac/pa_mma_apple.mojo, zero error).
 #   CPU: one worker owns the whole tile; scalar fp32-accumulating loops.
 #
 # `Acc` is opaque. Epilogues go through `store_apply`, which is portable. The

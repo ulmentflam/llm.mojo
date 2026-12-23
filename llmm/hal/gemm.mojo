@@ -15,7 +15,7 @@
 #       (16-byte masked loads, one commit group per stage) overlapped with the
 #       warp MMAs, then the output tile staged through shared memory so the
 #       stores to C are 16 bytes wide (QK^T writes 96 MB per call; a
-#       2-element-store epilogue is 1.2-1.4x slower, measured).
+#       2-element-store epilogue is 1.2-1.4x slower, measured on GB10).
 #   NVIDIA ragged shapes, Metal (no async copy: one stage + barrier), and
 #       STAGES == 1: element loads with zero fill; correct for every shape.
 #   CPU: one worker computes the block tile straight from the operands.

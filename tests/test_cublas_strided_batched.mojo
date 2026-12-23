@@ -3,7 +3,8 @@
 # 26.8 stopped exporting and llmm/cublas_ext.mojo re-binds by hand:
 #   * cublasGemmStridedBatchedEx_64 (Int64 args)  -- legacy attention path
 #   * cublasLtMatrixLayoutSetAttribute BATCH_COUNT / STRIDED_BATCH_OFFSET
-#     via matmul._matmul_cublaslt(batch_count > 1) -- binding check only (no attention path uses it)
+#     via matmul._matmul_cublaslt(batch_count > 1) -- binding check only (no
+#     attention path uses it)
 # Row-major C[b] = A[b] . B[b] for 3 batches with non-trivial per-batch
 # strides (padding between batches), against a float64 host reference. A wrong
 # enum value, argument order or width gives wrong numbers or a cuBLAS error.

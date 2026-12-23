@@ -89,7 +89,9 @@ def test_generation_does_not_crash(seed: int) -> None:
 #
 # Reference: Hugging Face `gpt2` (transformers, CPU fp32), sampled with the
 # same xorshift* RNG (seed 1337) and the max-subtracted sample_softmax of
-# max_gpt2_common.py, starting from <|endoftext|>. Its first 8 tokens are
+# max_gpt2_common.py, starting from <|endoftext|>. (A reference run with an
+# unstabilised sampler can agree for the wrong reason: both sides underflow and
+# return n-1 = <|endoftext|>.) Its first 8 tokens are
 # [51, 615, 396, 735, 5451, 198, 198, 1899]. Only the first 7 are pinned
 # ("Tavistock Island\n\n"): at token 8 the coin lands close enough to a CDF
 # boundary that TF32-vs-fp32 GEMM differences pick a different token (Mojo

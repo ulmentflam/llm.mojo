@@ -1,4 +1,4 @@
-# Mac probe pc_reduce : one rowwise recipe (row mean + rstd, LayerNorm statistics), written once
+# Mac probe pc_reduce: one rowwise recipe (row mean + rstd, LayerNorm statistics), written once
 # against a Reducer trait, instantiated with a GPU backend (block.sum over BLOCK threads)
 # and a CPU backend (one worker = the whole row, cross-lane reduce is the SIMD reduce).
 from max.gpu.host import DeviceContext

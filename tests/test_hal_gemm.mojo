@@ -318,9 +318,10 @@ def test_gpu_fp32_tf32_ragged() raises:
 
 
 def test_gpu_fp32_tf32_rounds_to_nearest() raises:
-    """Inputs that are NOT exact in TF32: truncating the low 13 bits misses the round-to-nearest reference by ~1e-3. On
-    Apple the MMA is full fp32, so the same inputs are checked against the exact
-    fp32 reference (tight tolerance)."""
+    """Inputs that are NOT exact in TF32: truncating the low 13 bits misses the
+    round-to-nearest reference by ~1e-3. On Apple the MMA is full fp32, so the
+    same inputs are checked against the exact fp32 reference (tight
+    tolerance)."""
     comptime if has_gpu():
         _run[DType.float32, False, True, True](64, 64, 64)
         _run[DType.float32, True, True, True](37, 50, 67)
