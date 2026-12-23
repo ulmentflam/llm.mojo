@@ -1281,9 +1281,8 @@ comptime USE_GEMM_ATTENTION = HAS_CUBLAS or HAS_METAL
 #                        cannot be measured from here; opt in with
 #                        -D LLMM_HAL_ATTN_GEMM=1.
 #   Metal (HAS_METAL)    the existing scalar headout4 / headout4_transA kernels and
-#                        per-head linalg.matmul -- the default until a Mac run
-#                        verifies hal.gemm (it is compile-verified only); opt in
-#                        with -D LLMM_HAL_ATTN_GEMM=1.
+#                        per-head linalg.matmul -- the default (hal.gemm is slower
+#                        on Metal, see docs/ai); opt in with -D LLMM_HAL_ATTN_GEMM=1.
 #   portable GPU         not reachable: USE_GEMM_ATTENTION is false there, so the
 #                        flash/naive kernels run and no batched GEMM is issued.
 #   (fp32 under -D LLMM_NO_TF32 on NVIDIA stays on cuBLAS even with the opt-in.)
@@ -1434,8 +1433,8 @@ def _attention_softmax_causal_gpu[
 #       -D LLMM_GEMM_ATTENTION=1 restores the GEMM path (A/B baseline).
 #   other NVIDIA (sm_120, ...)             OFF until measured; opt in with
 #       -D LLMM_HAL_FLASH_FWD=1 and -D LLMM_HAL_FLASH_BWD=1.
-#   Metal                                  OFF until a Mac run verifies it (same
-#       opt-in flags).
+#   Metal                                  OFF: slower than the legacy kernels on
+#       Metal; same opt-in flags.
 # The forward alone is NOT a win on GB10 (it stores no P, so the GEMM backward
 # recomputes QK^T): enable the two flags together.
 # The flash kernels read the Mma register accumulator (acc.g), which only the
@@ -1512,7 +1511,7 @@ def hal_flash_skips_att_probs[
 
 
 # ===----------------------------------------------------------------------=== #
-# hal flash attention (C1): one source for NVIDIA and Metal.
+# hal flash attention: one source for NVIDIA and Metal.
 #
 # Forward: block = BR query rows, BR/16 warps, each warp owns 16 query rows for
 # the whole kernel (FlashAttention-2 shape). Per BC-wide KV tile, S = Q.K^T and
@@ -2452,8 +2451,8 @@ def attention_fwd_gemm[
         scores_buf_ptr[].unsafe_ptr()
     )
     var att_base = rebind[MutKernelPtr[dtype]](att_buf_ptr[].unsafe_ptr())
-    # ⑳-storage: if a per-layer att_probs buffer is provided, write the softmax
-    # probs into this layer's slice so the backward can read them (no recompute).
+    # If a per-layer att_probs buffer is provided, store the softmax probs in
+    # this layer's slice so the backward reads them instead of recomputing.
     if cache and cache.value()[].att_probs_addr != 0:
         var c = cache.value()
         var ap = Pointer[Scalar[dtype], MutUntrackedOrigin](
@@ -4771,8 +4770,8 @@ def _attn_gemm_batched_metal[
     # attention_bwd_gemm's final synchronize). Dropping the per-call brackets
     # removed ~11 full-GPU drains per backward layer.
     #
-    # linalg.matmul has no transpose_a. This function used to ignore the flag and
-    # silently return the NON-transposed product; it now refuses (pinned by
+    # linalg.matmul has no transpose_a. This function refuses the flag rather than
+    # silently returning the NON-transposed product (pinned by
     # tests/test_attention_gemm.mojo).
     if transpose_a:
         raise Error(
@@ -4932,7 +4931,7 @@ def _attn_gemm_batched_hal[
     transpose_a: Bool = False,
 ) raises:
     # Default tile config (128x64 block, 64x32 warp tiles, BK 32 bf16 / 16
-    # fp32, `stages` deep): B1's winner for QK^T on GB10. Per-shape configs for
+    # fp32, `stages` deep): fastest QK^T config on GB10. Per-shape configs for
     # the NVIDIA bench are picked with `_attn_gemm_batched_hal_cfg`.
     comptime BK = 32 if dt != DType.float32 else 16
     _attn_gemm_batched_hal_cfg[dt, 128, 64, BK, 4, 2, stages](

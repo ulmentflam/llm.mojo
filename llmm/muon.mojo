@@ -258,8 +258,8 @@ def muon_momentum_gpu[
         var xf = xb.cast[DType.float32]()
         acc = (xf * xf).reduce_add()
     # One block reduction, then one atomic add per block. fp32 atomics change
-    # the add order from run to run: Muon's norm is NOT bit-deterministic (as
-    # before this port; the choice is explicit at the call site).
+    # the add order from run to run: Muon's norm is NOT bit-deterministic (the
+    # choice is explicit at the call site).
     atomic_add_per_block[BlockReducer[BLOCK]](norms_ptr.unsafe_offset(mat), acc)
 
 

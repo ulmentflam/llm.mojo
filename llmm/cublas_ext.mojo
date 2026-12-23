@@ -9,8 +9,8 @@ exported, so call sites only change their import line. Symbols are resolved
 through the same `_Global` library handles (`CUDA_CUBLAS_LIBRARY`,
 `CUDA_CUBLASLT_LIBRARY`) MAX's own bindings use, so the same .so is shared.
 
-Candidate for removal in the structured-kernels swarm (once the batched
-attention GEMMs and the strided-batch Lt layouts no longer go through cuBLAS).
+Removable once the batched attention GEMMs and the strided-batch Lt layouts
+no longer go through cuBLAS.
 """
 
 from std.ffi import _get_dylib_function as _ffi_get_dylib_function

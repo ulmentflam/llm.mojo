@@ -182,8 +182,7 @@ def global_norm_aggregate_gpu[
 ](out_ptr: MutKernelPtr[DType.float32], grid_size_arg: Int64) -> None:
     # Deterministic second launch: hal's PartialsReduce finalize with one
     # column folds the per-block partials in out[0:grid_size) (fixed per-thread
-    # strides, then one block reduction) into out[0]. Same arithmetic as the
-    # hand-written aggregate it replaced; grid = 1.
+    # strides, then one block reduction) into out[0]. grid = 1.
     PartialsReduce[DType.float32].finalize_kernel[BLOCK_SIZE](
         out_ptr, out_ptr, grid_size_arg, 1
     )
