@@ -102,11 +102,13 @@ util) and other agents' jobs for the whole window, so the CIs are wide:
 
 | case | old us | new us | new/old median [95 % CI] | A/A median [CI] |
 |---|---|---|---|---|
-| softmax_fwd bf16 | 1656.3 | 1663.4 | 0.9989 [0.9735, 1.0312] | 1.0096 [0.8694, 1.0750] |
-| softmax_fwd fp32 | 3309.5 | 3283.2 | 0.9891 [0.9531, 1.0092] | 1.0020 [0.9902, 1.0169] |
-| fused_classifier bf16 | 1159.3 | 1154.6 | 0.9721 [0.8259, 1.0222] | 0.9845 [0.8997, 1.0204] |
-| fused_classifier fp32 | 2333.0 | 2347.3 | 1.0112 [0.9328, 1.0239] | 1.0165 [0.9963, 1.0408] |
-| softmax_bwd bf16 (identical SASS) | 2739.3 | 2704.1 | 0.9844 [0.9495, 0.9981] | 1.0001 |
+| softmax_fwd bf16 | 6625.2 | 6653.6 | 0.9989 [0.9735, 1.0312] | 1.0096 [0.8694, 1.0750] |
+| softmax_fwd fp32 | 13238.0 | 13132.8 | 0.9891 [0.9531, 1.0092] | 1.0020 [0.9902, 1.0169] |
+| fused_classifier bf16 | 4637.2 | 4618.4 | 0.9721 [0.8259, 1.0222] | 0.9845 [0.8997, 1.0204] |
+| fused_classifier fp32 | 9332.0 | 9389.2 | 1.0112 [0.9328, 1.0239] | 1.0165 [0.9963, 1.0408] |
+| softmax_bwd bf16 (identical SASS) | 10957.2 | 10816.4 | 0.9844 [0.9495, 0.9981] | 1.0001 |
+
+The old/new us columns were corrected by x4 after a timer-divisor bug (the bench divided by 200 launches while these kernels ran 50); the ratio columns and CIs are unchanged, since both arms used the same divisor.
 
 Every new/old median is at or below its A/A median plus noise, so by decision
 1 the hal route is not slower and no NVIDIA fallback to the old phase-1 kernel

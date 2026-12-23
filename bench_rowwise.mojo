@@ -33,6 +33,8 @@ from llmm.adamw import adamw_update, AdamWConfig
 
 comptime TGT = "gpu"
 comptime REPS = get_defined_int["BENCH_REPS", 200]()
+# Launch count for the slower softmax / classifier kernels, so a run stays short.
+comptime SLOW_REPS = max(REPS // 4, 1)
 comptime BLOCKS = get_defined_int["BENCH_BLOCKS", 5]()
 comptime WARM = get_defined_int["BENCH_WARM", 20]()
 
@@ -113,12 +115,12 @@ struct Timer(Movable):
         ctx.synchronize()
         self.t0 = Int(perf_counter_ns())
 
-    def stop(mut self, ctx: DeviceContext) raises:
+    def stop(mut self, ctx: DeviceContext, launches: Int) raises:
         ctx.synchronize()
         var dt = Int(perf_counter_ns()) - self.t0
         if self.res.byte_length() > 0:
             self.res += ","
-        var ts = String(Float64(dt) / Float64(REPS) / 1000.0)
+        var ts = String(Float64(dt) / Float64(launches) / 1000.0)
         self.res += String(ts[byte = : min(7, ts.byte_length())])
 
 
@@ -146,7 +148,7 @@ def bench_ln[dt: DType](ctx: DeviceContext, rows: Int, C: Int) raises:
         tm.start(ctx)
         for _ in range(REPS):
             layernorm_fwd[dt, TGT](_mut(o), _imm(x), _imm(g), _imm(b), eps, _mut(mean), _mut(rstd), Int64(B), Int64(T), Int64(C), ctx)
-        tm.stop(ctx)
+        tm.stop(ctx, REPS)
     report("layernorm_fwd", name, tm, h)
     var x2 = rnd[dt](ctx, rows * C, 1.0)
     var res = zeros[dt](ctx, rows * C)
@@ -159,7 +161,7 @@ def bench_ln[dt: DType](ctx: DeviceContext, rows: Int, C: Int) raises:
         tm2.start(ctx)
         for _ in range(REPS):
             layernorm_fused_residual_fwd[dt, TGT](_mut(res), _mut(o), _imm(x), _imm(x2), _imm(g), _imm(b), eps, _mut(mean), _mut(rstd), Int64(B), Int64(T), Int64(C), ctx)
-        tm2.stop(ctx)
+        tm2.stop(ctx, REPS)
     report("layernorm_fused_residual_fwd", name, tm2, h2)
     var dout = rnd[dt](ctx, rows * C, 1.0)
     var dinp = zeros[dt](ctx, rows * C)
@@ -174,7 +176,7 @@ def bench_ln[dt: DType](ctx: DeviceContext, rows: Int, C: Int) raises:
         tm3.start(ctx)
         for _ in range(REPS):
             layernorm_bwd[dt, TGT](_mut(dout), _imm(x), _imm(g), _imm(mean), _imm(rstd), _mut(dinp), _mut(dg), _mut(db), Int64(B), Int64(T), Int64(C), ctx)
-        tm3.stop(ctx)
+        tm3.stop(ctx, REPS)
     report("layernorm_bwd", name, tm3, h3)
     # fused residual bwd (HAS_RESID_IN = True, the production call)
     var d1 = zeros[dt](ctx, rows * C)
@@ -192,7 +194,7 @@ def bench_ln[dt: DType](ctx: DeviceContext, rows: Int, C: Int) raises:
         tm4.start(ctx)
         for _ in range(REPS):
             layernorm_fused_residual_bwd[dt, TGT, dt, True](_mut(d1), _mut(d2), _mut(dout), _imm(res), _imm(g), _imm(mean), _imm(rstd), _mut(dg2), _mut(db2), _mut(dres), _imm(rin), Int64(B), Int64(T), Int64(C), ctx)
-        tm4.stop(ctx)
+        tm4.stop(ctx, REPS)
     report("layernorm_fused_residual_bwd", name, tm4, h4)
 
 
@@ -213,7 +215,7 @@ def bench_encoder[dt: DType](ctx: DeviceContext, rows: Int, C: Int, V: Int) rais
         tm.start(ctx)
         for _ in range(REPS):
             encoder_fwd[dt, TGT](_mut(o), _imm(tk), _imm(wte), _imm(wpe), B, T, C, ctx)
-        tm.stop(ctx)
+        tm.stop(ctx, REPS)
     report("encoder_fwd", name, tm, h)
     # bwd: host-built buckets (the production path)
     var htk = ctx.enqueue_create_host_buffer[DType.int32](rows)
@@ -249,7 +251,7 @@ def bench_encoder[dt: DType](ctx: DeviceContext, rows: Int, C: Int, V: Int) rais
         tm2.start(ctx)
         for _ in range(REPS):
             encoder_bwd[dt, TGT](_mut(dwte), _mut(dwpe), _imm(dbinfo), _imm(dwidx), _imm(dout), nb, B, T, C, ctx)
-        tm2.stop(ctx)
+        tm2.stop(ctx, REPS)
     report("encoder_bwd", name, tm2, h2)
 
 
@@ -267,9 +269,9 @@ def bench_vocab[dt: DType](ctx: DeviceContext, rows: Int, V: Int, Vp: Int) raise
         for _ in range(WARM):
             softmax_fwd[dt, TGT](_mut(probs), _imm(logits0), Int64(B), Int64(T), Int64(V), Int64(Vp), ctx)
         tm.start(ctx)
-        for _ in range(max(REPS // 4, 1)):
+        for _ in range(SLOW_REPS):
             softmax_fwd[dt, TGT](_mut(probs), _imm(logits0), Int64(B), Int64(T), Int64(V), Int64(Vp), ctx)
-        tm.stop(ctx)
+        tm.stop(ctx, SLOW_REPS)
     report("softmax_fwd", name, tm, h)
     var dprobs = rnd[dt](ctx, rows * Vp, 1.0)
     var dlog = zeros[dt](ctx, rows * Vp)
@@ -280,9 +282,9 @@ def bench_vocab[dt: DType](ctx: DeviceContext, rows: Int, V: Int, Vp: Int) raise
         for _ in range(WARM):
             softmax_bwd[dt, TGT](_mut(dlog), _imm(dprobs), _imm(probs), Int64(B), Int64(T), Int64(V), Int64(Vp), ctx)
         tm2.start(ctx)
-        for _ in range(max(REPS // 4, 1)):
+        for _ in range(SLOW_REPS):
             softmax_bwd[dt, TGT](_mut(dlog), _imm(dprobs), _imm(probs), Int64(B), Int64(T), Int64(V), Int64(Vp), ctx)
-        tm2.stop(ctx)
+        tm2.stop(ctx, SLOW_REPS)
     report("softmax_bwd", name, tm2, h2)
     # crossentropy over the softmax probs (probs [rows, Vp])
     var losses = zeros[DType.float32](ctx, rows)
@@ -296,7 +298,7 @@ def bench_vocab[dt: DType](ctx: DeviceContext, rows: Int, V: Int, Vp: Int) raise
         tm3.start(ctx)
         for _ in range(REPS):
             crossentropy_ohe_fwd[dt, TGT](_mut(losses), _imm(probs), _imm(tk), Int64(B), Int64(T), Int64(Vp), ctx)
-        tm3.stop(ctx)
+        tm3.stop(ctx, REPS)
     report("crossentropy_fwd", name, tm3, h3)
     var dp = zeros[dt](ctx, rows * Vp)
     var tm4 = Timer()
@@ -308,7 +310,7 @@ def bench_vocab[dt: DType](ctx: DeviceContext, rows: Int, V: Int, Vp: Int) raise
         tm4.start(ctx)
         for _ in range(REPS):
             crossentropy_ohe_bwd[dt, TGT](_imm(dloss), _mut(dp), _imm(probs), _imm(tk), Int64(B), Int64(T), Int64(Vp), ctx)
-        tm4.stop(ctx)
+        tm4.stop(ctx, REPS)
     report("crossentropy_bwd", name, tm4, h4)
     # fused classifier (in place over logits; first call hashed on fresh data,
     # timing re-runs it over its own output, which stays finite)
@@ -320,9 +322,9 @@ def bench_vocab[dt: DType](ctx: DeviceContext, rows: Int, V: Int, Vp: Int) raise
         for _ in range(WARM):
             fused_classifier[dt, TGT, True](_mut(lg), _mut(losses), _imm(dloss), _imm(tk), Int64(B), Int64(T), Int64(V), Int64(Vp), ctx)
         tm5.start(ctx)
-        for _ in range(max(REPS // 4, 1)):
+        for _ in range(SLOW_REPS):
             fused_classifier[dt, TGT, True](_mut(lg), _mut(losses), _imm(dloss), _imm(tk), Int64(B), Int64(T), Int64(V), Int64(Vp), ctx)
-        tm5.stop(ctx)
+        tm5.stop(ctx, SLOW_REPS)
     report("fused_classifier", name, tm5, h5)
 
 
@@ -343,7 +345,7 @@ def bench_adamw[dt: DType](ctx: DeviceContext, n: Int) raises:
         tm.start(ctx)
         for _ in range(REPS):
             adamw_update[dt, TGT](n, _mut(p), _imm(g), _mut(mst), True, _mut(m), _mut(v), UInt32(2), cfg, ctx)
-        tm.stop(ctx)
+        tm.stop(ctx, REPS)
     report("adamw", name, tm, h)
 
 
