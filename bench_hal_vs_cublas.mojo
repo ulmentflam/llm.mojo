@@ -5,7 +5,7 @@ Question it answers: is a GEMM written on Modular's portable pieces (the
 `llmm/hal` plan: layout cp.async tile copies + layout.tensor_core.TensorCore
 mma.sync, fp32 accumulate) slower than the cuBLAS calls the trainer makes today,
 and by how much? See docs/ai/structured_kernels_hal_design.md section 4.4
-("Per-kernel gates") and 5 ("The 5% bar").
+("Per-kernel gates") and the "5% bar" risk in section 5.
 
 Arms, all timed in ONE process, interleaved per round with the arm order
 rotated each round, after a warmup; each sample is back-to-back launches

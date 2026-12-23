@@ -13,6 +13,22 @@
 # CPU: no SMEM. `load` / `store` are plain element copies, so a CPU recipe can
 # tile for cache through a stack buffer, or just read DRAM directly.
 # Metal gotcha: never `address_space_cast[GENERIC]` a threadgroup pointer.
+#
+# Why this abstraction. Before the hal the tree had 3 hand-written DRAM ->
+# SMEM element-loop copies and 4 copies of the 32x33 padded transpose tile
+# (matmul transpose-add, RHT, two fp8 quantize kernels).
+#
+# - Why wrap `layout.tile_io` instead of writing a loader: it already covers
+#   both GPU vendors (cp.async on NVIDIA, a documented synchronous fallback
+#   on Apple), so a second implementation would only be a second thing to
+#   keep correct. The hal adds the protocol names (`commit`, `wait_all`) so a
+#   recipe reads the same on every backend and never spells a vendor call.
+# - Why `TransposeTile`: a column read of a 32x32 fp32 tile hits one SMEM
+#   bank 32 times; one pad column (stride 33) spreads it over all 32 banks.
+#   It is a struct because the pad and the (r, c) -> (c, r) swap are the
+#   bug-prone part, and 4 kernels had each re-derived them.
+# - Not abstracted: the thread layout. It depends on the recipe's tile shape,
+#   so it stays an argument (`thread_layout`).
 # ===----------------------------------------------------------------------=== #
 
 from layout import TileTensor

@@ -11,7 +11,27 @@
 # number of times (no early return before it).
 #
 # fp32 atomics change bits from run to run: `PartialsReduce` is deterministic
-# (global_norm), `atomic_add_per_block` is not (Muon's momentum norm).
+# (global_norm), `atomic_add_per_block` is not (Muon's per-matrix norms).
+#
+# Why this abstraction. Intra-block reductions were already shared (all 20
+# block-level sites call `block.sum` / `block.max`). What was duplicated was
+# the code around them: 5 distinct cross-block patterns, 6 copies of the
+# online-softmax merge, and `exp` special-cased per vendor in one kernel.
+#
+# - Why a `Reducer` trait (the hal's one real polymorphic interface):
+#   the recipe is the same for a GPU block, a warp, a lane group or a CPU
+#   worker; only the cross-lane step differs. That is what lets one row-stats
+#   recipe run on GPU and CPU with the same error against fp64.
+# - Why `OnlineSoftmax` is its own type: the (max, sum) rescale-add is the
+#   numerically delicate part of softmax, cross-entropy and flash attention,
+#   so it is written once and tested once.
+# - Why both a deterministic and an atomic cross-block reduction: partials
+#   plus a finalize launch cost an extra launch but give the same bits every
+#   run; atomics are one launch but reorder fp32 adds. Each call site keeps
+#   the choice it made before, so the hal does not change numerics.
+# - Why `fast_exp` is chosen by compilation target: `ex2.approx.ftz` is what
+#   std `exp` lowers to on NVIDIA anyway; elsewhere the accurate `exp` is
+#   used.
 # ===----------------------------------------------------------------------=== #
 
 from max.gpu import block_idx, thread_idx

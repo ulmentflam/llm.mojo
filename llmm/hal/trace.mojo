@@ -8,6 +8,18 @@
 # `-D LLMM_TRACE_GPU=1` it is `GmemTrace`, one UInt64 pointer, filled with
 # `%globaltimer` nanoseconds on NVIDIA. On Metal there is no device timer yet,
 # so events record 0 there and the host should not enable it.
+#
+# Why this abstraction. `llmm/profiler.mojo` times CPU work only, and GPU
+# phase timing was synchronize plus wall clock, so there was no per-kernel
+# device timeline.
+#
+# - Why `NullTrace` as the default: a zero-field struct adds no kernel
+#   argument and `trace_event` compiles away, so ordinary builds pay nothing
+#   and keep the same kernel ABI.
+# - Why the switch is a parse-time define (`-D LLMM_TRACE_GPU=1`) rather than
+#   a target check: tracing is a per-build choice, not a per-backend one.
+# - Timestamps are `%globaltimer` nanoseconds; Metal has no device timer yet,
+#   so events record 0 there.
 # ===----------------------------------------------------------------------=== #
 
 from std.sys import inlined_assembly, is_defined

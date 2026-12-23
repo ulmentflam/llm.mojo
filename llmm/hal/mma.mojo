@@ -22,6 +22,31 @@
 # expose the Apple fragment element -> (row, col) map, so on Metal a recipe
 # that needs per-element register access (online softmax) stages through
 # SMEM with `store`.
+#
+# Why this abstraction. MMA is where the backends differ most: fragment
+# layout, instruction shape and accumulator ownership are all different, so
+# before the hal the 4 Metal attention GEMMs were scalar-FMA near-copies and
+# NVIDIA had no hand-written MMA GEMM at all (every NVIDIA GEMM was
+# cuBLASLt).
+#
+# - Why a warp-level atom and an opaque `Acc`: the recipe (K loop, masking,
+#   epilogue math) is identical across backends; only the register layout
+#   differs. Hiding it behind `Acc` lets one flash-attention or GEMM body run
+#   everywhere. The cost is that per-element register access (`acc_apply`)
+#   cannot be portable on Metal, so online softmax stages through SMEM there.
+# - Why `mma.sync` directly, not Modular's `TensorCore`: `TensorCore` does
+#   not compile for Metal, and writing the fragment map out ourselves means
+#   the accumulator (row, col) map is owned, not inferred.
+# - Why 8x8 `simdgroup_matrix` on Apple, not the 16x16 `MmaOpApple`: the
+#   16x16 form needs GPUFamily10 (M5+); on M4 (family 9) pipeline creation
+#   fails at run time, which a Linux cross-compile cannot see. The 8x8 form
+#   runs on families 7-10.
+# - Why one struct whose bodies branch, not a `WarpMma` trait with one type
+#   per backend: nothing is polymorphic over it, and a type alias chosen on
+#   the target stays unfolded in a generic body.
+# - Why element-read fragments: they work for any layout in SMEM or DRAM and
+#   are correct on every backend; `ldmatrix` / swizzled loads can replace
+#   them behind the same signatures.
 # ===----------------------------------------------------------------------=== #
 
 from layout import TileTensor

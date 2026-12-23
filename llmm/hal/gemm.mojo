@@ -24,6 +24,28 @@
 # column extent of each operand tile must lie inside the operand, and row
 # strides must keep 16-byte alignment. It is decided at run time, once per
 # call, so one kernel serves ragged and aligned shapes.
+#
+# Why this abstraction. Flash attention's QK^T and P.V need a GEMM whose
+# accumulator stays in registers for the softmax epilogue, which cuBLAS
+# cannot give, and Metal had 4 near-copy scalar SMEM GEMMs. `gemm_tile` /
+# `gemm_mainloop` are those GEMMs written once on `hal.mma`, `hal.tile_io`
+# and `hal.pipeline`.
+#
+# - Why NVIDIA still calls cuBLAS for plain GEMMs: on GB10 the attention
+#   GEMMs on hal.gemm measured 0.94-1.00x of cuBLAS (parity within noise), so
+#   there is no win to take. fp8 and nvfp4 stay on cuBLASLt too: `TensorCore`
+#   has no e2m1 block-scaled shape, and MAX linalg fp8 does not lower on
+#   sm_121.
+# - Why there is no wgmma / tcgen05 path: sm_120 and sm_121 have only
+#   `mma.sync` plus cp.async, so the pipeline overlaps loads with MMAs and
+#   nothing more.
+# - Why Metal keeps its legacy routes by default: on an M4 Max hal.gemm
+#   measured slower than the legacy kernels for every attention GEMM (about
+#   1.27x to 4.9x) except fp32 dK/dV at the best tile config (0.966), so it
+#   is correct but opt-in there (`-D LLMM_HAL_ATTN_GEMM=1`).
+# - Why one run-time `_full_tile` test instead of two kernels: one kernel
+#   serves ragged and aligned shapes, and only the aligned case uses the
+#   cp.async ring.
 # ===----------------------------------------------------------------------=== #
 
 from layout import TileTensor

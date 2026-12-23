@@ -18,6 +18,30 @@
 # Metal has no forward-progress guarantee between simdgroups, and no async
 # copy to overlap, so recipes keep stages=1 + barrier() there by default
 # (`DEFAULT_STAGES`). The counter backend stays available for experiments.
+#
+# Why this abstraction. A producer/consumer ring is how NVIDIA overlaps
+# cp.async loads with `mma.sync`, and the bookkeeping (stage index, phase
+# flips, who waits on whom) is the part that goes wrong. Modular's
+# `ProducerConsumerPipeline` already does that bookkeeping over a pluggable
+# `PipelineBackend`, so the hal supplies only the backends.
+#
+# - NVIDIA uses `NvidiaMbarBackend`: hardware mbarriers (`mbarrier.arrive`,
+#   `try_wait.parity`).
+# - Metal gets our own `SmemCounterBackend`: mbarriers do not exist there,
+#   and Modular's `AmdCounterBackend` does not compile on NVIDIA (LLVM cannot
+#   select `llvm.amdgcn.s.sleep`), so it is no portable fallback. Our
+#   full/empty counters only ever increase and are compared against (phase
+#   +/- 1) times the arrival count, so there is no flag to reset between
+#   laps.
+# - Why release/acquire on every target: relaxed ordering fails on Apple
+#   (`pb_pipe_own_relaxed`, 32/32 lanes), and no threadgroup-fence intrinsic
+#   was found in the MAX API to fix it. Release/acquire needs a Metal 4
+#   deployment target.
+# - Why Metal defaults to stages=1 plus `barrier()`: with no async copy there
+#   is nothing to overlap, and Apple gives no forward-progress guarantee
+#   between simdgroups, so one spinning on another can hang.
+# - Why the phase convention is pinned in a test: it was found by tracing,
+#   not documented, so a Modular update could change it silently.
 # ===----------------------------------------------------------------------=== #
 
 from max.gpu.memory import AddressSpace

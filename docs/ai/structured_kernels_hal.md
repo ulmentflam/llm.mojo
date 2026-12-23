@@ -1,5 +1,11 @@
 # `llmm/hal/`: the shared kernel layer (Swarm C, C0)
 
+**hal (hardware abstraction layer)** is `llmm/hal/`: kernel building blocks
+(tile copies, warp MMA, pipelines, reductions, launch geometry, tracing) written
+once in Mojo for NVIDIA, Apple Metal 4 and the CPU, so recipes such as flash
+attention are written against them instead of per-vendor copies. Each module's
+header in `llmm/hal/` explains why that abstraction exists.
+
 What was built, how each backend implements it, what was measured, and the
 Mojo 1.3 facts that changed the design. The plan is
 [structured_kernels_hal_design.md](structured_kernels_hal_design.md); this file
