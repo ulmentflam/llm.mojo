@@ -7,7 +7,8 @@ Shapes (README config: B=4, NH=12 -> BH=48, T=1024, hd=64):
 each in bf16 and fp32 (TF32 tensor cores on NVIDIA).
 
 ARMS (all in ONE process so a shared tenant's load cancels in the ratios):
-  0  the production route `_attn_gemm_batched` (cuBLAS strided-batched on NVIDIA)
+  0  the production route: the call training makes for the shape (cuBLAS strided-batched
+     on NVIDIA; on default Metal the legacy scoreout / headout4 / headout4_transA kernels)
   1  the same call again          -> A/A noise floor (arm 0 vs arm 1)
   2.. hal.gemm batched route, one arm per tile config in NCFG (-D BENCH_HAL=1)
 
@@ -26,7 +27,14 @@ from std.sys import is_defined
 from std.time import global_perf_counter_ns
 from max.gpu.host import DeviceContext, DeviceBuffer
 
-from llmm.attention import _attn_gemm_batched, _attn_gemm_batched_hal_cfg
+from llmm.attention import (
+    LEGACY_METAL_GEMM,
+    _attention_bmm_headout,
+    _attention_bmm_scoreout,
+    _attn_gemm_batched,
+    _attn_gemm_batched_hal_cfg,
+    _launch_headout4_transA,
+)
 from llmm.memory import MutKernelPtr, ImmutKernelPtr
 
 comptime BH = 48
@@ -147,21 +155,45 @@ def _run_arm[
                     ta,
                 )
     else:
-        _attn_gemm_batched[dt, dt, dt](
-            _ik(a),
-            _ik(b),
-            _mk(c),
-            M,
-            N,
-            K,
-            a_stride,
-            b_stride,
-            c_stride,
-            tb,
-            BH,
-            ctx,
-            ta,
-        )
+        # Arms 0/1 make the exact call training makes for each shape. On NVIDIA that
+        # is _attn_gemm_batched (cuBLAS) for all three. On default-flags Metal the
+        # production wrappers bypass it: PV runs _launch_headout4, dK/dV the fused
+        # _launch_headout4_transA (_attn_gemm_batched raises on transpose_a there), and
+        # QK^T the batched scoreout kernel up to T=SCOREOUT_MAX_T. Calling
+        # _attn_gemm_batched directly timed the per-head linalg fallback for PV and
+        # crashed on dK/dV, so arm 0 was never the Metal route.
+        if ta:
+            comptime if LEGACY_METAL_GEMM:
+                # Dense [BH,T,T]^T . [BH,T,HD] only (the bench's strides are dense).
+                _launch_headout4_transA[dt](
+                    _ik(a), _ik(b), _mk(c), BH, M, N, ctx
+                )
+            else:
+                _attn_gemm_batched[dt, dt, dt](
+                    _ik(a),
+                    _ik(b),
+                    _mk(c),
+                    M,
+                    N,
+                    K,
+                    a_stride,
+                    b_stride,
+                    c_stride,
+                    tb,
+                    BH,
+                    ctx,
+                    ta,
+                )
+        elif tb:
+            # QK^T: C[T,T] = Q[T,hd] . K[T,hd]^T  (M = N = T, K = hd)
+            _attention_bmm_scoreout[dt, dt, "gpu"](
+                _ik(a), _ik(b), _mk(c), BH, M, K, ctx
+            )
+        else:
+            # P.V: C[T,hd] = P[T,T] . V[T,hd]  (M = K = T, N = hd)
+            _attention_bmm_headout[dt, "gpu"](
+                _ik(a), _ik(b), _mk(c), BH, M, N, ctx
+            )
 
 
 def _time_arm[
