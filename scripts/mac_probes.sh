@@ -17,10 +17,13 @@
 #                           apple-m4-metal4) --emit asm; no run
 #   MAC_PROBES_METAL4_TARGET  override the accelerator for the "@METAL4" probes
 #                           (default: apple-<chip>-metal4 from the brand string)
+#   MAC_PROBES_RUN_PREFIX   command prefix for running each probe binary, e.g. a lock
+#                           wrapper on a shared machine (default: none)
+#   MAC_PROBES_LOGDIR       keep full logs here (default: a fresh temp dir)
+#
 # NOTE: plain `metal:4` is NOT a Metal 4 deployment target (release/acquire atomics are
 # rejected there); the Metal 4 targets are apple-mN-metal4 (mojo build
 # --print-supported-accelerators).
-#   MAC_PROBES_LOGDIR       keep full logs here (default: a fresh temp dir)
 set -u
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
