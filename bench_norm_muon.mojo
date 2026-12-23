@@ -9,7 +9,8 @@ it.
 
 from std.math import ceildiv
 from max.gpu.host import DeviceContext, DeviceBuffer, DeviceAttribute
-from bench_rowwise import _mut, _imm, rnd, zeros, hash_buf, Timer, report, REPS, BLOCKS, WARM
+from bench_common import _mut, _imm
+from bench_rowwise import rnd, zeros, hash_buf, Timer, report, REPS, BLOCKS, WARM
 from llmm.global_norm import global_norm_squared_gpu, global_norm_aggregate_gpu
 from llmm.muon import muon_momentum_gpu, muon_zero_gpu
 

@@ -10,7 +10,8 @@ from std.time import global_perf_counter_ns
 from max.gpu.host import DeviceContext, DeviceBuffer
 
 from llmm.attention import attention_fwd, attention_bwd, KVCache, KVCachePtr
-from llmm.memory import MutKernelPtr, ImmutKernelPtr
+
+from bench_common import _mut, _imm, median, pattern_buffer
 
 comptime B = 4
 comptime NH = 12
@@ -20,38 +21,17 @@ comptime ITERS = 5
 comptime ROUNDS = 7
 
 
-def _mk[dt: DType](b: DeviceBuffer[dt]) -> MutKernelPtr[dt]:
-    return rebind[MutKernelPtr[dt]](b.unsafe_ptr().as_unsafe_any_origin())
-
-
-def _ik[dt: DType](b: DeviceBuffer[dt]) -> ImmutKernelPtr[dt]:
-    return rebind[ImmutKernelPtr[dt]](b.unsafe_ptr().as_unsafe_any_origin())
-
-
-def _median(mut v: List[Float64]) -> Float64:
-    sort(v)
-    return v[len(v) // 2]
-
-
 def _bench[dt: DType](ctx: DeviceContext) raises:
     var n = B * NH * T * HD
-    var hq = List[Scalar[dt]](length=n, fill=0)
-    for i in range(n):
-        hq[i] = (Float32((i * 37 + 3) % 29 - 14) * 0.09375).cast[dt]()
-    var q = ctx.enqueue_create_buffer[dt](n)
-    var k = ctx.enqueue_create_buffer[dt](n)
-    var v = ctx.enqueue_create_buffer[dt](n)
+    var q = pattern_buffer[dt](ctx, n)
+    var k = pattern_buffer[dt](ctx, n)
+    var v = pattern_buffer[dt](ctx, n)
+    var dout = pattern_buffer[dt](ctx, n)
     var o = ctx.enqueue_create_buffer[dt](n)
-    var dout = ctx.enqueue_create_buffer[dt](n)
     var dq = ctx.enqueue_create_buffer[dt](n)
     var dk = ctx.enqueue_create_buffer[dt](n)
     var dv = ctx.enqueue_create_buffer[dt](n)
     var lse = ctx.enqueue_create_buffer[DType.float32](B * NH * T)
-    ctx.enqueue_copy(q, hq.unsafe_ptr())
-    ctx.enqueue_copy(k, hq.unsafe_ptr())
-    ctx.enqueue_copy(v, hq.unsafe_ptr())
-    ctx.enqueue_copy(dout, hq.unsafe_ptr())
-    ctx.synchronize()
     var cache = KVCache()
     var cp = Optional[KVCachePtr](rebind[KVCachePtr](Pointer(to=cache)))
     var fwd = List[Float64]()
@@ -61,11 +41,11 @@ def _bench[dt: DType](ctx: DeviceContext) raises:
         var t0 = global_perf_counter_ns()
         for _ in range(ITERS):
             attention_fwd[dt, "gpu"](
-                _mk(o),
-                _ik(q),
-                _ik(k),
-                _ik(v),
-                _mk(lse),
+                _mut(o),
+                _imm(q),
+                _imm(k),
+                _imm(v),
+                _mut(lse),
                 Int64(B),
                 Int64(NH),
                 Int64(T),
@@ -77,15 +57,15 @@ def _bench[dt: DType](ctx: DeviceContext) raises:
         var t1 = global_perf_counter_ns()
         for _ in range(ITERS):
             attention_bwd[dt, "gpu"](
-                _mk(dq),
-                _mk(dk),
-                _mk(dv),
-                _ik(dout),
-                _ik(q),
-                _ik(k),
-                _ik(v),
-                _ik(o),
-                _ik(lse),
+                _mut(dq),
+                _mut(dk),
+                _mut(dv),
+                _imm(dout),
+                _imm(q),
+                _imm(k),
+                _imm(v),
+                _imm(o),
+                _imm(lse),
                 Int64(B),
                 Int64(NH),
                 Int64(T),
@@ -102,9 +82,9 @@ def _bench[dt: DType](ctx: DeviceContext) raises:
         "portable dtype=",
         dt,
         " fwd_ms=",
-        _median(fwd),
+        median(fwd),
         " bwd_ms=",
-        _median(bwd),
+        median(bwd),
     )
 
 
