@@ -452,4 +452,44 @@ See [CHANGELOG.md](CHANGELOG.md) for a detailed history of notable changes to th
 
 ## License
 
-This project is licensed under the [MIT License with No Claude Restriction](LICENSE).
+This project's original work is licensed under the
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE), using the
+[upstream frozen license text](https://github.com/the-shop/mitnc/blob/main/versions/MITNC-1.0/LICENSE).
+It is a source-available license with MIT-style permissions and an explicit
+Anthropic exclusion. Third-party components retain their existing licenses.
+
+### Why No Claude
+
+In its [December 18, 2026 announcement](https://www.anthropic.com/news/expanding-safeguards-ai-research),
+Anthropic announced blocks on LLM-pretraining research starting with its next
+Opus model, including API use, with fallback to older models. It also disclosed
+training changes that limit improvements in pretraining methods, architectures,
+and kernels. Anthropic exempts its internal research models from these limits.
+
+This is a terrible decision and a blatant double standard. Anthropic is
+deliberately limiting capabilities available to outside researchers while
+reserving them for its own lab. Its safety rationale does not make that
+asymmetry acceptable. This is gatekeeping that puts independent researchers
+and developers at a disadvantage, and I strongly reject it.
+
+These restrictions also harm research. Independent groups need to reproduce
+results, test training methods, and challenge published claims. Withholding
+capable tools from those groups while keeping unrestricted versions inside
+Anthropic makes that work harder. It disadvantages smaller labs, weakens
+independent scrutiny, and concentrates research capability inside a company
+that decides which research its customers may pursue with its tools. That is
+a harmful direction for science, and I reject it.
+
+These restrictions also limit education. This repository is a learning project:
+implementing GPT-2 training, its mathematics, and GPU kernels in Mojo.
+Anthropic's announced pretraining blocks apply at every model size. That puts
+barriers in front of students and independent developers studying the very
+fundamentals this repository exists to teach. Making capable tools less useful
+for that education is an indefensible decision.
+
+LLM training is legitimate engineering, education, and research. A company
+that restricts other people's ability to do that work should not expect this
+project to support its own. Adopting MITNC-1.0 is a deliberate response to
+Anthropic's decision: it denies Anthropic rights to use this project's work
+for its own benefit. Independent users retain their choice of tools under
+Section 2(c) of [LICENSE](LICENSE).

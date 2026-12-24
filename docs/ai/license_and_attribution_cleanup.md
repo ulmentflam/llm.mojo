@@ -34,6 +34,22 @@ Existing commit IDs quoted inside reports were preserved as historical evidence.
 They identify the original history; rewritten commits have new IDs. Other remote
 branches and existing clones retain their own histories.
 
+## Canonical license and public rationale
+
+The owner subsequently confirmed the published MIT + NO CLAUDE License
+(MITNC-1.0). It replaces the intermediate custom wording. The source is the
+[frozen upstream license](https://github.com/the-shop/mitnc/blob/main/versions/MITNC-1.0/LICENSE),
+Git blob `52c7eee9b8e8f71d992f3824ba33809580a2261d`, with only the copyright
+holder changed from The Shop to Evan Owen. This is a source-available license;
+Section 2(c) preserves independent users' choice of tools. Third-party notices
+are unchanged.
+
+The README and changelog explain the owner's opposition to Anthropic's policy,
+including its effects on research, reproducibility, independent scrutiny,
+smaller labs, and educational projects like this repository. The factual
+description links to Anthropic's December 18 announcement; the criticism is the
+project owner's position.
+
 ## AI use statement
 
 Written with AI assistance (Codex), directed by Evan Owen.

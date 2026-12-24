@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - 2026-12-24
+
+### Changed
+
+- Adopted the upstream **MIT + NO CLAUDE License (MITNC-1.0)**, replacing the
+  standard MIT license and the intermediate custom restriction. [LICENSE](LICENSE)
+  matches the [frozen upstream text](https://github.com/the-shop/mitnc/blob/main/versions/MITNC-1.0/LICENSE)
+  with Evan Owen's copyright notice. This source-available license excludes
+  Anthropic, its affiliates, and parties acting for them; independent users'
+  choice of tools is preserved by Section 2(c). Third-party licenses remain intact.
+- Documented the reason in the README: this project strongly condemns Anthropic's
+  [announced restrictions](https://www.anthropic.com/news/expanding-safeguards-ai-research)
+  on public-model and API assistance with LLM pretraining while its internal
+  research models remain exempt. This is a terrible decision, gatekeeping, and
+  a blatant double standard that disadvantages independent researchers,
+  developers, and students. The README explicitly calls out the harm to research,
+  reproducibility, independent scrutiny, and smaller labs, alongside the damage
+  to education and learning projects like this repository.
+
+### Removed
+
+- Removed named Claude contributor credits from project documentation and
+  co-author trailers from main's history. Rewrote 703 commits, preserving human
+  authors and commit dates, code, and third-party license notices. Existing
+  clones and other branches retain their own histories.
+
 ## [Unreleased] - 2026-12-20
 
 ### Added
