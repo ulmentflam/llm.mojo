@@ -1,6 +1,5 @@
 from std.ffi import _get_global_or_null, external_call
 from max.gpu.host import DeviceContext
-from std.memory import UnsafePointer
 from std.memory.alloc import unsafe_alloc
 from std.time import perf_counter_ns
 
@@ -33,7 +32,7 @@ comptime ImmutMemPtr[dtype: DType] = Pointer[Scalar[dtype], ImmUntrackedOrigin]
 
 # llmm kernel / tensor API — interoperates with InputTensor.unsafe_ptr().
 comptime MutKernelPtr[dtype: DType] = Pointer[Scalar[dtype], MutAnyOrigin]
-comptime ImmutKernelPtr[dtype: DType] = Pointer[Scalar[dtype], ImmutAnyOrigin]
+comptime ImmutKernelPtr[dtype: DType] = Pointer[Scalar[dtype], ImmAnyOrigin]
 
 
 @always_inline
@@ -46,7 +45,7 @@ def rebind_mut_mem[
 @always_inline
 def rebind_immut_mem[
     dtype: DType
-](ptr: Pointer[Scalar[dtype], ImmutAnyOrigin],) -> ImmutMemPtr[dtype]:
+](ptr: Pointer[Scalar[dtype], ImmAnyOrigin],) -> ImmutMemPtr[dtype]:
     return rebind[ImmutMemPtr[dtype]](ptr)
 
 
@@ -95,7 +94,9 @@ def persistent_device_buffer[
     runs first is what actually sizes the allocation.
     """
     comptime BufType = type_of(ctx.enqueue_create_buffer[dtype](1))
-    var name = String("LLMM_") + name_suffix + String("_") + String(ctx.id())
+    var name = (
+        String("LLMM_") + name_suffix + String("_") + String(ctx.device().id)
+    )
     var cached = _get_global_or_null(name)
     if cached:
         var p = cached.value().unsafe_bitcast[BufType]()
@@ -119,7 +120,7 @@ def persistent_device_buffer[
     var hp = heap_alloc[BufType](1)
     hp.unsafe_write(buf^)
     external_call["KGEN_CompilerRT_InsertGlobal", NoneType](
-        StringSlice(name), hp.unsafe_bitcast[NoneType]()
+        StringSpan(name), hp.unsafe_bitcast[NoneType]()
     )
     return rebind[MutKernelPtr[dtype]](hp[].unsafe_ptr())
 

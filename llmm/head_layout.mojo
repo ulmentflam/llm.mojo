@@ -1,5 +1,4 @@
 from std.algorithm import vectorize
-from max.gpu.memory import CacheOperation, load as gpu_cache_load
 from llmm.memory import ImmutKernelPtr, MutKernelPtr
 
 
@@ -95,18 +94,35 @@ def token_layout_plane0_flat_from_head_layout_flat(
 # ===----------------------------------------------------------------------=== #
 
 
+# Placeholder pointers for operands a comptime variant never touches (the
+# unused `split` sources/destinations for a given `num_splits`, `qkv_ptr` /
+# `rot_table` when qk_norm/rotary are off). Mojo 1.3 made `Pointer`
+# non-nullable (`unsafe_from_address=0` aborts, and at compile time that abort
+# fails the build), so these are `unsafe_dangling()` rather than address 0.
+# `unsafe_dangling()` is a fixed per-dtype address, not 0, so an `Int(p) == 0`
+# test no longer detects them: `split.mojo` skips a plane iff
+# `is_placeholder_ptr(p)` (exact comparison against these helpers' value).
+# Everything else never dereferences or tests them.
 @always_inline
 def null_mut_ptr[dtype: DType]() -> MutKernelPtr[dtype]:
-    var zero = 0
-    return MutKernelPtr[dtype](unsafe_from_address=zero)
+    return MutKernelPtr[dtype].unsafe_dangling()
 
 
 @always_inline
 def null_immut_ptr[
     dtype: DType,
 ]() -> ImmutKernelPtr[dtype]:
-    var zero = 0
-    return ImmutKernelPtr[dtype](unsafe_from_address=zero)
+    return ImmutKernelPtr[dtype].unsafe_dangling()
+
+
+@always_inline
+def is_placeholder_ptr[dtype: DType](p: MutKernelPtr[dtype]) -> Bool:
+    return Int(p) == Int(null_mut_ptr[dtype]())
+
+
+@always_inline
+def is_placeholder_ptr[dtype: DType](p: ImmutKernelPtr[dtype]) -> Bool:
+    return Int(p) == Int(null_immut_ptr[dtype]())
 
 
 @always_inline
@@ -114,54 +130,20 @@ def layout_copy[
     dtype: DType,
     width: Int,
     backward: Bool,
-    streaming: Bool = False,
 ](
     dst_ptr: MutKernelPtr[dtype],
     src_ptr: ImmutKernelPtr[dtype],
     dst_flat_index: Int,
     src_flat_index: Int,
 ) -> None:
-    # `streaming` (item 4 experiment): llm.c's permute/unpermute use
-    # __ldcs/__stcs ("this data is touched exactly once, don't pollute the
-    # cache") on every load/store — this is a genuinely single-touch
-    # permutation, so the streaming hint is a legitimate match. Mojo exposes
-    # the load side via max.gpu.memory's `load[cache_policy=STREAMING]` and
-    # the store side via UnsafePointer.store's `non_temporal=True` (maps to
-    # `st.global.cs`). Both are only honored at >= 4-byte transactions (see
-    # std/gpu/memory/memory.mojo's `_load_impl` width floor), so this is only
-    # meaningful at width >= 2 for bf16 — at width=1 (2B) the load silently
-    # falls back to a plain load, which is why width and streaming are
-    # swept together, not compared at width=1.
     comptime if backward:
-        comptime if streaming:
-            (dst_ptr.unsafe_offset(src_flat_index)).unsafe_store[
-                width=width, non_temporal=True
-            ](
-                gpu_cache_load[
-                    width=width, cache_policy=CacheOperation.STREAMING
-                ](src_ptr.unsafe_offset(dst_flat_index))
-            )
-        else:
-            (dst_ptr.unsafe_offset(src_flat_index)).unsafe_store(
-                (src_ptr.unsafe_offset(dst_flat_index)).unsafe_load[
-                    width=width
-                ]()
-            )
+        (dst_ptr.unsafe_offset(src_flat_index)).unsafe_store(
+            (src_ptr.unsafe_offset(dst_flat_index)).unsafe_load[width=width]()
+        )
     else:
-        comptime if streaming:
-            (dst_ptr.unsafe_offset(dst_flat_index)).unsafe_store[
-                width=width, non_temporal=True
-            ](
-                gpu_cache_load[
-                    width=width, cache_policy=CacheOperation.STREAMING
-                ](src_ptr.unsafe_offset(src_flat_index))
-            )
-        else:
-            (dst_ptr.unsafe_offset(dst_flat_index)).unsafe_store(
-                (src_ptr.unsafe_offset(src_flat_index)).unsafe_load[
-                    width=width
-                ]()
-            )
+        (dst_ptr.unsafe_offset(dst_flat_index)).unsafe_store(
+            (src_ptr.unsafe_offset(src_flat_index)).unsafe_load[width=width]()
+        )
 
 
 @always_inline

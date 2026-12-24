@@ -19,6 +19,7 @@ from std.testing import assert_equal, assert_true, TestSuite
 from std.python import Python
 
 from max.algorithm import sync_parallelize
+from llmm.vendor import CPU_CTX_TARGET
 from max.gpu.host import DeviceContext
 
 from llmm.memory import MutMemPtr, heap_alloc
@@ -96,8 +97,8 @@ def _train[
 
     def _run_rank(rank: Int) {imm}:
         try:
-            var ctx = DeviceContext(api="cpu")
-            var model = GPT2["cpu", W](
+            var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
+            var model = GPT2["cpu", CPU_CTX_TARGET, W](
                 path,
                 rank,
                 stage,
@@ -555,8 +556,8 @@ def test_ownership_table() raises:
 
     def _run_rank(rank: Int) {imm}:
         try:
-            var ctx = DeviceContext(api="cpu")
-            var model = GPT2["cpu", W](
+            var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
+            var model = GPT2["cpu", CPU_CTX_TARGET, W](
                 path,
                 rank,
                 1,
@@ -638,8 +639,8 @@ def _sizes_w8(
 
     def _run_rank(rank: Int) {imm}:
         try:
-            var ctx = DeviceContext(api="cpu")
-            var model = GPT2["cpu", W](
+            var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
+            var model = GPT2["cpu", CPU_CTX_TARGET, W](
                 path,
                 rank,
                 1,

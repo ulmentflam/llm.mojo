@@ -79,7 +79,7 @@ struct DataLoader:
     var current_shard_idx: Int
     var current_sample_idx: Int
 
-    var tokens_file: FileHandle
+    var tokens_file: Optional[FileHandle]
 
     # Data buffers.
     var inputs: MutMemPtr[DType.int32]
@@ -214,10 +214,20 @@ struct DataLoader:
 
         self.reset()
 
+    def _require_file(self) raises:
+        # A shard that failed to open leaves tokens_file empty. On Mojo 1.2 the
+        # (closed) handle stayed in the field and the next seek/read raised a
+        # catchable "invalid file handle"; Optional.value() on empty aborts.
+        if not self.tokens_file:
+            raise Error("DataLoader error: invalid file handle")
+
     def _load_shard_metadata(mut self) raises:
+        self._require_file()
         # Read header: 256 Int32 integers = 1024 bytes
-        _ = self.tokens_file.seek(0)
-        var header_bytes = self.tokens_file.read_bytes(self.header_bytes)
+        _ = self.tokens_file.value().seek(0)
+        var header_bytes = self.tokens_file.value().read_bytes(
+            self.header_bytes
+        )
         if len(header_bytes) < self.header_bytes:
             raise Error(
                 "DataLoader error: Header is too short in file "
@@ -260,7 +270,9 @@ struct DataLoader:
 
         # Reopen file handle
         try:
-            self.tokens_file.close()
+            if self.tokens_file:
+                var old = self.tokens_file.take()
+                old^.close()
         except:
             pass
         try:
@@ -344,8 +356,9 @@ struct DataLoader:
         )  # +1 because we need to read one extra token for the targets.
         var bytes_to_read = tokens_to_read * self.token_size
 
-        _ = self.tokens_file.seek(Int(current_offset))
-        var bytes_read = self.tokens_file.read_bytes(bytes_to_read)
+        self._require_file()
+        _ = self.tokens_file.value().seek(Int(current_offset))
+        var bytes_read = self.tokens_file.value().read_bytes(bytes_to_read)
         if len(bytes_read) < bytes_to_read:
             raise Error(
                 "DataLoader error: Failed to read enough bytes from file"
@@ -376,13 +389,17 @@ struct DataLoader:
 
     def close(mut self):
         try:
-            self.tokens_file.close()
+            if self.tokens_file:
+                var old = self.tokens_file.take()
+                old^.close()
         except:
             pass
 
     def __deinit__(deinit self):
         try:
-            self.tokens_file.close()
+            if self.tokens_file:
+                var old = self.tokens_file.take()
+                old^.close()
         except:
             pass
         if self.has_allocated:

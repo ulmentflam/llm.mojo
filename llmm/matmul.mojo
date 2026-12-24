@@ -1,5 +1,5 @@
 from extensibility import register
-from std.memory import stack_allocation
+from std.memory import OpaquePointer, stack_allocation
 from std.math import ceildiv
 from layout import TileTensor
 from layout.coord import Coord
@@ -10,8 +10,8 @@ from linalg.matmul.vendor import blas
 from std.utils.index import IndexList
 from extensibility import InputTensor
 from linalg.transpose import transpose
-from layout.tile_layout import row_major
-from layout.tile_tensor import stack_allocation as tile_stack_allocation
+from layout.layout import row_major
+from llmm.hal.tile_io import TransposeTile
 from max.gpu.host.info import is_cpu, is_gpu
 from extensibility.managed_tensor_slice import (
     _MutableInputTensor as MutableInputTensor,
@@ -92,7 +92,7 @@ def _fp8_gemm_lock() -> Pointer[Atomic[Int32], MutUntrackedOrigin]:
     var p = heap_alloc[Scalar[DType.int32]](1)
     p[unsafe_offset=0] = 0
     external_call["KGEN_CompilerRT_InsertGlobal", NoneType](
-        StringSlice(name), p.unsafe_bitcast[NoneType]()
+        StringSpan(name), p.unsafe_bitcast[NoneType]()
     )
     var winner = _get_global_or_null(name)
     if winner:
@@ -115,7 +115,8 @@ def fp8_mutex_preseed():
 
 
 from std.sys import size_of
-from max.gpu.host._nvidia_cuda import CUDA
+from max.gpu.host import CUDA
+from llmm.cublas_ext import cublasLtMatrixLayoutSetAttribute, LayoutAttribute
 from _cublas.dtype import DataType
 from _cublas.cublas import cublasOperation_t, ComputeType, check_cublas_error
 from _cublas.cublaslt import (
@@ -129,8 +130,6 @@ from _cublas.cublaslt import (
     cublasLtMatrixLayout_t,
     cublasLtMatrixLayoutCreate,
     cublasLtMatrixLayoutDestroy,
-    cublasLtMatrixLayoutSetAttribute,
-    LayoutAttribute,
     cublasLtMatmulPreference_t,
     cublasLtMatmulPreferenceCreate,
     cublasLtMatmulPreferenceDestroy,
@@ -157,6 +156,8 @@ from llmm.memory import (
     heap_alloc,
 )
 from llmm.vendor import HAS_CUBLAS, HAS_METAL, USE_TF32
+from llmm.vendor import ctx_target_name, as_input_tensor, as_mutable_tensor
+from extensibility import Input, MutableInput, TileTensorable
 from max.gpu.primitives.warp import shuffle_xor
 
 from llmm.hadamard import hadamard_sign
@@ -224,70 +225,6 @@ comptime USE_GELU_FUSION = not MLP_RELU2
 # ===----------------------------------------------------------------------=== #
 # Matmul Forward
 # ===----------------------------------------------------------------------=== #
-
-
-def _matmul_bias_act_gpu[
-    dtype: DType,
-    width: Int,
-    use_gelu: Bool,
-    has_bias: Bool,
-](
-    out_ptr: MutKernelPtr[dtype],
-    pre_gelu_ptr: MutKernelPtr[dtype],
-    raw_ptr: ImmutKernelPtr[dtype],
-    bias_ptr: ImmutKernelPtr[dtype],
-    out_channels: Int,
-    num_params: Int,
-) -> None:
-    # Fused post-matmul epilogue: read the plain GEMM output (raw_ptr == out_ptr),
-    # add the per-column bias in fp32, optionally store the pre-activation and the
-    # gelu. Replaces `linalg.matmul`'s `elementwise_lambda_fn`, which this backend
-    # lowers to a *separate, poorly-occupied* `elementwise` sweep (~6× off
-    # bandwidth for the small bias adds). width-aligned and out_channels is a
-    # multiple of width, so a width-block never straddles a row → bias[col] is a
-    # single contiguous load.
-    var idx = Int((block_idx.x * block_dim.x + thread_idx.x) * width)
-    if idx + width <= num_params:
-        var v = (
-            (raw_ptr.unsafe_offset(idx))
-            .unsafe_load[width=width]()
-            .cast[DType.float32]()
-        )
-        comptime if has_bias:
-            var col = idx % out_channels
-            v += (
-                (bias_ptr.unsafe_offset(col))
-                .unsafe_load[width=width]()
-                .cast[DType.float32]()
-            )
-        comptime if use_gelu:
-            (pre_gelu_ptr.unsafe_offset(idx)).unsafe_store(v.cast[dtype]())
-            (out_ptr.unsafe_offset(idx)).unsafe_store(
-                mlp_act[DType.float32, width](v).cast[dtype]()
-            )
-        else:
-            (out_ptr.unsafe_offset(idx)).unsafe_store(v.cast[dtype]())
-    elif idx < num_params:
-        for i in range(idx, num_params):
-            var v = (
-                (raw_ptr.unsafe_offset(i))
-                .unsafe_load[width=1]()
-                .cast[DType.float32]()
-            )
-            comptime if has_bias:
-                var col = i % out_channels
-                v += (
-                    (bias_ptr.unsafe_offset(col))
-                    .unsafe_load[width=1]()
-                    .cast[DType.float32]()
-                )
-            comptime if use_gelu:
-                (pre_gelu_ptr.unsafe_offset(i)).unsafe_store(v.cast[dtype]())
-                (out_ptr.unsafe_offset(i)).unsafe_store(
-                    mlp_act[DType.float32, 1](v).cast[dtype]()
-                )
-            else:
-                (out_ptr.unsafe_offset(i)).unsafe_store(v.cast[dtype]())
 
 
 def _cublaslt_workspace(
@@ -570,8 +507,7 @@ def _matmul_cublaslt[
     if batch_count > 1:
         var bc = Int32(batch_count)
 
-        @__parameter
-        def _set_batch(lay: cublasLtMatrixLayout_t, stride: Int) raises:
+        def _set_batch(lay: cublasLtMatrixLayout_t, stride: Int) raises {imm}:
             check_cublas_error(
                 cublasLtMatrixLayoutSetAttribute(
                     lay,
@@ -968,6 +904,7 @@ def lowp_gemm_devscale[
     via quantize_dual_devscale, because the same tensor at the same scale is
     also needed in another orientation elsewhere this step.
     """
+    _assert_ctx_matches_target[target](ctx)
     comptime assert is_gpu[target](), (
         "lowp_gemm_devscale is GPU-only; low-precision kernels are never"
         " instantiated for the cpu target"
@@ -1369,6 +1306,7 @@ def lowp_gemm_fp4[
     16 a^T b) passes extra_scale=1/16 to recover the untransformed result
     for free.
     """
+    _assert_ctx_matches_target[target](ctx)
     comptime assert is_gpu[target](), (
         "lowp_gemm_fp4 is GPU-only; low-precision kernels are never"
         " instantiated for the cpu target"
@@ -1476,6 +1414,7 @@ def bf16_control_gemm[
     reference), which isolates GEMM/readback harness issues from kernel
     numerics.
     """
+    _assert_ctx_matches_target[target](ctx)
     comptime assert is_gpu[target](), "bf16_control_gemm is GPU-only"
     _matmul_cublaslt[DType.bfloat16, True, False](
         d_ptr,
@@ -1549,6 +1488,18 @@ def _launch_matmul_gelu_backward_scaling_gpu[
     )
 
 
+def _assert_ctx_matches_target[target: StaticString](ctx: DeviceContext):
+    """Compile-time guard: `linalg.matmul` infers its device from the ctx TYPE
+    while our kernels branch on the `target` string, so a mismatched pair
+    ("cpu" with a GPU-typed ctx, or the reverse) would silently split work
+    across devices. Fails the build instead."""
+    comptime assert is_cpu[target]() == type_of(ctx).target.is_cpu(), (
+        "target string and DeviceContext type disagree: use"
+        ' DeviceContext[CPU_CTX_TARGET] (llmm.vendor) with target="cpu" and a'
+        " GPU context otherwise"
+    )
+
+
 def matmul_fwd[
     dtype: DType,
     target: StaticString,
@@ -1566,6 +1517,7 @@ def matmul_fwd[
     output_channels: Int64,
     ctx: DeviceContext,
 ) raises -> None:
+    _assert_ctx_matches_target[target](ctx)
     var rows = Int(batch_size * seq_len)  # M in matmul
     var in_channels = Int(channels)  # K in matmul
     var out_channels = Int(output_channels)  # N in matmul
@@ -1590,11 +1542,10 @@ def matmul_fwd[
         row_major(out_channels, in_channels),
     )
 
-    @__parameter
     @always_inline
     def epilogue_with_bias[
         dtype: DType, width: SIMDLength, *, alignment: Int = 1
-    ](idx: Coord, val: SIMD[dtype, width]) -> None:
+    ](idx: Coord, val: SIMD[dtype, width]) {imm} -> None:
         var offset = Int(idx[0].value()) * out_channels + Int(idx[1].value())
         var v = (
             val.cast[DType.float32]()
@@ -1612,11 +1563,10 @@ def matmul_fwd[
         else:
             (out_ptr.unsafe_offset(offset)).unsafe_store(v.cast[elem_dtype]())
 
-    @__parameter
     @always_inline
     def epilogue_no_bias[
         dtype: DType, width: SIMDLength, *, alignment: Int = 1
-    ](idx: Coord, val: SIMD[dtype, width]) -> None:
+    ](idx: Coord, val: SIMD[dtype, width]) {imm} -> None:
         var offset = Int(idx[0].value()) * out_channels + Int(idx[1].value())
         var v = val.cast[DType.float32]()
         comptime if use_gelu:
@@ -1639,24 +1589,15 @@ def matmul_fwd[
     # this raced against neighboring kernels (CUDA_ERROR_ILLEGAL_ADDRESS) even
     # though the fast cuBLASLt path needs none (its epilogue is inside the
     # vendor GEMM itself, not a separately-launched elementwise sweep).
-    @__parameter
     @always_inline
-    def _portable_matmul() raises:
+    def _portable_matmul() raises {imm}:
         ctx.synchronize()
         comptime if has_bias:
-            matmul[
-                transpose_b=True,
-                elementwise_lambda_fn=epilogue_with_bias,
-                target=target,
-            ](c, a, b, ctx=ctx)
+            matmul[transpose_b=True](c, a, b, epilogue_with_bias, ctx=ctx)
         elif use_gelu:
-            matmul[
-                transpose_b=True,
-                elementwise_lambda_fn=epilogue_no_bias,
-                target=target,
-            ](c, a, b, ctx=ctx)
+            matmul[transpose_b=True](c, a, b, epilogue_no_bias, ctx=ctx)
         else:
-            matmul[transpose_b=True, target=target](c, a, b, ctx=ctx)
+            matmul[transpose_b=True](c, a, b, ctx=ctx)
         ctx.synchronize()
 
     # Fused epilogue on cuBLASLt; split GEMM+bias_gelu elsewhere — Metal's
@@ -1725,7 +1666,7 @@ def matmul_fwd[
             # See docs/ai/metal_port_gotchas_and_optimizations.md P13.
             comptime if not HAS_METAL:
                 ctx.synchronize()
-            matmul[transpose_b=True, target=target](c, a, b, ctx=ctx)
+            matmul[transpose_b=True](c, a, b, ctx=ctx)
             comptime if not HAS_METAL:
                 ctx.synchronize()
             comptime if has_bias or use_gelu:
@@ -1752,22 +1693,27 @@ def matmul_fwd[
 struct MatmulFwd:
     @staticmethod
     def execute[
-        dtype: DType,
-        target: StaticString,
         use_gelu: Bool = False,
         has_bias: Bool = True,
     ](
-        output: MutableInputTensor[dtype=dtype, rank=2, static_spec=...],
-        pre_gelu: MutableInputTensor[dtype=dtype, rank=2, static_spec=...],
-        x: InputTensor[dtype=dtype, rank=2, static_spec=...],
-        weight: InputTensor[dtype=dtype, rank=2, static_spec=...],
-        bias: InputTensor[dtype=dtype, rank=1, static_spec=...],
+        output_arg: Some[MutableInput & TileTensorable],
+        pre_gelu_arg: Some[MutableInput & TileTensorable],
+        x_arg: Some[Input & TileTensorable],
+        weight_arg: Some[Input & TileTensorable],
+        bias_arg: Some[Input & TileTensorable],
         batch_size: Int64,
         seq_len: Int64,
         channels: Int64,
         output_channels: Int64,
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
+        comptime dtype = type_of(output_arg).dtype
+        var output = as_mutable_tensor[dtype, 2](output_arg)
+        var pre_gelu = as_mutable_tensor[dtype, 2](pre_gelu_arg)
+        var x = as_input_tensor[dtype, 2](x_arg)
+        var weight = as_input_tensor[dtype, 2](weight_arg)
+        var bias = as_input_tensor[dtype, 1](bias_arg)
+        comptime target = ctx_target_name[ctx.target]()
         if output.size() != Int(batch_size * seq_len * output_channels):
             raise Error(
                 "output must have the same size as batch_size * seq_len *"
@@ -1929,6 +1875,7 @@ def matmul_fwd_lowp[
     GPU-only (comptime-asserted): fp8 is never instantiated for the `cpu`
     target.
     """
+    _assert_ctx_matches_target[target](ctx)
     comptime assert is_gpu[target](), (
         "matmul_fwd_lowp is GPU-only; low-precision kernels must never be"
         " instantiated for the cpu target"
@@ -2107,6 +2054,7 @@ def matmul_fwd_fp4[
     GPU-only (comptime-asserted): fp4 is never instantiated for the `cpu`
     target.
     """
+    _assert_ctx_matches_target[target](ctx)
     comptime assert is_gpu[target](), (
         "matmul_fwd_fp4 is GPU-only; low-precision kernels must never be"
         " instantiated for the cpu target"
@@ -2167,103 +2115,6 @@ def matmul_fwd_fp4[
 # ===----------------------------------------------------------------------=== #
 # Matmul Backward
 # ===----------------------------------------------------------------------=== #
-
-
-@always_inline
-def _matmul_bias_bwd_gpu[
-    dtype: DType,
-    BLOCK_SIZE: Int,
-    accumulate: Bool,
-    width: Int,
-](
-    d_bias_ptr: MutKernelPtr[dtype],
-    d_output_ptr: ImmutKernelPtr[dtype],
-    rows: Int,
-    out_channels: Int,
-    num_tiles: Int,
-    tid: Int,
-    stride: Int,
-    block_row: Int,
-) -> None:
-    for tile in range(block_row, num_tiles, stride):
-        var base = tile * width
-        if base + width <= out_channels:
-            var accumulator = SIMD[DType.float32, width](0.0)
-            for r in range(tid, rows, BLOCK_SIZE):
-                accumulator += (
-                    d_output_ptr.unsafe_offset(r * out_channels)
-                    .unsafe_offset(base)
-                    .unsafe_load[width=width]()
-                    .cast[DType.float32]()
-                )
-            var tile_sum = SIMD[DType.float32, width](0.0)
-            comptime for i in range(width):
-                tile_sum[i] = block.sum[block_size=BLOCK_SIZE](accumulator[i])
-            if tid == 0:
-                comptime if accumulate:
-                    var previous = (
-                        (d_bias_ptr.unsafe_offset(base))
-                        .unsafe_load[width=width]()
-                        .cast[DType.float32]()
-                    )
-                    (d_bias_ptr.unsafe_offset(base)).unsafe_store(
-                        (previous + tile_sum).cast[dtype]()
-                    )
-                else:
-                    (d_bias_ptr.unsafe_offset(base)).unsafe_store(
-                        tile_sum.cast[dtype]()
-                    )
-        else:
-            # Ragged edge of the last tile, scalar steps. Loop bounds depend
-            # only on `base`, so every thread reaches block.sum uniformly.
-            for c in range(base, out_channels):
-                var accumulator = Scalar[DType.float32](0.0)
-                for r in range(tid, rows, BLOCK_SIZE):
-                    accumulator += d_output_ptr[
-                        unsafe_offset=r * out_channels + c
-                    ].cast[DType.float32]()
-                var col_sum = block.sum[block_size=BLOCK_SIZE](accumulator)
-                if tid == 0:
-                    comptime if accumulate:
-                        var previous = d_bias_ptr[unsafe_offset=c].cast[
-                            DType.float32
-                        ]()
-                        d_bias_ptr[unsafe_offset=c] = (previous + col_sum).cast[
-                            dtype
-                        ]()
-                    else:
-                        d_bias_ptr[unsafe_offset=c] = col_sum.cast[dtype]()
-
-
-def matmul_bias_bwd_gpu[
-    dtype: DType,
-    BLOCK_SIZE: Int,
-    accumulate: Bool,
-    width: Int = 4,
-](
-    d_bias_ptr: MutKernelPtr[dtype],
-    d_output_ptr: ImmutKernelPtr[dtype],
-    batch_size: Int64,
-    seq_len: Int64,
-    output_channels: Int64,
-) -> None:
-    var rows = Int(batch_size * seq_len)
-    var out_channels = Int(output_channels)
-    var num_tiles = ceildiv(out_channels, width)
-    var tid = Int(thread_idx.x)
-    var stride = Int(grid_dim.x)
-    var block_row = Int(block_idx.x)
-
-    _matmul_bias_bwd_gpu[dtype, BLOCK_SIZE, accumulate, width](
-        d_bias_ptr,
-        d_output_ptr,
-        rows,
-        out_channels,
-        num_tiles,
-        tid,
-        stride,
-        block_row,
-    )
 
 
 # Element capacity of the persistent dbias scratch (`_dbias_scratch`).
@@ -2578,8 +2429,7 @@ def matmul_bias_bwd_cpu[
     var cols_per_worker = ceildiv(out_channels, max_workers)
     var num_workers = ceildiv(out_channels, cols_per_worker)
 
-    @__parameter
-    def _worker(w: Int):
+    def _worker(w: Int) {imm}:
         var base = w * cols_per_worker
         var count = min(cols_per_worker, out_channels - base)
 
@@ -2612,7 +2462,7 @@ def matmul_bias_bwd_cpu[
 
         vectorize[width, unroll_factor=UNROLL](count, _simd)
 
-    traced_parallelize["matmul_bias_bwd", _worker](num_workers)
+    traced_parallelize["matmul_bias_bwd"](_worker, num_workers)
 
 
 def matmul_bias_bwd[
@@ -2627,6 +2477,7 @@ def matmul_bias_bwd[
     output_channels: Int64,
     ctx: DeviceContext,
 ) raises -> None:
+    _assert_ctx_matches_target[target](ctx)
     comptime if is_cpu[target]():
         comptime simd_width = simd_width_of[DType.float32]()
         matmul_bias_bwd_cpu[dtype, simd_width, accumulate](
@@ -2831,6 +2682,7 @@ def matmul_d_input_bwd[
     fp8 dgrad/wgrad live in the sibling *_lowp entry points rather than a
     branch here; this function keeps exactly its pre-fp8 behavior.
     """
+    _assert_ctx_matches_target[target](ctx)
     var rows = Int(batch_size * seq_len)
     var in_channels = Int(channels)
     var out_channels = Int(output_channels)
@@ -2857,16 +2709,14 @@ def matmul_d_input_bwd[
 
     # Vendor-neutral matmul with the gelu-backward epilogue lambda: used
     # unconditionally on CPU, and on GPU whenever HAS_CUBLAS is False.
-    @__parameter
     @always_inline
-    def _portable_matmul_d_input() raises:
+    def _portable_matmul_d_input() raises {imm}:
         ctx.synchronize()
 
-        @__parameter
         @always_inline
         def d_input_epilogue[
             dtype: DType, width: SIMDLength, *, alignment: Int = 1
-        ](idx: Coord, val: SIMD[dtype, width]) -> None:
+        ](idx: Coord, val: SIMD[dtype, width]) {imm} -> None:
             var offset = Int(idx[0].value()) * in_channels + Int(idx[1].value())
             var v = val.cast[DType.float32]()
             var pre_gelu = (
@@ -2880,15 +2730,11 @@ def matmul_d_input_bwd[
             )
 
         comptime if use_gelu:
-            matmul[
-                transpose_b=False,
-                elementwise_lambda_fn=d_input_epilogue,
-                target=target,
-            ](c_d_input, a_d_output, b_weight, ctx=ctx)
-        else:
-            matmul[transpose_b=False, target=target](
-                c_d_input, a_d_output, b_weight, ctx=ctx
+            matmul[transpose_b=False](
+                c_d_input, a_d_output, b_weight, d_input_epilogue, ctx=ctx
             )
+        else:
+            matmul[transpose_b=False](c_d_input, a_d_output, b_weight, ctx=ctx)
         ctx.synchronize()
 
     comptime if is_gpu[target]():
@@ -2946,7 +2792,7 @@ def matmul_d_input_bwd[
                 # kernel. Mirrors the USE_GELU_FUSION=False cuBLAS path above.
                 # Metal: linalg.matmul is stream-ordered; no host fence needed
                 # (same stream-ordering guarantee as _attn_gemm_batched_metal).
-                matmul[transpose_b=False, target=target](
+                matmul[transpose_b=False](
                     c_d_input, a_d_output, b_weight, ctx=ctx
                 )
                 comptime if use_gelu:
@@ -2976,8 +2822,7 @@ def _add_into[
     var chunk = ceildiv(total, max_workers)
     var num_workers = ceildiv(total, chunk)
 
-    @__parameter
-    def _worker(w: Int):
+    def _worker(w: Int) {imm}:
         var base = w * chunk
         var count = min(chunk, total - base)
 
@@ -3000,7 +2845,7 @@ def _add_into[
 
         vectorize[width, unroll_factor=UNROLL](count, _simd)
 
-    traced_parallelize["matmul_d_input_bwd", _worker](num_workers)
+    traced_parallelize["matmul_d_input_bwd"](_worker, num_workers)
 
 
 def _gpu_transpose_kernel[
@@ -3081,10 +2926,7 @@ def _rht_transpose_tiled_kernel[
     var rows = Int(rows_arg)
     var cols = Int(cols_arg)
     comptime TILE = 32
-    comptime STRIDE = TILE + 1  # 33 — avoids shared-memory bank conflicts
-    var tile = tile_stack_allocation[dtype, address_space=AddressSpace.SHARED](
-        row_major[TILE, STRIDE]()
-    )
+    var tile = TransposeTile[dtype, TILE].alloc()
 
     var tiles_r = ceildiv(rows, TILE)  # tiles along src's row dimension
     var tiles_c = ceildiv(cols, TILE)  # tiles along src's col dimension
@@ -3112,7 +2954,7 @@ def _rht_transpose_tiled_kernel[
                 lv = src[unsafe_offset=gr * cols + gc]
             else:
                 lv = Scalar[dtype](0)
-            tile.ptr[unsafe_offset=r * STRIDE + tx] = lv
+            tile.put(r, tx, lv)
             r += ROW_STEP
         barrier()
 
@@ -3125,9 +2967,9 @@ def _rht_transpose_tiled_kernel[
         while r < TILE:
             var gc = tile_c + r  # dst row index (src col)
             var gr = tile_r + tx  # dst col index (src row)
-            var v = tile.ptr[unsafe_offset=tx * STRIDE + r].cast[
-                DType.float32
-            ]() * hadamard_sign(tx & 15)
+            var v = tile.get(tx, r).cast[DType.float32]() * hadamard_sign(
+                tx & 15
+            )
             var p = shuffle_xor(v, UInt32(1))
             v = (p - v) if (tx & 1) != 0 else (v + p)
             p = shuffle_xor(v, UInt32(2))
@@ -3179,8 +3021,8 @@ def _gpu_transpose_add_into_kernel[
     Metal safety: no early-returns before barrier() — all threads in the
     threadgroup reach each barrier() call. Out-of-bounds guards are placed
     inside the load/store loops so inactive threads still hit the barrier.
-    Metal fix: tile.ptr[i] is used directly to preserve AddressSpace.SHARED;
-    GENERIC address-space casts corrupt threadgroup pointers on Metal AIR.
+    Metal: hal.TransposeTile keeps the tile pointer in AddressSpace.SHARED
+    (GENERIC casts corrupt threadgroup pointers on Metal AIR).
 
     accumulate=False: dst[oc*C+c]  = src[c*OC+oc]           (overwrite)
     accumulate=True:  dst[oc*C+c] += src[c*OC+oc]  (fp32 accumulation)
@@ -3188,10 +3030,7 @@ def _gpu_transpose_add_into_kernel[
     var C_ = Int(C_arg)
     var OC_ = Int(OC_arg)
     comptime TILE = 32
-    comptime STRIDE = TILE + 1  # 33 — avoids shared-memory bank conflicts
-    var tile = tile_stack_allocation[dtype, address_space=AddressSpace.SHARED](
-        row_major[TILE, STRIDE]()
-    )
+    var tile = TransposeTile[dtype, TILE].alloc()
 
     var tiles_c = ceildiv(C_, TILE)  # tiles along C  dimension (src rows)
     var tiles_oc = ceildiv(OC_, TILE)  # tiles along OC dimension (src cols)
@@ -3216,9 +3055,7 @@ def _gpu_transpose_add_into_kernel[
             var gr = tile_c + r  # global C  index (src row)
             var goc = tile_oc + tx  # global OC index (src col)
             if gr < C_ and goc < OC_:
-                tile.ptr[unsafe_offset=r * STRIDE + tx] = src[
-                    unsafe_offset=gr * OC_ + goc
-                ]
+                tile.put(r, tx, src[unsafe_offset=gr * OC_ + goc])
             r += ROW_STEP
         barrier()
 
@@ -3230,9 +3067,7 @@ def _gpu_transpose_add_into_kernel[
             var goc = tile_oc + r  # global OC index (dst row)
             var gc = tile_c + tx  # global C  index (dst col)
             if goc < OC_ and gc < C_:
-                var v = tile.ptr[unsafe_offset=tx * STRIDE + r].cast[
-                    DType.float32
-                ]()
+                var v = tile.get(tx, r).cast[DType.float32]()
                 comptime if accumulate:
                     dst[unsafe_offset=goc * C_ + gc] = (
                         dst[unsafe_offset=goc * C_ + gc].cast[DType.float32]()
@@ -3269,6 +3104,7 @@ def matmul_d_weight_bwd[
     fp8 dgrad/wgrad live in the sibling *_lowp entry points rather than a
     branch here; this function keeps exactly its pre-fp8 behavior.
     """
+    _assert_ctx_matches_target[target](ctx)
     var rows = Int(batch_size * seq_len)
     var in_channels = Int(channels)
     var out_channels = Int(output_channels)
@@ -3375,7 +3211,7 @@ def matmul_d_weight_bwd[
                         ),
                         row_major(in_channels, out_channels),
                     )
-                    matmul[transpose_b=False, target=target](
+                    matmul[transpose_b=False](
                         c_dw_t, a_input_T, a_d_output, ctx=ctx
                     )
                     # Fold d_weight_T[C,OC] into d_weight[OC,C] with a tiled
@@ -3446,7 +3282,7 @@ def matmul_d_weight_bwd[
                             ),
                             row_major(out_channels, in_channels),
                         )
-                        matmul[transpose_b=False, target=target](
+                        matmul[transpose_b=False](
                             c_temp, scratch_t_gpu, b_input, ctx=ctx
                         )
                         comptime _ADD_BLOCK = 256
@@ -3464,7 +3300,7 @@ def matmul_d_weight_bwd[
                         # temp_buf / transpose_buf destruct here; stream keeps
                         # allocations alive until GPU completion.
                     else:
-                        matmul[transpose_b=False, target=target](
+                        matmul[transpose_b=False](
                             c_d_weight, scratch_t_gpu, b_input, ctx=ctx
                         )
                     # transpose_buf destructs here.
@@ -3510,9 +3346,7 @@ def matmul_d_weight_bwd[
                 ),
                 row_major(out_channels, in_channels),
             )
-            matmul[transpose_b=False, target=target](
-                c_temp, scratch_t, b_input, ctx=ctx
-            )
+            matmul[transpose_b=False](c_temp, scratch_t, b_input, ctx=ctx)
             comptime simd_width = simd_width_of[DType.float32]()
             _add_into[dtype, simd_width](
                 d_weight_ptr,
@@ -3521,9 +3355,7 @@ def matmul_d_weight_bwd[
             )
             temp.unsafe_free()
         else:
-            matmul[transpose_b=False, target=target](
-                c_d_weight, scratch_t, b_input, ctx=ctx
-            )
+            matmul[transpose_b=False](c_d_weight, scratch_t, b_input, ctx=ctx)
         ctx.synchronize()
 
 
@@ -3548,6 +3380,7 @@ def matmul_bwd[
     output_channels: Int64,
     ctx: DeviceContext,
 ) raises -> None:
+    _assert_ctx_matches_target[target](ctx)
     comptime if has_bias:
         matmul_bias_bwd[dtype, target, accumulate](
             d_bias_ptr,
@@ -3714,6 +3547,7 @@ def matmul_lm_head_fwd_tile[
     sum is reassociated, and at V_p=50304 the tiled and untiled results agree to
     1e-5 absolute; see tests/test_lm_head_vocab_tiling.mojo.)
     """
+    _assert_ctx_matches_target[target](ctx)
     comptime if is_gpu[target]() and HAS_CUBLAS:
         # Same col-major D[m=tile_oc, n=rows] / transA(weight) convention as
         # matmul_fwd's fused arm, with D's leading dimension widened from
@@ -3807,6 +3641,7 @@ def matmul_lm_head_bwd_tile[
     [rows, d_output_ld] dlogits matrix; `weight_ptr`/`d_weight_ptr` at the
     tile's first row of row-major wte / its gradient.
     """
+    _assert_ctx_matches_target[target](ctx)
     comptime if is_gpu[target]() and HAS_CUBLAS:
         # d_input[C, rows] = weight[C, tile_oc] * d_output[tile_oc, rows], all
         # col-major, k=tile_oc. Only the d_output operand is strided.
@@ -4008,6 +3843,7 @@ def matmul_d_input_bwd_lowp[
     `weight_ptr` is accepted only to satisfy `lowp_gemm_devscale`'s
     uniform signature under `quantize_a=False`.
     """
+    _assert_ctx_matches_target[target](ctx)
     comptime assert is_gpu[target](), (
         "matmul_d_input_bwd_lowp is GPU-only; low-precision kernels must"
         " never be instantiated for the cpu target"
@@ -4105,6 +3941,7 @@ def matmul_d_weight_bwd_lowp[
     `input_ptr` is accepted only to satisfy `lowp_gemm_devscale`'s
     uniform signature under `quantize_a=False`.
     """
+    _assert_ctx_matches_target[target](ctx)
     comptime assert is_gpu[target](), (
         "matmul_d_weight_bwd_lowp is GPU-only; low-precision kernels must"
         " never be instantiated for the cpu target"
@@ -4221,6 +4058,7 @@ def matmul_bwd_lowp[
     the old two-separate-calls behavior (same `encode_fp8` per output
     element at the same scale) — purely a memory-traffic optimization.
     """
+    _assert_ctx_matches_target[target](ctx)
     comptime if has_bias:
         matmul_bias_bwd[dtype, target, accumulate](
             d_bias_ptr,
@@ -4508,6 +4346,7 @@ def matmul_d_input_bwd_fp4[
     """NVFP4 dgrad: `d_input = d_output @ weight` via `lowp_gemm_fp4`. See
     the module comment above for the orientation/rounding derivation.
     """
+    _assert_ctx_matches_target[target](ctx)
     comptime assert is_gpu[target](), (
         "matmul_d_input_bwd_fp4 is GPU-only; low-precision kernels must"
         " never be instantiated for the cpu target"
@@ -4592,6 +4431,7 @@ def matmul_d_weight_bwd_fp4[
     along the contraction dimension before quantization, `-D
     LLMM_FP4_NO_RHT=1` ablates back to the plain RNE/SR path).
     """
+    _assert_ctx_matches_target[target](ctx)
     comptime assert is_gpu[target](), (
         "matmul_d_weight_bwd_fp4 is GPU-only; low-precision kernels must"
         " never be instantiated for the cpu target"
@@ -4754,6 +4594,7 @@ def matmul_bwd_fp4[
     `matmul_bwd_lowp`, mirroring `matmul_fwd`/`matmul_fwd_lowp`/
     `matmul_fwd_fp4`'s three-way split.
     """
+    _assert_ctx_matches_target[target](ctx)
     comptime if has_bias:
         matmul_bias_bwd[dtype, target, accumulate](
             d_bias_ptr,
@@ -4850,26 +4691,34 @@ def _check_bwd_sizes[
 struct MatmulBwd:
     @staticmethod
     def execute[
-        dtype: DType,
-        target: StaticString,
         use_gelu: Bool = False,
         accumulate: Bool = True,
         has_bias: Bool = True,
     ](
-        d_input: MutableInputTensor[dtype=dtype, rank=2, static_spec=...],
-        d_weight: MutableInputTensor[dtype=dtype, rank=2, static_spec=...],
-        d_bias: MutableInputTensor[dtype=dtype, rank=1, static_spec=...],
-        scratch: MutableInputTensor[dtype=dtype, rank=2, static_spec=...],
-        d_output: InputTensor[dtype=dtype, rank=2, static_spec=...],
-        x: InputTensor[dtype=dtype, rank=2, static_spec=...],
-        weight: InputTensor[dtype=dtype, rank=2, static_spec=...],
-        pre_gelu: InputTensor[dtype=dtype, rank=2, static_spec=...],
+        d_input_arg: Some[MutableInput & TileTensorable],
+        d_weight_arg: Some[MutableInput & TileTensorable],
+        d_bias_arg: Some[MutableInput & TileTensorable],
+        scratch_arg: Some[MutableInput & TileTensorable],
+        d_output_arg: Some[Input & TileTensorable],
+        x_arg: Some[Input & TileTensorable],
+        weight_arg: Some[Input & TileTensorable],
+        pre_gelu_arg: Some[Input & TileTensorable],
         batch_size: Int64,
         seq_len: Int64,
         channels: Int64,
         output_channels: Int64,
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
+        comptime dtype = type_of(d_input_arg).dtype
+        var d_input = as_mutable_tensor[dtype, 2](d_input_arg)
+        var d_weight = as_mutable_tensor[dtype, 2](d_weight_arg)
+        var d_bias = as_mutable_tensor[dtype, 1](d_bias_arg)
+        var scratch = as_mutable_tensor[dtype, 2](scratch_arg)
+        var d_output = as_input_tensor[dtype, 2](d_output_arg)
+        var x = as_input_tensor[dtype, 2](x_arg)
+        var weight = as_input_tensor[dtype, 2](weight_arg)
+        var pre_gelu = as_input_tensor[dtype, 2](pre_gelu_arg)
+        comptime target = ctx_target_name[ctx.target]()
         _check_bwd_sizes[has_bias=has_bias](
             d_input.size(),
             d_weight.size(),

@@ -9,6 +9,8 @@ from max.gpu.host.info import is_cpu, is_gpu
 from std.math import sqrt
 
 from llmm.memory import MutMemPtr, heap_alloc
+from std.sys import CompilationTarget
+from llmm.vendor import CPU_CTX_TARGET, GPU_CTX_TARGET
 from llmm.log import Field, Log, num, text, DEBUG, NORMAL, QUIET, VERBOSE
 from llmm.term import pad_right
 from llmm.vendor import HAS_CUBLAS, USE_TF32
@@ -98,7 +100,7 @@ def check_tensor[
             dst_ptr=rebind[Pointer[Scalar[dtype], MutAnyOrigin]](
                 host_buf.unsafe_ptr().as_unsafe_any_origin()
             ),
-            src_ptr=rebind[Pointer[Scalar[dtype], ImmutAnyOrigin]](
+            src_ptr=rebind[Pointer[Scalar[dtype], ImmAnyOrigin]](
                 device_ptr.as_unsafe_any_origin()
             ),
             size=n,
@@ -305,6 +307,7 @@ def read_to_dtype_pointer[
 
 def run_test[
     target: StaticString,
+    CT: CompilationTarget,
     recompute: Bool = False,
 ](logits_tol: Float32, loss_tol: Float32,) raises -> Bool:
     # Gradient check tolerances — mixed relative+absolute criterion:
@@ -381,16 +384,16 @@ def run_test[
         # gradient tensors at full strength; the trajectory still catches a
         # dead or stalled gradient (loss falls 9.65 -> 3.88).
         LOSS_STEP_TOL = 0.04
-    var ctx: DeviceContext
+    var ctx: DeviceContext[CT]
     comptime if is_cpu[target]():
-        ctx = DeviceContext(api="cpu")
+        ctx = DeviceContext[CT](api="cpu")
     else:
-        ctx = DeviceContext()
+        ctx = DeviceContext[CT]()
 
     # `recompute` is a comptime parameter (see main's LLMM_RECOMPUTE dispatch):
     # this reference check also guards the recompute path, which must produce
     # the same logits/loss/gradients as the default run.
-    var model = GPT2[target, 1, recompute](
+    var model = GPT2[target, CT, 1, recompute](
         MODEL_FILE,
         rank=0,
         zero_stage=0,
@@ -512,7 +515,7 @@ def run_test[
         expected_grads_memory, state_file, model.num_parameters
     )
 
-    state_file.close()
+    state_file^.close()
     state_header.unsafe_free()
 
     var allok: Bool = True
@@ -725,7 +728,7 @@ def run_test[
                 dst_ptr=rebind[Pointer[Scalar[DType.float32], MutAnyOrigin]](
                     host_logits.unsafe_ptr().as_unsafe_any_origin()
                 ),
-                src_ptr=rebind[Pointer[Scalar[DType.float32], ImmutAnyOrigin]](
+                src_ptr=rebind[Pointer[Scalar[DType.float32], ImmAnyOrigin]](
                     model.acts.logits.as_unsafe_any_origin()
                 ),
                 size=B * T * V_p,
@@ -1250,9 +1253,9 @@ def main() raises:
             # GPU version can run with dedicated tolerances
             var gpu_ok: Bool
             if recompute:
-                gpu_ok = run_test["gpu", True](100.0, 0.1)
+                gpu_ok = run_test["gpu", GPU_CTX_TARGET, True](100.0, 0.1)
             else:
-                gpu_ok = run_test["gpu", False](100.0, 0.1)
+                gpu_ok = run_test["gpu", GPU_CTX_TARGET, False](100.0, 0.1)
             _gate_verdict(log, "gpu", gpu_ok)
             if not gpu_ok:
                 exit(1)
@@ -1266,9 +1269,9 @@ def main() raises:
         # CPU version has higher precision, let's use dedicated tolerances
         var cpu_ok: Bool
         if recompute:
-            cpu_ok = run_test["cpu", True](100.0, 0.08)
+            cpu_ok = run_test["cpu", CPU_CTX_TARGET, True](100.0, 0.08)
         else:
-            cpu_ok = run_test["cpu", False](100.0, 0.08)
+            cpu_ok = run_test["cpu", CPU_CTX_TARGET, False](100.0, 0.08)
         _gate_verdict(log, "cpu", cpu_ok)
         if not cpu_ok:
             exit(1)

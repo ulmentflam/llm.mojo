@@ -17,7 +17,7 @@ from llmm.muon import (
     muon_momentum_at,
 )
 from llmm.vendor import has_nvidia_gpu_accelerator
-from _gpu_test_common import shared_gpu_ctx
+from _gpu_test_common import HAS_TEST_GPU, shared_gpu_ctx
 
 
 def randn(n: Int, seed: UInt64) -> List[Float32]:
@@ -388,4 +388,11 @@ def test_owner_layout_matches_flat() raises:
 
 
 def main() raises:
-    TestSuite.discover_tests[__functions_in_module()]().run()
+    # Every test but the host-only momentum-ramp formula check drives a GPU
+    # kernel through helpers that do not build without an accelerator, so
+    # comptime-gate discovery: a host with no NVIDIA/Apple accelerator builds
+    # this file and reports it skipped.
+    comptime if HAS_TEST_GPU:
+        TestSuite.discover_tests[__functions_in_module()]().run()
+    else:
+        print("SKIP tests/test_muon.mojo: needs an NVIDIA or Apple GPU")

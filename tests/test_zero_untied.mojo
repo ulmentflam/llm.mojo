@@ -55,6 +55,7 @@ from std.python import Python
 from std.sys import simd_width_of, is_defined
 
 from max.algorithm import sync_parallelize
+from llmm.vendor import CPU_CTX_TARGET
 from max.gpu.host import DeviceContext
 
 from llmm.memory import MutMemPtr, heap_alloc
@@ -134,8 +135,8 @@ def _remove(path: String) raises:
 
 
 def _nullp() -> MutMemPtr[DType.float32]:
-    var zero = 0
-    return MutMemPtr[DType.float32](unsafe_from_address=zero)
+    # Placeholder, only read when check_tiles; Mojo 1.3 Pointer is non-nullable.
+    return MutMemPtr[DType.float32].unsafe_dangling()
 
 
 def _train[
@@ -168,8 +169,8 @@ def _train[
 
     def _run_rank(rank: Int) {imm}:
         try:
-            var ctx = DeviceContext(api="cpu")
-            var model = GPT2["cpu", W](
+            var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
+            var model = GPT2["cpu", CPU_CTX_TARGET, W](
                 path,
                 rank,
                 stage,
@@ -699,8 +700,8 @@ def _ownership[W: Int](L: Int, NH: Int, C: Int) raises:
 
     def _run_rank(rank: Int) {imm}:
         try:
-            var ctx = DeviceContext(api="cpu")
-            var model = GPT2["cpu", W](
+            var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
+            var model = GPT2["cpu", CPU_CTX_TARGET, W](
                 path,
                 rank,
                 1,

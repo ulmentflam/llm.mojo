@@ -1,6 +1,9 @@
 from std.sys import argv, exit, has_accelerator
 from std.os import getenv
 from max.gpu.host import DeviceContext
+from max.gpu.host.info import is_cpu
+from std.sys.info import CompilationTarget
+from llmm.vendor import CPU_CTX_TARGET, GPU_CTX_TARGET
 
 
 from llmm.memory import MutMemPtr, ImmutMemPtr, heap_alloc
@@ -65,6 +68,13 @@ from train_gpt2 import GPT2, GPT2_DTYPE, ARCH_FLAGS
 #   arg5: sequence length T (default 512 — comfortably above any single
 #         HellaSwag row's context+completion length, well under the model's
 #         max_seq_len=1024, to avoid needlessly forwarding padding)
+#
+# Target (all modes): LLMM_INFER_TARGET picks the device. Unset or `gpu`: the
+# GPU when the build has one, else the CPU. `cpu`: run on the CPU even when a
+# GPU is present (fp32 builds only; a bf16 build refuses it, the CPU path stays
+# fp32). Any other value, or `gpu` in a build with no accelerator, exits 1.
+#
+#     LLMM_INFER_TARGET=cpu ./build/infer_gpt2 gpt2_124M.bin 16 1337
 
 
 def refuse_stock_safetensors_in_flagged_build(checkpoint_path: String) raises:
@@ -80,7 +90,7 @@ def refuse_stock_safetensors_in_flagged_build(checkpoint_path: String) raises:
     """
     if ARCH_FLAGS == 0 or not checkpoint_path.endswith(".safetensors"):
         return
-    var slash_idx = checkpoint_path.rfind("/")
+    var slash_idx = checkpoint_path.rfind("/").or_else(-1)
     var config_dir = String(
         checkpoint_path[byte=0:slash_idx]
     ) if slash_idx >= 0 else String(".")
@@ -103,13 +113,24 @@ def refuse_stock_safetensors_in_flagged_build(checkpoint_path: String) raises:
         )
 
 
+def _new_context[
+    target: StaticString, CT: CompilationTarget
+]() raises -> DeviceContext[CT]:
+    """The CPU "device" for target `cpu`, else the default accelerator."""
+    comptime if is_cpu[target]():
+        return DeviceContext[CT](api="cpu")
+    else:
+        return DeviceContext[CT]()
+
+
 def run_infer[
     target: StaticString,
+    CT: CompilationTarget,
 ](checkpoint_path: String, gen_max_length: Int, seed: UInt64) raises -> None:
-    var ctx = DeviceContext()
+    var ctx = _new_context[target, CT]()
     refuse_stock_safetensors_in_flagged_build(checkpoint_path)
 
-    var model = GPT2[target, 1](
+    var model = GPT2[target, CT, 1](
         checkpoint_path,
         rank=0,
         zero_stage=0,
@@ -132,8 +153,7 @@ def run_infer[
     var tokenizer = Tokenizer("gpt2_tokenizer.bin")
 
     var gen_tokens = heap_alloc[Scalar[DType.int32]](gen_max_length)
-    var zero = 0
-    var null_int32_ptr = MutMemPtr[DType.int32](unsafe_from_address=zero)
+    var null_int32_ptr = MutMemPtr[DType.int32].unsafe_dangling()
     var rng_state = seed
 
     # Warm-up: forward() lazily allocates activations sized to its FIRST call's
@@ -143,9 +163,13 @@ def run_infer[
     # run. A standalone inference-only tool's first call IS the tiny one, so
     # replicate training's sizing here or every (1, t>1) call raises "Sequence
     # length or batch size is larger than the previous allocations".
-    var warmup_tokens = heap_alloc[Scalar[DType.int32]](model.config.max_seq_len)
+    var warmup_tokens = heap_alloc[Scalar[DType.int32]](
+        model.config.max_seq_len
+    )
     for i in range(model.config.max_seq_len):
-        warmup_tokens[unsafe_offset=i] = Scalar[DType.int32](tokenizer.eot_token)
+        warmup_tokens[unsafe_offset=i] = Scalar[DType.int32](
+            tokenizer.eot_token
+        )
     model.forward(warmup_tokens, null_int32_ptr, 1, model.config.max_seq_len)
     warmup_tokens.unsafe_free()
 
@@ -169,13 +193,14 @@ def run_infer[
 
 def run_eval[
     target: StaticString,
+    CT: CompilationTarget,
 ](
     checkpoint_path: String, eval_path: String, batch_size: Int, seq_len: Int
 ) raises -> None:
-    var ctx = DeviceContext()
+    var ctx = _new_context[target, CT]()
     refuse_stock_safetensors_in_flagged_build(checkpoint_path)
 
-    var model = GPT2[target, 1](
+    var model = GPT2[target, CT, 1](
         checkpoint_path,
         rank=0,
         zero_stage=0,
@@ -218,12 +243,13 @@ def run_eval[
 
 def run_loss[
     target: StaticString,
+    CT: CompilationTarget,
 ](
     checkpoint_path: String, data_path: String, batch_size: Int, seq_len: Int
 ) raises -> None:
-    var ctx = DeviceContext()
+    var ctx = _new_context[target, CT]()
     refuse_stock_safetensors_in_flagged_build(checkpoint_path)
-    var model = GPT2[target, 1](
+    var model = GPT2[target, CT, 1](
         checkpoint_path,
         rank=0,
         zero_stage=0,
@@ -239,7 +265,7 @@ def run_loss[
     var file = open(data_path, "r")
     _ = file.read_bytes(256 * 4)  # llm.c data header
     var raw = file.read_bytes((n + 1) * 2)
-    file.close()
+    file^.close()
     if len(raw) < (n + 1) * 2:
         raise Error("data shard shorter than B*T+1 tokens")
     var inputs = heap_alloc[Scalar[DType.int32]](n)
@@ -266,8 +292,48 @@ def run_loss[
     targets.unsafe_free()
 
 
+def _want_cpu() -> Bool:
+    """LLMM_INFER_TARGET=cpu runs a (non-bf16) build on the CPU even when an
+    accelerator is present. Default: the GPU when there is one."""
+    return getenv("LLMM_INFER_TARGET") == "cpu"
+
+
+def _check_infer_target():
+    """Refuses a LLMM_INFER_TARGET other than unset, `gpu` or `cpu` (a typo
+    such as `CPU` or `host` would otherwise fall through to the GPU
+    silently), and `gpu` in a build without an accelerator (which runs on the
+    CPU)."""
+    var t = getenv("LLMM_INFER_TARGET")
+    if t != "" and t != "gpu" and t != "cpu":
+        print("LLMM_INFER_TARGET must be unset, gpu or cpu (got '" + t + "').")
+        exit(1)
+    comptime if not has_accelerator():
+        if t == "gpu":
+            print("LLMM_INFER_TARGET=gpu, but this build has no accelerator.")
+            exit(1)
+
+
+def _use_gpu() -> Bool:
+    """Picks the device for this build: the GPU when there is one, unless
+    LLMM_INFER_TARGET=cpu. A bf16 build has no CPU path, so it exits instead of
+    falling back. Callers instantiate the `cpu` entry points only in non-bf16
+    builds: a bf16 build that instantiates any CPU target crashes AArch64
+    codegen."""
+    comptime if GPT2_DTYPE == DType.bfloat16:
+        if not has_accelerator() or _want_cpu():
+            print("bf16 build supports only the GPU target (CPU stays fp32).")
+            exit(1)
+        return True
+    else:
+        comptime if has_accelerator():
+            return not _want_cpu()
+        else:
+            return False
+
+
 def main() raises -> None:
     var args = argv()
+    _check_infer_target()
 
     if len(args) > 1 and args[1] == "--loss":
         if len(args) < 4:
@@ -279,19 +345,16 @@ def main() raises -> None:
         var seq_len = 1024
         if len(args) > 5:
             seq_len = atol(args[5])
-        comptime if GPT2_DTYPE == DType.bfloat16:
-            if not has_accelerator():
-                print(
-                    "bf16 build supports only the GPU target (CPU stays fp32)."
+        if _use_gpu():
+            comptime if has_accelerator():
+                run_loss["gpu", GPU_CTX_TARGET](
+                    args[2], args[3], batch_size, seq_len
                 )
-                exit(1)
-            comptime if has_accelerator():
-                run_loss["gpu"](args[2], args[3], batch_size, seq_len)
         else:
-            comptime if has_accelerator():
-                run_loss["gpu"](args[2], args[3], batch_size, seq_len)
-            else:
-                run_loss["cpu"](args[2], args[3], batch_size, seq_len)
+            comptime if GPT2_DTYPE != DType.bfloat16:
+                run_loss["cpu", CPU_CTX_TARGET](
+                    args[2], args[3], batch_size, seq_len
+                )
         return
 
     # --hf <repo_id>: fetch config.json + model.safetensors from a public
@@ -312,19 +375,16 @@ def main() raises -> None:
         if len(args) > 4:
             seed = UInt64(atol(args[4]))
 
-        comptime if GPT2_DTYPE == DType.bfloat16:
-            if not has_accelerator():
-                print(
-                    "bf16 build supports only the GPU target (CPU stays fp32)."
+        if _use_gpu():
+            comptime if has_accelerator():
+                run_infer["gpu", GPU_CTX_TARGET](
+                    checkpoint_path, gen_max_length, seed
                 )
-                exit(1)
-            comptime if has_accelerator():
-                run_infer["gpu"](checkpoint_path, gen_max_length, seed)
         else:
-            comptime if has_accelerator():
-                run_infer["gpu"](checkpoint_path, gen_max_length, seed)
-            else:
-                run_infer["cpu"](checkpoint_path, gen_max_length, seed)
+            comptime if GPT2_DTYPE != DType.bfloat16:
+                run_infer["cpu", CPU_CTX_TARGET](
+                    checkpoint_path, gen_max_length, seed
+                )
         return
 
     if len(args) > 1 and args[1] == "--eval":
@@ -341,19 +401,16 @@ def main() raises -> None:
         if len(args) > 5:
             seq_len = atol(args[5])
 
-        comptime if GPT2_DTYPE == DType.bfloat16:
-            if not has_accelerator():
-                print(
-                    "bf16 build supports only the GPU target (CPU stays fp32)."
+        if _use_gpu():
+            comptime if has_accelerator():
+                run_eval["gpu", GPU_CTX_TARGET](
+                    checkpoint_path, eval_path, batch_size, seq_len
                 )
-                exit(1)
-            comptime if has_accelerator():
-                run_eval["gpu"](checkpoint_path, eval_path, batch_size, seq_len)
         else:
-            comptime if has_accelerator():
-                run_eval["gpu"](checkpoint_path, eval_path, batch_size, seq_len)
-            else:
-                run_eval["cpu"](checkpoint_path, eval_path, batch_size, seq_len)
+            comptime if GPT2_DTYPE != DType.bfloat16:
+                run_eval["cpu", CPU_CTX_TARGET](
+                    checkpoint_path, eval_path, batch_size, seq_len
+                )
         return
 
     var checkpoint_path = String("log124M/model_19552.bin")
@@ -366,14 +423,13 @@ def main() raises -> None:
     if len(args) > 3:
         seed = UInt64(atol(args[3]))
 
-    comptime if GPT2_DTYPE == DType.bfloat16:
-        if not has_accelerator():
-            print("bf16 build supports only the GPU target (CPU stays fp32).")
-            exit(1)
+    if _use_gpu():
         comptime if has_accelerator():
-            run_infer["gpu"](checkpoint_path, gen_max_length, seed)
+            run_infer["gpu", GPU_CTX_TARGET](
+                checkpoint_path, gen_max_length, seed
+            )
     else:
-        comptime if has_accelerator():
-            run_infer["gpu"](checkpoint_path, gen_max_length, seed)
-        else:
-            run_infer["cpu"](checkpoint_path, gen_max_length, seed)
+        comptime if GPT2_DTYPE != DType.bfloat16:
+            run_infer["cpu", CPU_CTX_TARGET](
+                checkpoint_path, gen_max_length, seed
+            )

@@ -2,20 +2,20 @@ from extensibility import register
 from extensibility import InputTensor
 from max.gpu.host import DeviceContext
 from std.math import ceildiv, exp, log
-from max.gpu.host import DeviceAttribute
 from std.sys import simd_width_of, align_of
 from max.gpu.host.info import is_cpu, is_gpu
 from extensibility.managed_tensor_slice import (
     _MutableInputTensor as MutableInputTensor,
 )
-from std.sys._assembly import inlined_assembly
 from std.runtime import parallelism_level
 from std.algorithm import vectorize
 from max.gpu import block_idx, grid_dim, thread_idx
 from max.gpu import barrier
-from max.gpu.primitives import block
 
-from llmm.vendor import HAS_CUBLAS
+from llmm.hal.reduce import BlockReducer, OnlineSoftmax, fast_exp
+from llmm.hal.launch import DeviceInfo, grid_rows
+from llmm.vendor import ctx_target_name, as_input_tensor, as_mutable_tensor
+from extensibility import Input, MutableInput, TileTensorable
 from llmm.profiler import traced_parallelize
 from llmm.memory import ImmutKernelPtr, MutKernelPtr
 from llmm.softmax import softmax_phase_1_and_2_cpu, softmax_phase_1_and_2_gpu
@@ -25,55 +25,6 @@ from llmm.softmax import softmax_phase_1_and_2_cpu, softmax_phase_1_and_2_gpu
 # ===----------------------------------------------------------------------=== #
 
 comptime UNROLL = 4
-comptime LOG2_E = Scalar[DType.float32](1.4426950408889634)
-
-
-# ===----------------------------------------------------------------------=== #
-# Fast Exponential Approximations
-# ===----------------------------------------------------------------------=== #
-
-
-@always_inline
-def _fast_exp2[
-    width: Int
-](x: SIMD[DType.float32, width]) -> SIMD[DType.float32, width]:
-    # Hardware ex2.approx.f32 (what CUDA's __expf/__exp2f compile to) via inline
-    # PTX — Mojo's exp/exp2 are accurate polynomials (~10× the ops). Per-lane.
-    var out = SIMD[DType.float32, width](0)
-
-    comptime for i in range(width):
-        out[i] = inlined_assembly[
-            "ex2.approx.f32 $0, $1;",
-            Float32,
-            constraints="=f,f",
-            has_side_effect=False,
-        ](x[i])
-    return out
-
-
-@always_inline
-def _fast_exp[
-    width: Int
-](x: SIMD[DType.float32, width]) -> SIMD[DType.float32, width]:
-    return _fast_exp2(x * LOG2_E)
-
-
-@always_inline
-def _classifier_exp[
-    width: Int
-](x: SIMD[DType.float32, width]) -> SIMD[DType.float32, width]:
-    # NVIDIA (HAS_CUBLAS=True): hardware ex2.approx.f32 via inline PTX, the
-    # same approximation __expf uses in CUDA — about 10× fewer ops than the
-    # accurate polynomial and within ~1 ULP for softmax inputs.
-    # Metal / portable (HAS_CUBLAS=False): accurate `exp` polynomial, already
-    # used on the scalar ragged edge and the CPU path. Mathematically identical
-    # (exp2(x*LOG2_E) == exp(x)); slightly slower but fully portable.
-    # The inline PTX assembly in _fast_exp2 does NOT compile on Metal —
-    # HAS_CUBLAS must be False to exclude it (guaranteed by vendor.mojo).
-    comptime if HAS_CUBLAS:
-        return _fast_exp(x)
-    else:
-        return exp(x)
 
 
 # ===----------------------------------------------------------------------=== #
@@ -163,8 +114,7 @@ def fused_classifier_cpu[
     var rows_per_worker = ceildiv(total, max_workers)
     var num_workers = ceildiv(total, rows_per_worker)
 
-    @__parameter
-    def _worker(w: Int):
+    def _worker(w: Int) {imm}:
         var base = w * rows_per_worker
         var count = min(rows_per_worker, total - base)
         for local in range(count):
@@ -179,7 +129,7 @@ def fused_classifier_cpu[
                 Int(vocab_size_padded),
             )
 
-    traced_parallelize["fused_classifier", _worker](num_workers)
+    traced_parallelize["fused_classifier"](_worker, num_workers)
 
 
 @always_inline
@@ -246,7 +196,7 @@ def _fused_classifier_gpu[
                         .unsafe_load[width=width, alignment=align]()
                         .cast[DType.float32]()
                     )
-                    var p = _classifier_exp(x - m_vec) * inv_s_vec
+                    var p = fast_exp(x - m_vec) * inv_s_vec
                     var d = p * d_loss_vec
                     if (
                         lane_base <= target_idx
@@ -322,7 +272,7 @@ def fused_classifier[
     vocab_size: Int64,  # Our V
     vocab_size_padded: Int64,  # Our Vp
     ctx: DeviceContext,
-) capturing raises:
+) raises:
     comptime if is_cpu[target]():
         comptime simd_width = simd_width_of[dtype]()
         fused_classifier_cpu[dtype, simd_width, write_d_logits](
@@ -340,13 +290,9 @@ def fused_classifier[
         # (matching llm.c's fused_classifier_kernel5) — one block reduces the full
         # V=50k row, so more threads = a faster per-row softmax + gradient pass.
         comptime BLOCK_SIZE = 1024
-        comptime SM_OVERPROVISION = 32
         var device_ctx = ctx
         var num_rows = Int(batch_size * seq_len)
-        var num_sm = device_ctx.get_attribute(
-            DeviceAttribute.MULTIPROCESSOR_COUNT
-        )
-        var num_blocks = max(min(num_rows, SM_OVERPROVISION * num_sm), 1)
+        var num_blocks = grid_rows(DeviceInfo.get(device_ctx), num_rows)
 
         # 8-wide (128-bit) vectorized loads/stores like llm.c's x128.
         comptime gpu_kernel = fused_classifier_gpu[
@@ -433,7 +379,7 @@ def _chunk_merge(
 ) -> Tuple[Scalar[DType.float32], Scalar[DType.float32]]:
     """Online-softmax merge of a running (max, sum-exp) pair with one tile's
     pair. Both `exp` arguments are <= 0 by construction, so neither factor can
-    overflow; an empty tile arrives as (MIN_FINITE, 0) and is absorbed as a
+    overflow; an empty tile arrives as (min_finite, 0) and is absorbed as a
     no-op."""
     var m_new = max(m_run, m_tile)
     var s_new = s_run * exp(m_run - m_new) + s_tile * exp(m_tile - m_new)
@@ -458,8 +404,7 @@ def chunked_ce_pass1_cpu[
     var rows_per_worker = ceildiv(num_rows, max_workers)
     var num_workers = ceildiv(num_rows, rows_per_worker)
 
-    @__parameter
-    def _worker(w: Int):
+    def _worker(w: Int) {imm}:
         var lo = w * rows_per_worker
         var count = min(rows_per_worker, num_rows - lo)
         for local in range(count):
@@ -471,7 +416,7 @@ def chunked_ce_pass1_cpu[
             # leading dimension is an arbitrary runtime value. An aligned load
             # off a misaligned base faults.
             var base = row * tile_ld
-            var m_tile = Scalar[DType.float32].MIN_FINITE
+            var m_tile = Scalar[DType.float32].min_finite
             var s_tile = Scalar[DType.float32](0)
             for c in range(valid_cols):
                 var x = tile_ptr[unsafe_offset=base + c].cast[DType.float32]()
@@ -497,7 +442,7 @@ def chunked_ce_pass1_cpu[
                     unsafe_offset=row * tile_ld + (t - tile_start)
                 ].cast[DType.float32]()
 
-    traced_parallelize["chunked_ce_pass1", _worker](num_workers)
+    traced_parallelize["chunked_ce_pass1"](_worker, num_workers)
 
 
 def chunked_ce_pass1_gpu[
@@ -521,7 +466,7 @@ def chunked_ce_pass1_gpu[
     var valid_cols = Int(valid_cols_arg)
     var first = Int(first_arg)
     var tid = Int(thread_idx.x)
-    # One block per row, grid-strided. `block.max`/`block.sum` synchronize the
+    # One block per row, grid-strided. the block reductions synchronize the
     # whole block, so every thread must take the same number of trips — the
     # grid stride guarantees that.
     for row in range(Int(block_idx.x), num_rows, Int(grid_dim.x)):
@@ -529,17 +474,14 @@ def chunked_ce_pass1_gpu[
         # Scalar, block-strided (hence coalesced) reads. Deliberately NOT the
         # 128-bit vectorized form used on the full-row path: a tile's leading
         # dimension is a runtime value with no alignment guarantee.
-        var m_t = Scalar[DType.float32].MIN_FINITE
-        var s_t = Scalar[DType.float32](0)
+        var sm = OnlineSoftmax[1]()
         for c in range(tid, valid_cols, BLOCK_SIZE):
-            var x = tile_ptr[unsafe_offset=base + c].cast[DType.float32]()
-            var nm = max(m_t, x)
-            s_t = s_t * exp(m_t - nm) + exp(x - nm)
-            m_t = nm
-
-        var m_tile = block.max[block_size=BLOCK_SIZE](m_t)
-        s_t = s_t * exp(m_t - m_tile)
-        var s_tile = block.sum[block_size=BLOCK_SIZE](s_t)
+            sm.update_scalar(
+                tile_ptr[unsafe_offset=base + c].cast[DType.float32]()
+            )
+        var stats = sm.reduce[BlockReducer[BLOCK_SIZE]]()
+        var m_tile = stats[0]
+        var s_tile = stats[1]
 
         if tid == 0:
             if first != 0:
@@ -577,7 +519,7 @@ def chunked_ce_pass1[
     valid_cols: Int,
     first: Bool,
     ctx: DeviceContext,
-) capturing raises:
+) raises:
     """Fold vocab tile `[tile_start, tile_start + valid_cols)` — held
     contiguously as `[num_rows, tile_ld]` — into the running per-row max
     `m_ptr` and sum-exp `s_ptr`, and capture the target column's logit into
@@ -602,12 +544,8 @@ def chunked_ce_pass1[
         )
     elif is_gpu[target]():
         comptime BLOCK_SIZE = 256
-        comptime SM_OVERPROVISION = 32
         var device_ctx = ctx
-        var num_sm = device_ctx.get_attribute(
-            DeviceAttribute.MULTIPROCESSOR_COUNT
-        )
-        var num_blocks = max(min(num_rows, SM_OVERPROVISION * num_sm), 1)
+        var num_blocks = grid_rows(DeviceInfo.get(device_ctx), num_rows)
         comptime k = chunked_ce_pass1_gpu[dtype, BLOCK_SIZE]
         var compiled = device_ctx.compile_function[k]()
         device_ctx.enqueue_function(
@@ -662,7 +600,7 @@ def chunked_ce_loss[
     xt_ptr: ImmutKernelPtr[DType.float32],
     num_rows: Int,
     ctx: DeviceContext,
-) capturing raises:
+) raises:
     """`losses[row] = log(s) + m - x_target`, bit-for-bit the expression
     `_fused_classifier_*` evaluates once it has the row's (max, sum-exp)."""
     comptime if is_cpu[target]():
@@ -713,8 +651,7 @@ def chunked_ce_pass2_cpu[
     var rows_per_worker = ceildiv(num_rows, max_workers)
     var num_workers = ceildiv(num_rows, rows_per_worker)
 
-    @__parameter
-    def _worker(w: Int):
+    def _worker(w: Int) {imm}:
         var lo = w * rows_per_worker
         var count = min(rows_per_worker, num_rows - lo)
         for local in range(count):
@@ -738,7 +675,7 @@ def chunked_ce_pass2_cpu[
             for c in range(valid_cols, tile_ld):
                 tile_ptr[unsafe_offset=base + c] = Scalar[dtype](0)
 
-    traced_parallelize["chunked_ce_pass2", _worker](num_workers)
+    traced_parallelize["chunked_ce_pass2"](_worker, num_workers)
 
 
 def chunked_ce_pass2_gpu[
@@ -769,7 +706,9 @@ def chunked_ce_pass2_gpu[
         for c in range(tid, tile_ld, BLOCK_SIZE):
             if c < valid_cols:
                 var x = tile_ptr[unsafe_offset=base + c].cast[DType.float32]()
-                var p = _classifier_exp[1](x - m_row) * inv_s
+                var p = (
+                    fast_exp[1](SIMD[DType.float32, 1](x - m_row))[0] * inv_s
+                )
                 var d = p * d_loss
                 if tile_start + c == tgt:
                     d = d - d_loss
@@ -793,7 +732,7 @@ def chunked_ce_pass2[
     tile_start: Int,
     valid_cols: Int,
     ctx: DeviceContext,
-) capturing raises:
+) raises:
     """Overwrite one RECOMPUTED logits tile with that tile's dlogits, using the
     finished per-row (max, sum-exp) from pass 1.
 
@@ -815,12 +754,8 @@ def chunked_ce_pass2[
         )
     elif is_gpu[target]():
         comptime BLOCK_SIZE = 256
-        comptime SM_OVERPROVISION = 32
         var device_ctx = ctx
-        var num_sm = device_ctx.get_attribute(
-            DeviceAttribute.MULTIPROCESSOR_COUNT
-        )
-        var num_blocks = max(min(num_rows, SM_OVERPROVISION * num_sm), 1)
+        var num_blocks = grid_rows(DeviceInfo.get(device_ctx), num_rows)
         comptime k = chunked_ce_pass2_gpu[dtype, BLOCK_SIZE]
         var compiled = device_ctx.compile_function[k]()
         device_ctx.enqueue_function(
@@ -849,22 +784,23 @@ def chunked_ce_pass2[
 @register("fused_classifier")
 struct FusedClassifier:
     @staticmethod
-    def execute[
-        dtype: DType,
-        target: StaticString,
-    ](
-        logits: MutableInputTensor[dtype=dtype, rank=1, static_spec=...],
-        losses: MutableInputTensor[
-            dtype=DType.float32, rank=1, static_spec=...
-        ],
-        d_losses: InputTensor[dtype=DType.float32, rank=1, static_spec=...],
-        targets: InputTensor[dtype=DType.int32, rank=1, static_spec=...],
+    def execute(
+        logits_arg: Some[MutableInput & TileTensorable],
+        losses_arg: Some[MutableInput & TileTensorable],
+        d_losses_arg: Some[Input & TileTensorable],
+        targets_arg: Some[Input & TileTensorable],
         batch_size: Int64,  # Our B
         seq_len: Int64,  # Our T
         vocab_size: Int64,  # Our V
         vocab_size_padded: Int64,  # Our Vp
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
+        comptime dtype = type_of(logits_arg).dtype
+        var logits = as_mutable_tensor[dtype, 1](logits_arg)
+        var losses = as_mutable_tensor[DType.float32, 1](losses_arg)
+        var d_losses = as_input_tensor[DType.float32, 1](d_losses_arg)
+        var targets = as_input_tensor[DType.int32, 1](targets_arg)
+        comptime target = ctx_target_name[ctx.target]()
         if vocab_size > vocab_size_padded:
             raise Error("vocab_size must not exceed vocab_size_padded")
         if logits.size() != Int(batch_size * seq_len * vocab_size_padded):
@@ -900,21 +836,21 @@ struct FusedClassifier:
 @register("fused_classifier_fwd")
 struct FusedClassifierFwd:
     @staticmethod
-    def execute[
-        dtype: DType,
-        target: StaticString,
-    ](
-        losses: MutableInputTensor[
-            dtype=DType.float32, rank=1, static_spec=...
-        ],
-        logits: InputTensor[dtype=dtype, rank=1, static_spec=...],
-        targets: InputTensor[dtype=DType.int32, rank=1, static_spec=...],
+    def execute(
+        losses_arg: Some[MutableInput & TileTensorable],
+        logits_arg: Some[Input & TileTensorable],
+        targets_arg: Some[Input & TileTensorable],
         batch_size: Int64,  # Our B
         seq_len: Int64,  # Our T
         vocab_size: Int64,  # Our V
         vocab_size_padded: Int64,  # Our Vp
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
+        comptime dtype = type_of(logits_arg).dtype
+        var losses = as_mutable_tensor[DType.float32, 1](losses_arg)
+        var logits = as_input_tensor[dtype, 1](logits_arg)
+        var targets = as_input_tensor[DType.int32, 1](targets_arg)
+        comptime target = ctx_target_name[ctx.target]()
         if vocab_size > vocab_size_padded:
             raise Error("vocab_size must not exceed vocab_size_padded")
         if logits.size() != Int(batch_size * seq_len * vocab_size_padded):

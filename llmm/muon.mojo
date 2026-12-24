@@ -24,8 +24,7 @@ from extensibility.managed_tensor_slice import (
 from max.gpu.host import DeviceContext
 from max.gpu.host.info import is_cpu, is_gpu
 from max.gpu import block_idx, thread_idx
-from max.gpu.primitives import block
-from std.atomic import Atomic
+from llmm.hal.reduce import BlockReducer, atomic_add_per_block
 from std.math import sqrt, ceildiv
 from std.sys import is_defined, get_defined_int, align_of
 
@@ -36,6 +35,8 @@ from llmm.memory import (
 )
 from llmm.rng_device import rng_step_counter, sr_cast_bf16
 from llmm.vendor import HAS_CUBLAS
+from llmm.vendor import ctx_target_name, as_input_tensor, as_mutable_tensor
+from extensibility import Input, MutableInput, TileTensorable
 from llmm.matmul import _matmul_cublaslt
 
 # Quintic Newton-Schulz coefficients (Jordan et al.).
@@ -256,9 +257,10 @@ def muon_momentum_gpu[
         xp.unsafe_offset(i).unsafe_store[alignment=al_x](xb)
         var xf = xb.cast[DType.float32]()
         acc = (xf * xf).reduce_add()
-    var s = block.sum[block_size=BLOCK](acc)
-    if tid == 0:
-        _ = Atomic[Float32].fetch_add(norms_ptr.unsafe_offset(mat), s)
+    # One block reduction, then one atomic add per block. fp32 atomics change
+    # the add order from run to run: Muon's norm is NOT bit-deterministic (the
+    # choice is explicit at the call site).
+    atomic_add_per_block[BlockReducer[BLOCK]](norms_ptr.unsafe_offset(mat), acc)
 
 
 def muon_normalize_gpu[
@@ -852,18 +854,21 @@ struct MuonUpdate:
     @staticmethod
     def execute[
         dtype: DType,
-        target: StaticString,
     ](
-        params: MutableInputTensor[dtype=dtype, rank=2, static_spec=...],
-        m: MutableInputTensor[dtype=DType.float32, rank=2, static_spec=...],
+        params_arg: Some[MutableInput & TileTensorable],
+        m_arg: Some[MutableInput & TileTensorable],
         t: UInt32,
-        grads: InputTensor[dtype=dtype, rank=2, static_spec=...],
+        grads_arg: Some[Input & TileTensorable],
         learning_rate: Scalar[dtype],
         momentum: Scalar[dtype],
         weight_decay: Scalar[dtype],
         grad_scale: Scalar[dtype],
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
+        var params = as_mutable_tensor[dtype, 2](params_arg)
+        var m = as_mutable_tensor[DType.float32, 2](m_arg)
+        var grads = as_input_tensor[dtype, 2](grads_arg)
+        comptime target = ctx_target_name[ctx.target]()
         var rows = Int(params.shape()[0])
         var cols = Int(params.shape()[1])
         if Int(grads.shape()[0]) != rows or Int(grads.shape()[1]) != cols:

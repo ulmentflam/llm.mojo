@@ -11,6 +11,7 @@ from std.sys import has_accelerator
 from std.testing import assert_equal, assert_true, TestSuite
 
 from max.algorithm import sync_parallelize
+from llmm.vendor import CPU_CTX_TARGET, GPU_CTX_TARGET
 from max.gpu.host import DeviceContext
 
 from llmm.vendor import (
@@ -21,7 +22,7 @@ from llmm.memory import MutKernelPtr, ImmutKernelPtr, MutMemPtr, heap_alloc
 from llmm.attention import attention_fwd
 from llmm.qk_clip import qk_clip_apply
 from llmm.zero import CpuCoordinator
-from _gpu_test_common import shared_gpu_ctx
+from _gpu_test_common import HAS_TEST_GPU, shared_gpu_ctx
 from train_gpt2 import GPT2, GPT2_DTYPE, QK_NORM, UNTIED_HEAD
 
 
@@ -130,18 +131,38 @@ def _apply_case[dtype: DType, has_master: Bool]() raises:
             )
 
 
-def test_qk_clip_apply_fp32_in_place() raises:
+def _gpu_body_qk_clip_apply_fp32_in_place[on: Bool]() raises:
     if not has_gpu_accelerator():
         print("SKIP test_qk_clip_apply_fp32_in_place: needs a GPU")
         return
     _apply_case[DType.float32, False]()
 
 
-def test_qk_clip_apply_bf16_master() raises:
+def test_qk_clip_apply_fp32_in_place() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_qk_clip_apply_fp32_in_place[True]()
+    else:
+        print(
+            "SKIP tests/test_qk_clip.mojo::test_qk_clip_apply_fp32_in_place:"
+            " needs an NVIDIA or Apple GPU"
+        )
+
+
+def _gpu_body_qk_clip_apply_bf16_master[on: Bool]() raises:
     if not has_gpu_accelerator():
         print("SKIP test_qk_clip_apply_bf16_master: needs a GPU")
         return
     _apply_case[DType.bfloat16, True]()
+
+
+def test_qk_clip_apply_bf16_master() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_qk_clip_apply_bf16_master[True]()
+    else:
+        print(
+            "SKIP tests/test_qk_clip.mojo::test_qk_clip_apply_bf16_master:"
+            " needs an NVIDIA or Apple GPU"
+        )
 
 
 def _qv(which: Int, b: Int, h: Int, t: Int, d: Int) -> Float32:
@@ -294,14 +315,24 @@ def _softmax_head_max_case[T: Int]() raises:
     assert_true(Float64(hm[0]) < 15.0, "above-diagonal logit counted")
 
 
-def test_softmax_head_max_vector_kernel() raises:
+def _gpu_body_softmax_head_max_vector_kernel[on: Bool]() raises:
     if not has_gpu_accelerator():
         print("SKIP test_softmax_head_max_vector_kernel: needs a GPU")
         return
     _softmax_head_max_case[16]()  # T multiple of the bf16 SIMD width
 
 
-def test_softmax_head_max_scalar_kernel() raises:
+def test_softmax_head_max_vector_kernel() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_softmax_head_max_vector_kernel[True]()
+    else:
+        print(
+            "SKIP tests/test_qk_clip.mojo::test_softmax_head_max_vector_kernel:"
+            " needs an NVIDIA or Apple GPU"
+        )
+
+
+def _gpu_body_softmax_head_max_scalar_kernel[on: Bool]() raises:
     if not has_gpu_accelerator():
         print("SKIP test_softmax_head_max_scalar_kernel: needs a GPU")
         return
@@ -346,6 +377,16 @@ comptime NUM_PARAMS = (
 comptime MODEL_PARAMS = NUM_PARAMS + (GV * GC if UNTIED_HEAD else 0)
 comptime HOT_L = 1
 comptime HOT_H = 1
+
+
+def test_softmax_head_max_scalar_kernel() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_softmax_head_max_scalar_kernel[True]()
+    else:
+        print(
+            "SKIP tests/test_qk_clip.mojo::test_softmax_head_max_scalar_kernel:"
+            " needs an NVIDIA or Apple GPU"
+        )
 
 
 def _write_tiny_checkpoint() raises:
@@ -397,7 +438,7 @@ def _fill_batch(
         y[unsafe_offset=i] = Int32((i * 29 + 11 + seed * 3) % GV)
 
 
-def test_gpt2_qk_clip_end_to_end() raises:
+def _gpu_body_gpt2_qk_clip_end_to_end[on: Bool]() raises:
     """Enable -> forward/backward (max survives backward; eval forwards do not
     leak into it; micro-steps max-accumulate and micro-step 0 resets) ->
     qk_clip_step (only the hot head's Q/K rows + biases scale, by
@@ -423,7 +464,9 @@ def test_gpt2_qk_clip_end_to_end() raises:
         _fill_batch(xa, ya, 0)
         _fill_batch(xb, yb, 1)
         var ctx = shared_gpu_ctx()
-        var model = GPT2["gpu", 1](CKPT, rank=0, zero_stage=0, ctx=ctx)
+        var model = GPT2["gpu", GPU_CTX_TARGET, 1](
+            CKPT, rank=0, zero_stage=0, ctx=ctx
+        )
         _remove_tiny_checkpoint()
         assert_equal(model.num_parameters, MODEL_PARAMS)
         model.enable_qk_clip(TAU)
@@ -432,8 +475,7 @@ def test_gpt2_qk_clip_end_to_end() raises:
         var params = ctx.enqueue_create_host_buffer[GPT2_DTYPE](MODEL_PARAMS)
         ctx.synchronize()
 
-        @__parameter
-        def read_hm() raises -> List[Float32]:
+        def read_hm() raises {imm} -> List[Float32]:
             model.ctx.synchronize()
             model.head_max_buf.enqueue_copy_to(hm)
             ctx.synchronize()
@@ -564,6 +606,16 @@ comptime MTAU = Float32(5.0)
 comptime NOT_OWNED = Float32(-1.0e30)
 
 
+def test_gpt2_qk_clip_end_to_end() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_gpt2_qk_clip_end_to_end[True]()
+    else:
+        print(
+            "SKIP tests/test_qk_clip.mojo::test_gpt2_qk_clip_end_to_end: needs"
+            " an NVIDIA or Apple GPU"
+        )
+
+
 def _planted(rank: Int, i: Int) -> Float32:
     """Rank `rank`'s planted max for head slot i = layer * NH + head. Differs
     across ranks; the global max is [5, 20, 9, 4.5] at W=4 and [3, 20, 6, 4.5]
@@ -634,8 +686,8 @@ def _mclip_train[
 
     def _run_rank(rank: Int) {imm}:
         try:
-            var ctx = DeviceContext(api="cpu")
-            var model = GPT2["cpu", W](
+            var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
+            var model = GPT2["cpu", CPU_CTX_TARGET, W](
                 path,
                 rank,
                 stage,
@@ -783,7 +835,7 @@ def _mclip_case[W: Int](stage: Int) raises:
     var want = heap_alloc[Float32](n)
     for i in range(n):
         want[unsafe_offset=i] = unclipped[unsafe_offset=i]
-    var cctx = DeviceContext(api="cpu")
+    var cctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
     qk_clip_apply[DType.float32, "cpu"](
         rebind[MutKernelPtr[DType.float32]](want.as_unsafe_any_origin()),
         rebind[MutKernelPtr[DType.float32]](want.as_unsafe_any_origin()),

@@ -14,6 +14,7 @@
 # `flock -w 10800 /tmp/llmm-gpu.lock -c 'pixi run mojo run -I . tests/test_amax.mojo'`.
 # ===----------------------------------------------------------------------=== #
 
+from _gpu_test_common import HAS_TEST_GPU
 from max.gpu.host import DeviceContext, DeviceBuffer
 from llmm.vendor import (
     has_nvidia_gpu_accelerator,
@@ -149,7 +150,7 @@ def test_format_max_e2m1_seam() raises:
 # ===----------------------------------------------------------------------=== #
 
 
-def test_compute_amax_bf16_basic() raises:
+def _gpu_body_compute_amax_bf16_basic[on: Bool]() raises:
     if not has_gpu_accelerator():
         print(
             "SKIP tests/test_amax.mojo::test_compute_amax_bf16_basic: needs an"
@@ -168,7 +169,17 @@ def test_compute_amax_bf16_basic() raises:
     assert_almost_equal(amax, Float32(7.5), atol=1e-3)
 
 
-def test_compute_amax_fp32_basic() raises:
+def test_compute_amax_bf16_basic() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_compute_amax_bf16_basic[True]()
+    else:
+        print(
+            "SKIP tests/test_amax.mojo::test_compute_amax_bf16_basic: needs an"
+            " NVIDIA or Apple GPU"
+        )
+
+
+def _gpu_body_compute_amax_fp32_basic[on: Bool]() raises:
     if not has_gpu_accelerator():
         print(
             "SKIP tests/test_amax.mojo::test_compute_amax_fp32_basic: needs an"
@@ -193,7 +204,17 @@ def test_compute_amax_fp32_basic() raises:
     assert_almost_equal(amax, Float32(100.0), atol=1e-4)
 
 
-def test_compute_amax_large_tensor() raises:
+def test_compute_amax_fp32_basic() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_compute_amax_fp32_basic[True]()
+    else:
+        print(
+            "SKIP tests/test_amax.mojo::test_compute_amax_fp32_basic: needs an"
+            " NVIDIA or Apple GPU"
+        )
+
+
+def _gpu_body_compute_amax_large_tensor[on: Bool]() raises:
     # Exercise the multi-block grid-stride reduction path (not just a
     # single-block toy size) so the two-kernel partial/aggregate structure is
     # actually tested, not just its degenerate 1-block case.
@@ -228,7 +249,17 @@ def test_compute_amax_large_tensor() raises:
     assert_almost_equal(amax, Float32(42.0), atol=1e-3)
 
 
-def test_compute_amax_all_zero() raises:
+def test_compute_amax_large_tensor() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_compute_amax_large_tensor[True]()
+    else:
+        print(
+            "SKIP tests/test_amax.mojo::test_compute_amax_large_tensor: needs"
+            " an NVIDIA or Apple GPU"
+        )
+
+
+def _gpu_body_compute_amax_all_zero[on: Bool]() raises:
     if not has_gpu_accelerator():
         print(
             "SKIP tests/test_amax.mojo::test_compute_amax_all_zero: needs an"
@@ -246,7 +277,17 @@ def test_compute_amax_all_zero() raises:
     assert_true(not isinf(amax))
 
 
-def test_compute_amax_nan_detection() raises:
+def test_compute_amax_all_zero() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_compute_amax_all_zero[True]()
+    else:
+        print(
+            "SKIP tests/test_amax.mojo::test_compute_amax_all_zero: needs an"
+            " NVIDIA or Apple GPU"
+        )
+
+
+def _gpu_body_compute_amax_nan_detection[on: Bool]() raises:
     if not has_gpu_accelerator():
         print(
             "SKIP tests/test_amax.mojo::test_compute_amax_nan_detection: needs"
@@ -262,7 +303,17 @@ def test_compute_amax_nan_detection() raises:
     assert_true(isnan(amax))
 
 
-def test_compute_amax_inf_detection() raises:
+def test_compute_amax_nan_detection() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_compute_amax_nan_detection[True]()
+    else:
+        print(
+            "SKIP tests/test_amax.mojo::test_compute_amax_nan_detection: needs"
+            " an NVIDIA or Apple GPU"
+        )
+
+
+def _gpu_body_compute_amax_inf_detection[on: Bool]() raises:
     if not has_gpu_accelerator():
         print(
             "SKIP tests/test_amax.mojo::test_compute_amax_inf_detection: needs"
@@ -278,7 +329,17 @@ def test_compute_amax_inf_detection() raises:
     assert_true(isnan(amax))
 
 
-def test_compute_amax_determinism() raises:
+def test_compute_amax_inf_detection() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_compute_amax_inf_detection[True]()
+    else:
+        print(
+            "SKIP tests/test_amax.mojo::test_compute_amax_inf_detection: needs"
+            " an NVIDIA or Apple GPU"
+        )
+
+
+def _gpu_body_compute_amax_determinism[on: Bool]() raises:
     if not has_gpu_accelerator():
         print(
             "SKIP tests/test_amax.mojo::test_compute_amax_determinism: needs an"
@@ -299,7 +360,17 @@ def test_compute_amax_determinism() raises:
 # ===----------------------------------------------------------------------=== #
 
 
-def test_update_scale_warmup_uses_current_amax() raises:
+def test_compute_amax_determinism() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_compute_amax_determinism[True]()
+    else:
+        print(
+            "SKIP tests/test_amax.mojo::test_compute_amax_determinism: needs an"
+            " NVIDIA or Apple GPU"
+        )
+
+
+def _gpu_body_update_scale_warmup_uses_current_amax[on: Bool]() raises:
     # Per docs/ai/fp8_training_design.md §1.3: during warmup (the first
     # `amax_history_len` calls), scale is derived from *this* call's amax,
     # not history — even when history would suggest something different.
@@ -333,7 +404,17 @@ def test_update_scale_warmup_uses_current_amax() raises:
         assert_almost_equal(scale, expected, rtol=1e-5)
 
 
-def test_update_scale_steady_state_uses_history_max() raises:
+def test_update_scale_warmup_uses_current_amax() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_update_scale_warmup_uses_current_amax[True]()
+    else:
+        print(
+            "SKIP tests/test_amax.mojo::test_update_scale_warmup_uses_current_amax:"
+            " needs an NVIDIA or Apple GPU"
+        )
+
+
+def _gpu_body_update_scale_steady_state_uses_history_max[on: Bool]() raises:
     # After warmup (H=4), the scale must come from max(history), *not* the
     # just-pushed current-step amax — this is what makes it "delayed".
     if not has_gpu_accelerator():
@@ -373,7 +454,17 @@ def test_update_scale_steady_state_uses_history_max() raises:
     assert_almost_equal(scale, expected, rtol=1e-5)
 
 
-def test_update_scale_margin() raises:
+def test_update_scale_steady_state_uses_history_max() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_update_scale_steady_state_uses_history_max[True]()
+    else:
+        print(
+            "SKIP tests/test_amax.mojo::test_update_scale_steady_state_uses_history_max:"
+            " needs an NVIDIA or Apple GPU"
+        )
+
+
+def _gpu_body_update_scale_margin[on: Bool]() raises:
     # scale = fmt_max / (amax / 2^margin) = fmt_max * 2^margin / amax.
     if not has_gpu_accelerator():
         print(
@@ -394,7 +485,17 @@ def test_update_scale_margin() raises:
     assert_almost_equal(scale, expected, rtol=1e-5)
 
 
-def test_update_scale_e5m2_format_max() raises:
+def test_update_scale_margin() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_update_scale_margin[True]()
+    else:
+        print(
+            "SKIP tests/test_amax.mojo::test_update_scale_margin: needs an"
+            " NVIDIA or Apple GPU"
+        )
+
+
+def _gpu_body_update_scale_e5m2_format_max[on: Bool]() raises:
     if not has_gpu_accelerator():
         print(
             "SKIP tests/test_amax.mojo::test_update_scale_e5m2_format_max:"
@@ -414,7 +515,17 @@ def test_update_scale_e5m2_format_max() raises:
     assert_almost_equal(scale, expected, rtol=1e-5)
 
 
-def test_update_scale_all_zero_amax_no_div_by_zero() raises:
+def test_update_scale_e5m2_format_max() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_update_scale_e5m2_format_max[True]()
+    else:
+        print(
+            "SKIP tests/test_amax.mojo::test_update_scale_e5m2_format_max:"
+            " needs an NVIDIA or Apple GPU"
+        )
+
+
+def _gpu_body_update_scale_all_zero_amax_no_div_by_zero[on: Bool]() raises:
     if not has_gpu_accelerator():
         print(
             "SKIP tests/test_amax.mojo::test_update_scale_all_zero_amax_no_div_by_zero:"
@@ -436,7 +547,17 @@ def test_update_scale_all_zero_amax_no_div_by_zero() raises:
     assert_almost_equal(scale, Float32(1.0), atol=1e-6)
 
 
-def test_update_scale_nan_amax_no_nan_scale() raises:
+def test_update_scale_all_zero_amax_no_div_by_zero() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_update_scale_all_zero_amax_no_div_by_zero[True]()
+    else:
+        print(
+            "SKIP tests/test_amax.mojo::test_update_scale_all_zero_amax_no_div_by_zero:"
+            " needs an NVIDIA or Apple GPU"
+        )
+
+
+def _gpu_body_update_scale_nan_amax_no_nan_scale[on: Bool]() raises:
     if not has_gpu_accelerator():
         print(
             "SKIP tests/test_amax.mojo::test_update_scale_nan_amax_no_nan_scale:"
@@ -456,7 +577,17 @@ def test_update_scale_nan_amax_no_nan_scale() raises:
     assert_almost_equal(scale, Float32(1.0), atol=1e-6)
 
 
-def test_update_scale_inf_amax_no_inf_scale() raises:
+def test_update_scale_nan_amax_no_nan_scale() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_update_scale_nan_amax_no_nan_scale[True]()
+    else:
+        print(
+            "SKIP tests/test_amax.mojo::test_update_scale_nan_amax_no_nan_scale:"
+            " needs an NVIDIA or Apple GPU"
+        )
+
+
+def _gpu_body_update_scale_inf_amax_no_inf_scale[on: Bool]() raises:
     if not has_gpu_accelerator():
         print(
             "SKIP tests/test_amax.mojo::test_update_scale_inf_amax_no_inf_scale:"
@@ -476,7 +607,17 @@ def test_update_scale_inf_amax_no_inf_scale() raises:
     assert_almost_equal(scale, Float32(1.0), atol=1e-6)
 
 
-def test_update_scale_ring_buffer_wraps() raises:
+def test_update_scale_inf_amax_no_inf_scale() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_update_scale_inf_amax_no_inf_scale[True]()
+    else:
+        print(
+            "SKIP tests/test_amax.mojo::test_update_scale_inf_amax_no_inf_scale:"
+            " needs an NVIDIA or Apple GPU"
+        )
+
+
+def _gpu_body_update_scale_ring_buffer_wraps[on: Bool]() raises:
     # H = 4. After 8 calls (2 full wraps), the history must hold only the
     # last 4 pushed values -- an early spike must have rotated out.
     if not has_gpu_accelerator():
@@ -524,6 +665,16 @@ def test_update_scale_ring_buffer_wraps() raises:
     assert_almost_equal(scale, expected, rtol=1e-5)
 
 
+def test_update_scale_ring_buffer_wraps() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_update_scale_ring_buffer_wraps[True]()
+    else:
+        print(
+            "SKIP tests/test_amax.mojo::test_update_scale_ring_buffer_wraps:"
+            " needs an NVIDIA or Apple GPU"
+        )
+
+
 def _run_update_scale_sequence(
     ctx: DeviceContext, seq: List[Float32]
 ) raises -> Float32:
@@ -538,7 +689,7 @@ def _run_update_scale_sequence(
     return _read_f32(ctx, state.scale)
 
 
-def test_update_scale_determinism() raises:
+def _gpu_body_update_scale_determinism[on: Bool]() raises:
     if not has_gpu_accelerator():
         print(
             "SKIP tests/test_amax.mojo::test_update_scale_determinism: needs an"
@@ -556,7 +707,17 @@ def test_update_scale_determinism() raises:
     assert_equal(a, b)
 
 
-def test_update_scale_pair_matches_two_separate_calls() raises:
+def test_update_scale_determinism() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_update_scale_determinism[True]()
+    else:
+        print(
+            "SKIP tests/test_amax.mojo::test_update_scale_determinism: needs an"
+            " NVIDIA or Apple GPU"
+        )
+
+
+def _gpu_body_update_scale_pair_matches_two_separate_calls[on: Bool]() raises:
     # update_scale_pair (one kernel launch, two states) must be
     # bit-identical to calling update_scale on each state separately,
     # across a multi-step warmup+steady-state sequence.
@@ -608,6 +769,16 @@ def test_update_scale_pair_matches_two_separate_calls() raises:
     assert_equal(
         _read_f32(ctx, state_b.scale_inv), _read_f32(ctx, paired_b.scale_inv)
     )
+
+
+def test_update_scale_pair_matches_two_separate_calls() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_update_scale_pair_matches_two_separate_calls[True]()
+    else:
+        print(
+            "SKIP tests/test_amax.mojo::test_update_scale_pair_matches_two_separate_calls:"
+            " needs an NVIDIA or Apple GPU"
+        )
 
 
 def main() raises:

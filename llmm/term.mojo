@@ -124,7 +124,8 @@ struct Style(Copyable, ImplicitlyCopyable, Movable):
 def pad_left(text: String, width: Int) -> String:
     var out = text
     while out.byte_length() < width:
-        out = " " + out
+        var padded = " " + out
+        out = padded^
     return out
 
 

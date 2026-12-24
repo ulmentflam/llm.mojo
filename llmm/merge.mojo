@@ -18,6 +18,8 @@ from llmm.head_layout import (
     vectorize_layout_copy,
 )
 from llmm.memory import ImmutKernelPtr, MutKernelPtr
+from llmm.vendor import ctx_target_name, as_input_tensor, as_mutable_tensor
+from extensibility import Input, MutableInput, TileTensorable
 
 
 # ===----------------------------------------------------------------------=== #
@@ -25,7 +27,6 @@ from llmm.memory import ImmutKernelPtr, MutKernelPtr
 # ===----------------------------------------------------------------------=== #
 
 comptime MERGE_GPU_WIDTH = 1
-comptime MERGE_GPU_STREAMING = False
 
 
 # ===----------------------------------------------------------------------=== #
@@ -81,8 +82,7 @@ def _merge_cpu[
     num_heads: Int,
     head_dim: Int,
 ) raises -> None:
-    @__parameter
-    def _worker(bh: Int):
+    def _worker(bh: Int) {imm}:
         for t in range(seq_len):
             _merge_cpu_tile[dtype, width, backward](
                 dst_ptr,
@@ -95,7 +95,7 @@ def _merge_cpu[
                 t,
             )
 
-    traced_parallelize["merge", _worker](batch_size * num_heads)
+    traced_parallelize["merge"](_worker, batch_size * num_heads)
 
 
 # ===----------------------------------------------------------------------=== #
@@ -124,7 +124,6 @@ def merge_gpu[
     BLOCK_SIZE: Int,
     backward: Bool,
     width: Int = 1,
-    streaming: Bool = False,
 ](
     dst_ptr: MutKernelPtr[dtype],
     src_ptr: ImmutKernelPtr[dtype],
@@ -134,7 +133,7 @@ def merge_gpu[
     head_dim: Int64,
     channels: Int64,
 ) -> None:
-    # width=1/streaming=False: one element per thread (already coalesced, max
+    # width=1: one element per thread (already coalesced, max
     # parallelism — vectorizing to width=8 was measured slower; see
     # split.mojo::split_gpu). width>1 threads each own a `width`-wide
     # head_dim-contiguous chunk instead (item 4 experiment) — safe because
@@ -155,7 +154,7 @@ def merge_gpu[
                 Int(channels),
             )
         )
-        layout_copy[dtype, width, backward, streaming](
+        layout_copy[dtype, width, backward](
             dst_ptr,
             src_ptr,
             token_layout_dst_flat_index,
@@ -180,7 +179,6 @@ def merge_fwd_gpu[
         BLOCK_SIZE,
         backward=False,
         width=MERGE_GPU_WIDTH,
-        streaming=MERGE_GPU_STREAMING,
     ](
         dst_ptr,
         src_ptr,
@@ -255,7 +253,6 @@ def merge_bwd_gpu[
         BLOCK_SIZE,
         backward=True,
         width=MERGE_GPU_WIDTH,
-        streaming=MERGE_GPU_STREAMING,
     ](
         d_src_ptr,
         d_dst_ptr,
@@ -346,18 +343,19 @@ def merge_fwd[
 @register("merge_fwd")
 struct MergeFwd:
     @staticmethod
-    def execute[
-        dtype: DType,
-        target: StaticString,
-    ](
-        dst: MutableInputTensor[dtype=dtype, rank=1, static_spec=...],
-        src: InputTensor[dtype=dtype, rank=1, static_spec=...],
+    def execute(
+        dst_arg: Some[MutableInput & TileTensorable],
+        src_arg: Some[Input & TileTensorable],
         batch_size: Int64,
         seq_len: Int64,
         num_heads: Int64,
         head_dim: Int64,
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
+        comptime dtype = type_of(dst_arg).dtype
+        var dst = as_mutable_tensor[dtype, 1](dst_arg)
+        var src = as_input_tensor[dtype, 1](src_arg)
+        comptime target = ctx_target_name[ctx.target]()
         merge_fwd[dtype, target](
             src.unsafe_ptr(),
             dst.unsafe_ptr(),
@@ -439,18 +437,19 @@ def merge_bwd[
 @register("merge_bwd")
 struct MergeBwd:
     @staticmethod
-    def execute[
-        dtype: DType,
-        target: StaticString,
-    ](
-        d_src: MutableInputTensor[dtype=dtype, rank=1, static_spec=...],
-        d_dst: InputTensor[dtype=dtype, rank=1, static_spec=...],
+    def execute(
+        d_src_arg: Some[MutableInput & TileTensorable],
+        d_dst_arg: Some[Input & TileTensorable],
         batch_size: Int64,
         seq_len: Int64,
         num_heads: Int64,
         head_dim: Int64,
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
+        comptime dtype = type_of(d_src_arg).dtype
+        var d_src = as_mutable_tensor[dtype, 1](d_src_arg)
+        var d_dst = as_input_tensor[dtype, 1](d_dst_arg)
+        comptime target = ctx_target_name[ctx.target]()
         merge_bwd[dtype, target](
             d_dst.unsafe_ptr(),
             d_src.unsafe_ptr(),

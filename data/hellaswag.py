@@ -2,7 +2,8 @@
 """
 Downloads and tokenizes the HellaSwag validation split for multiple-choice
 completion-style evaluation.
-- HellaSwag: https://github.com/rowanz/hellaswag
+- HellaSwag: https://github.com/rowanz/hellaswag (blocked; fetched from the
+  Hugging Face mirror https://huggingface.co/datasets/Rowan/hellaswag)
 - The tokenization is the GPT-2 tokenizer via tiktoken.
 
 Each example is a context plus 4 candidate endings; the correct ending is
@@ -21,27 +22,69 @@ import os
 import json
 import argparse
 
-from utils import download_file, get_gpt2_encoding, write_evalfile
+from utils import atomic_output, get_gpt2_encoding, write_evalfile
 
 DATA_CACHE_DIR = os.path.join(os.path.dirname(__file__), ".hellaswag")
 
+# The original rowanz/hellaswag GitHub repo is access-blocked (raw URLs answer
+# 404), so we pull the official parquet mirror from the Hugging Face Hub and
+# convert it to the jsonl schema the original repo used.
+HF_REPO = "Rowan/hellaswag"
 HELLASWAGS = {
-    "train": "https://raw.githubusercontent.com/rowanz/hellaswag/master/data/hellaswag_train.jsonl",
-    "val": "https://raw.githubusercontent.com/rowanz/hellaswag/master/data/hellaswag_val.jsonl",
-    "test": "https://raw.githubusercontent.com/rowanz/hellaswag/master/data/hellaswag_test.jsonl",
+    "train": "data/train-00000-of-00001.parquet",
+    "val": "data/validation-00000-of-00001.parquet",
+    "test": "data/test-00000-of-00001.parquet",
 }
 
 
+def rows_to_jsonl(rows: "list[dict]", out_path: str) -> int:
+    """Write HellaSwag rows (parquet schema) as jsonl; return the row count.
+
+    The parquet stores ``label`` as a string ("0".."3"); the original jsonl
+    (and render_example) use an int. The test split has no labels (empty
+    string), which becomes -1. Written atomically (see utils.atomic_output).
+    """
+    n = 0
+    with atomic_output(out_path) as f:
+        for row in rows:
+            label = row["label"]
+            label = int(label) if str(label).strip() != "" else -1
+            example = {
+                "ind": int(row["ind"]),
+                "activity_label": row["activity_label"],
+                "ctx_a": row["ctx_a"],
+                "ctx_b": row["ctx_b"],
+                "ctx": row["ctx"],
+                "split": row["split"],
+                "split_type": row["split_type"],
+                "label": label,
+                "endings": list(row["endings"]),
+                "source_id": row["source_id"],
+            }
+            f.write(json.dumps(example) + "\n")
+            n += 1
+        if n == 0:
+            raise RuntimeError(f"no rows to write to {out_path}")
+    return n
+
+
 def download(split: str) -> None:
-    """Downloads the HellaSwag jsonl for the given split to DATA_CACHE_DIR."""
+    """Fetch the HellaSwag split from the HF mirror into DATA_CACHE_DIR as jsonl."""
     os.makedirs(DATA_CACHE_DIR, exist_ok=True)
-    data_url = HELLASWAGS[split]
     data_filename = os.path.join(DATA_CACHE_DIR, f"hellaswag_{split}.jsonl")
-    if not os.path.exists(data_filename):
-        print(f"Downloading {data_url} to {data_filename}...")
-        download_file(data_url, data_filename)
-    else:
+    if os.path.exists(data_filename):
         print(f"{data_filename} already exists, skipping download...")
+        return
+    from huggingface_hub import hf_hub_download
+    import pyarrow.parquet as pq
+
+    print(f"Downloading {HF_REPO}/{HELLASWAGS[split]} to {data_filename}...")
+    parquet_path = hf_hub_download(
+        repo_id=HF_REPO, repo_type="dataset", filename=HELLASWAGS[split]
+    )
+    rows = pq.read_table(parquet_path).to_pylist()
+    n = rows_to_jsonl(rows, data_filename)
+    print(f"Wrote {n} examples to {data_filename}")
 
 
 def render_example(example: dict) -> dict:

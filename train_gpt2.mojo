@@ -6,7 +6,12 @@ from std.sys import (
     has_accelerator,
     simd_width_of,
 )
-from llmm.vendor import has_apple_gpu_accelerator
+from std.sys import CompilationTarget
+from llmm.vendor import (
+    has_apple_gpu_accelerator,
+    CPU_CTX_TARGET,
+    GPU_CTX_TARGET,
+)
 from std.sys.info import size_of
 from std.time import global_perf_counter_ns
 from std.ffi import external_call
@@ -74,7 +79,13 @@ from llmm.layernorm import (
     layernorm_fused_residual_bwd,
     residual_grad_broadcast,
 )
-from llmm.attention import attention_fwd, attention_bwd, KVCache, KVCachePtr
+from llmm.attention import (
+    attention_fwd,
+    attention_bwd,
+    KVCache,
+    KVCachePtr,
+    hal_flash_skips_att_probs,
+)
 from llmm.rotary import rotary_table_host
 from llmm.qk_clip import (
     qk_clip_apply,
@@ -692,7 +703,8 @@ def _ffmt(x: Float64, decimals: Int) -> String:
     if decimals > 0:
         var frac = String(frac_part)
         while frac.byte_length() < decimals:
-            frac = "0" + frac
+            var padded = "0" + frac
+            frac = padded^
         out += "." + frac
     return ("-" + out) if neg else out
 
@@ -812,26 +824,25 @@ struct ParameterTensors[
     var lm_head: MutMemPtr[Self.dtype]
 
     def __init__(out self):
-        var zero = 0
-        self.params_memory = MutMemPtr[Self.dtype](unsafe_from_address=zero)
+        self.params_memory = MutMemPtr[Self.dtype].unsafe_dangling()
 
-        self.wte = MutMemPtr[Self.dtype](unsafe_from_address=zero)
-        self.wpe = MutMemPtr[Self.dtype](unsafe_from_address=zero)
-        self.ln_1_gamma = MutMemPtr[Self.dtype](unsafe_from_address=zero)
-        self.ln_1_beta = MutMemPtr[Self.dtype](unsafe_from_address=zero)
-        self.qkv_weight = MutMemPtr[Self.dtype](unsafe_from_address=zero)
-        self.qkv_bias = MutMemPtr[Self.dtype](unsafe_from_address=zero)
-        self.attn_proj_weight = MutMemPtr[Self.dtype](unsafe_from_address=zero)
-        self.attn_proj_bias = MutMemPtr[Self.dtype](unsafe_from_address=zero)
-        self.ln_2_gamma = MutMemPtr[Self.dtype](unsafe_from_address=zero)
-        self.ln_2_beta = MutMemPtr[Self.dtype](unsafe_from_address=zero)
-        self.fc_weight = MutMemPtr[Self.dtype](unsafe_from_address=zero)
-        self.fc_bias = MutMemPtr[Self.dtype](unsafe_from_address=zero)
-        self.proj_weight = MutMemPtr[Self.dtype](unsafe_from_address=zero)
-        self.proj_bias = MutMemPtr[Self.dtype](unsafe_from_address=zero)
-        self.ln_f_gamma = MutMemPtr[Self.dtype](unsafe_from_address=zero)
-        self.ln_f_beta = MutMemPtr[Self.dtype](unsafe_from_address=zero)
-        self.lm_head = MutMemPtr[Self.dtype](unsafe_from_address=zero)
+        self.wte = MutMemPtr[Self.dtype].unsafe_dangling()
+        self.wpe = MutMemPtr[Self.dtype].unsafe_dangling()
+        self.ln_1_gamma = MutMemPtr[Self.dtype].unsafe_dangling()
+        self.ln_1_beta = MutMemPtr[Self.dtype].unsafe_dangling()
+        self.qkv_weight = MutMemPtr[Self.dtype].unsafe_dangling()
+        self.qkv_bias = MutMemPtr[Self.dtype].unsafe_dangling()
+        self.attn_proj_weight = MutMemPtr[Self.dtype].unsafe_dangling()
+        self.attn_proj_bias = MutMemPtr[Self.dtype].unsafe_dangling()
+        self.ln_2_gamma = MutMemPtr[Self.dtype].unsafe_dangling()
+        self.ln_2_beta = MutMemPtr[Self.dtype].unsafe_dangling()
+        self.fc_weight = MutMemPtr[Self.dtype].unsafe_dangling()
+        self.fc_bias = MutMemPtr[Self.dtype].unsafe_dangling()
+        self.proj_weight = MutMemPtr[Self.dtype].unsafe_dangling()
+        self.proj_bias = MutMemPtr[Self.dtype].unsafe_dangling()
+        self.ln_f_gamma = MutMemPtr[Self.dtype].unsafe_dangling()
+        self.ln_f_beta = MutMemPtr[Self.dtype].unsafe_dangling()
+        self.lm_head = MutMemPtr[Self.dtype].unsafe_dangling()
 
     def point_parameters(
         mut self,
@@ -962,9 +973,8 @@ struct ActivationTensors[
     ]  # (L, B, NH, T, T) stored softmax probs
 
     def __init__(out self):
-        var zero = 0
-        var null_a = MutMemPtr[Self.dtype](unsafe_from_address=zero)
-        var null_s = MutMemPtr[StatsDType](unsafe_from_address=zero)
+        var null_a = MutMemPtr[Self.dtype].unsafe_dangling()
+        var null_s = MutMemPtr[StatsDType].unsafe_dangling()
         self.encoded = null_a
         self.ln_1 = null_a
         self.ln_1_mean = null_s
@@ -1534,8 +1544,16 @@ def master_dst_offset(
     return dst
 
 
-struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
-    var ctx: DeviceContext
+struct GPT2[
+    target: StaticString,
+    CT: CompilationTarget,
+    WORLD_SIZE: Int = 1,
+    recompute: Bool = False,
+]:
+    # DeviceContext is parametric on its CompilationTarget (MAX 26.8): the CPU
+    # path stores a distinct type from the GPU path, so the struct carries CT
+    # (CPU_CTX_TARGET for target "cpu", GPU_CTX_TARGET otherwise).
+    var ctx: DeviceContext[Self.CT]
     var config: GPT2Config
 
     # Buffer objects managing physical memory lifetimes
@@ -1766,7 +1784,7 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
     var kv_cache: KVCache
 
     # Sharding and parallelism
-    var zero_ctx: ZeroContext[Self.target, Self.WORLD_SIZE]
+    var zero_ctx: ZeroContext[Self.target, Self.WORLD_SIZE, Self.CT]
     var optimizer_num_parameters: Int
     var padded_num_parameters: Int
 
@@ -1801,7 +1819,7 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
         checkpoint_path: String,
         rank: Int,
         zero_stage: Int,
-        ctx: DeviceContext,
+        ctx: DeviceContext[Self.CT],
         cpu_coordinator_ptr: Optional[
             Pointer[CpuCoordinator, MutUntrackedOrigin]
         ] = None,
@@ -1814,7 +1832,7 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
         self.has_allocated_optimizer_moments = False
         self.debug_stall_cpu_queue = False
         self.kv_cache = KVCache()
-        self.zero_ctx = ZeroContext[Self.target, Self.WORLD_SIZE](
+        self.zero_ctx = ZeroContext[Self.target, Self.WORLD_SIZE, Self.CT](
             rank, zero_stage, ctx, cpu_coordinator_ptr
         )
         self.optimizer_num_parameters = 0
@@ -1838,10 +1856,9 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
         # branches and `self.allocate_gradients()`).
         self.fp8_state = Fp8State(0, ctx)
 
-        var zero = 0
-        var NULL_DTYPE_PTR = MutMemPtr[GPT2_DTYPE](unsafe_from_address=zero)
-        var NULL_MASTER_PTR = MutMemPtr[MASTER_DTYPE](unsafe_from_address=zero)
-        var NULL_INT32_PTR = MutMemPtr[DType.int32](unsafe_from_address=zero)
+        var NULL_DTYPE_PTR = MutMemPtr[GPT2_DTYPE].unsafe_dangling()
+        var NULL_MASTER_PTR = MutMemPtr[MASTER_DTYPE].unsafe_dangling()
+        var NULL_INT32_PTR = MutMemPtr[DType.int32].unsafe_dangling()
 
         self.params_memory = NULL_DTYPE_PTR
         self.grads_memory = NULL_DTYPE_PTR
@@ -1889,7 +1906,7 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
         self.num_wte_buckets = 0
         self.wte_bucket_capacity = 0
 
-        var NULL_UINT32_PTR = MutMemPtr[DType.uint32](unsafe_from_address=zero)
+        var NULL_UINT32_PTR = MutMemPtr[DType.uint32].unsafe_dangling()
         self.enc_bitmap = NULL_UINT32_PTR
         self.enc_bitmap_union = NULL_UINT32_PTR
         self.enc_row_of_token = NULL_INT32_PTR
@@ -2038,13 +2055,13 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
             )
             model_header.unsafe_free()
 
-            self.allocate_parameters(model_file)
+            self.allocate_parameters(model_file^)
         elif self.checkpoint_path.endswith(".safetensors"):
             # HuggingFace-exported checkpoint (see scripts/export_to_hf.py).
             # Config lives in a sibling config.json, not in the safetensors
             # header itself.
             var safetensors_path = self.checkpoint_path
-            var slash_idx = safetensors_path.rfind("/")
+            var slash_idx = safetensors_path.rfind("/").or_else(-1)
             var config_dir = String(
                 safetensors_path[byte=0:slash_idx]
             ) if slash_idx >= 0 else String(".")
@@ -2107,19 +2124,19 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
 
         # Init Activations and activation gradients (allocated dynamically per batch).
         self.acts = ActivationTensors[GPT2_DTYPE]()
-        self.acts_memory = MutMemPtr[GPT2_DTYPE](unsafe_from_address=zero)
+        self.acts_memory = MutMemPtr[GPT2_DTYPE].unsafe_dangling()
         self.num_activations = 0
 
         self.grad_acts = ActivationTensors[GPT2_DTYPE]()
-        self.grad_acts_memory = MutMemPtr[GPT2_DTYPE](unsafe_from_address=zero)
+        self.grad_acts_memory = MutMemPtr[GPT2_DTYPE].unsafe_dangling()
 
         self.batch_size = 0
         self.seq_len = 0
         self.mean_loss = -1.0  # -1.0 designates no loss has been computed yet.
-        self.inputs = MutMemPtr[DType.int32](unsafe_from_address=zero)
-        self.targets = MutMemPtr[DType.int32](unsafe_from_address=zero)
-        self.inputs_dev = MutMemPtr[DType.int32](unsafe_from_address=zero)
-        self.targets_dev = MutMemPtr[DType.int32](unsafe_from_address=zero)
+        self.inputs = MutMemPtr[DType.int32].unsafe_dangling()
+        self.targets = MutMemPtr[DType.int32].unsafe_dangling()
+        self.inputs_dev = MutMemPtr[DType.int32].unsafe_dangling()
+        self.targets_dev = MutMemPtr[DType.int32].unsafe_dangling()
 
         # The compact terminal layout (llmm/term.mojo) folds this summary into
         # the trainer's one-line header.
@@ -2215,7 +2232,7 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
                     dst_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], MutAnyOrigin]](
                         self.params_memory.as_unsafe_any_origin()
                     ),
-                    src_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], ImmutAnyOrigin]](
+                    src_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], ImmAnyOrigin]](
                         (host_full.unsafe_offset(off)).as_unsafe_any_origin()
                     ),
                     size=ln,
@@ -2225,7 +2242,7 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
                 dst_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], MutAnyOrigin]](
                     self.params_memory.as_unsafe_any_origin()
                 ),
-                src_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], ImmutAnyOrigin]](
+                src_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], ImmAnyOrigin]](
                     host_full.as_unsafe_any_origin()
                 ),
                 size=self.num_parameters,
@@ -2629,7 +2646,7 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
             self.optimizer_num_parameters = self.num_parameters
             self.padded_num_parameters = self.num_parameters
 
-    def allocate_parameters(mut self, mut model_file: FileHandle) raises:
+    def allocate_parameters(mut self, var model_file: FileHandle) raises:
         # Alloc space for all the parameters then read them in.
         self._compute_param_sizes()
 
@@ -2677,7 +2694,7 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
                     ]
         else:
             read_and_copy[GPT2_DTYPE](model_file, temp_ptr, self.num_parameters)
-        model_file.close()
+        model_file^.close()
 
         self._z3_finalize_params(
             rebind[Pointer[Scalar[GPT2_DTYPE], MutAnyOrigin]](
@@ -3592,7 +3609,7 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
                 dst_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], MutAnyOrigin]](
                     host_p.unsafe_ptr().as_unsafe_any_origin()
                 ),
-                src_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], ImmutAnyOrigin]](
+                src_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], ImmAnyOrigin]](
                     (
                         self.params_memory.unsafe_offset(master_src_offset)
                     ).as_unsafe_any_origin()
@@ -3606,7 +3623,7 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
                 dst_ptr=rebind[Pointer[Scalar[MASTER_DTYPE], MutAnyOrigin]](
                     self.master_memory.as_unsafe_any_origin()
                 ),
-                src_ptr=rebind[Pointer[Scalar[MASTER_DTYPE], ImmutAnyOrigin]](
+                src_ptr=rebind[Pointer[Scalar[MASTER_DTYPE], ImmAnyOrigin]](
                     host_m.unsafe_ptr().as_unsafe_any_origin()
                 ),
                 size=n,
@@ -3622,7 +3639,7 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
         comptime if is_gpu[Self.target]():
             comptime BLOCK_SIZE = 512
             comptime RESIDENT_THREADS = 2048
-            var num_sm = self.ctx.get_attribute(
+            var num_sm = self.ctx.device().get_attribute(
                 DeviceAttribute.MULTIPROCESSOR_COUNT
             )
             self.grad_norm_grid_x = ceildiv(
@@ -3657,6 +3674,13 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
             self.rotary_table_buf.unsafe_ptr().as_unsafe_any_origin()
         )
         self.rotary_rows = T_max
+
+    def _att_probs_addr(self) -> Int:
+        """Where attention stores / reads the softmax probs P, or 0 when the
+        allocation was skipped (hal flash route: see `allocate_activations`)."""
+        if self.act_sizes[Activations.att_probs] == 0:
+            return 0
+        return Int(self.acts.att_probs)
 
     def allocate_activations(mut self, batch_size: Int, seq_len: Int) raises:
         self.batch_size = batch_size
@@ -3700,7 +3724,16 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
         self.act_sizes[Activations.k] = L * B * T * C
         self.act_sizes[Activations.v] = L * B * T * C
         self.act_sizes[Activations.attn_merged] = L * B * T * C
-        self.act_sizes[Activations.att_probs] = L * B * NH * T * T
+        # The stored softmax probabilities [L, B, NH, T, T] are never read or
+        # written when attention takes the hal flash route (fwd and bwd both,
+        # same predicate as the dispatch); skip the allocation (1.21 GB bf16 /
+        # 2.42 GB fp32 at B=4 T=1024).
+        if hal_flash_skips_att_probs[GPT2_DTYPE, Self.target](
+            self.config.channels // NH
+        ):
+            self.act_sizes[Activations.att_probs] = 0
+        else:
+            self.act_sizes[Activations.att_probs] = L * B * NH * T * T
 
         var num_activations = 0
         for i in range(NUM_ACTIVATION_TENSORS):
@@ -3972,10 +4005,9 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
         seq_len: Int,
         grad_accum_steps: Int = 1,
     ) raises:
-        var zero = 0
-        var NULL_DTYPE_PTR = MutMemPtr[GPT2_DTYPE](unsafe_from_address=zero)
-        var NULL_MASTER_PTR = MutMemPtr[MASTER_DTYPE](unsafe_from_address=zero)
-        var NULL_INT32_PTR = MutMemPtr[DType.int32](unsafe_from_address=zero)
+        var NULL_DTYPE_PTR = MutMemPtr[GPT2_DTYPE].unsafe_dangling()
+        var NULL_MASTER_PTR = MutMemPtr[MASTER_DTYPE].unsafe_dangling()
+        var NULL_INT32_PTR = MutMemPtr[DType.int32].unsafe_dangling()
 
         if (
             not self.has_allocated_params
@@ -4031,7 +4063,7 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
                 dst_ptr=rebind[Pointer[Scalar[DType.int32], MutAnyOrigin]](
                     self.inputs_dev.as_unsafe_any_origin()
                 ),
-                src_ptr=rebind[Pointer[Scalar[DType.int32], ImmutAnyOrigin]](
+                src_ptr=rebind[Pointer[Scalar[DType.int32], ImmAnyOrigin]](
                     self.inputs.as_unsafe_any_origin()
                 ),
                 size=batch_size * seq_len,
@@ -4042,9 +4074,9 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
                     dst_ptr=rebind[Pointer[Scalar[DType.int32], MutAnyOrigin]](
                         self.targets_dev.as_unsafe_any_origin()
                     ),
-                    src_ptr=rebind[
-                        Pointer[Scalar[DType.int32], ImmutAnyOrigin]
-                    ](self.targets.as_unsafe_any_origin()),
+                    src_ptr=rebind[Pointer[Scalar[DType.int32], ImmAnyOrigin]](
+                        self.targets.as_unsafe_any_origin()
+                    ),
                     size=batch_size * seq_len,
                 )
                 cls_targets = self.targets_dev
@@ -4065,7 +4097,7 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
                 dst_ptr=rebind[Pointer[Scalar[DType.int32], MutAnyOrigin]](
                     self.bucket_info_dev.as_unsafe_any_origin()
                 ),
-                src_ptr=rebind[Pointer[Scalar[DType.int32], ImmutAnyOrigin]](
+                src_ptr=rebind[Pointer[Scalar[DType.int32], ImmAnyOrigin]](
                     self.bucket_info.as_unsafe_any_origin()
                 ),
                 size=self.num_wte_buckets * 4,
@@ -4074,7 +4106,7 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
                 dst_ptr=rebind[Pointer[Scalar[DType.int32], MutAnyOrigin]](
                     self.workload_indices_dev.as_unsafe_any_origin()
                 ),
-                src_ptr=rebind[Pointer[Scalar[DType.int32], ImmutAnyOrigin]](
+                src_ptr=rebind[Pointer[Scalar[DType.int32], ImmAnyOrigin]](
                     self.workload_indices.as_unsafe_any_origin()
                 ),
                 size=batch_size * seq_len,
@@ -4333,10 +4365,10 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
             # kernels: measured +3.5% step time (fp32 736.6→762.9 ms, bf16
             # 587.1→606.8 ms, B=4 T=1024) — the att_probs store is no longer the
             # bottleneck, so the extra backward QKᵀ GEMM costs more than the store
-            # saves. Flip these two assignments to `if not HAS_METAL` /
-            # att_probs_addr=0 to trade that 3.5% for ~2.4 GB (fp32) less memory
+            # saves. Make `_att_probs_addr` return 0 on Metal (`if not HAS_METAL`)
+            # to trade that 3.5% for ~2.4 GB (fp32) less memory
             # if T-scaling (att_probs grows as T²) ever makes the store dominate.
-            self.kv_cache.att_probs_addr = Int(self.acts.att_probs)
+            self.kv_cache.att_probs_addr = self._att_probs_addr()
             self.kv_cache.att_probs_layer = layer
             self.kv_cache.att_probs_stride = (
                 batch_size * num_heads * seq_len * seq_len
@@ -4702,7 +4734,7 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
                 dst_ptr=rebind[Pointer[Scalar[StatsDType], MutAnyOrigin]](
                     self.grad_acts.losses.as_unsafe_any_origin()
                 ),
-                src_ptr=rebind[Pointer[Scalar[StatsDType], ImmutAnyOrigin]](
+                src_ptr=rebind[Pointer[Scalar[StatsDType], ImmAnyOrigin]](
                     self.losses_host_buf.unsafe_ptr().as_unsafe_any_origin()
                 ),
                 size=batch_size * seq_len,
@@ -4779,7 +4811,7 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
                 dst_ptr=rebind[Pointer[Scalar[StatsDType], MutAnyOrigin]](
                     self.losses_host_buf.unsafe_ptr().as_unsafe_any_origin()
                 ),
-                src_ptr=rebind[Pointer[Scalar[StatsDType], ImmutAnyOrigin]](
+                src_ptr=rebind[Pointer[Scalar[StatsDType], ImmAnyOrigin]](
                     self.acts.losses.as_unsafe_any_origin()
                 ),
                 size=count,
@@ -4810,7 +4842,7 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
             dst_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], MutAnyOrigin]](
                 self.logits_host_buf.unsafe_ptr().as_unsafe_any_origin()
             ),
-            src_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], ImmutAnyOrigin]](
+            src_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], ImmAnyOrigin]](
                 dev_logits_ptr.as_unsafe_any_origin()
             ),
             size=vocab_size,
@@ -4955,8 +4987,7 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
             )
             self.qk_head_max_global = False
 
-        var zero = 0
-        var NULL_DTYPE_PTR = MutMemPtr[GPT2_DTYPE](unsafe_from_address=zero)
+        var NULL_DTYPE_PTR = MutMemPtr[GPT2_DTYPE].unsafe_dangling()
 
         # fp4 SR step counter: unique per (training step, micro-step) so
         # grad-accum micro-steps draw distinct dither; only consulted under
@@ -5761,7 +5792,7 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
             # Attention backward — read the forward-stored probs P from
             # acts.att_probs[layer] (see the forward store note; recompute is
             # correct but a net perf loss with the current Metal GEMM kernels).
-            self.kv_cache.att_probs_addr = Int(self.acts.att_probs)
+            self.kv_cache.att_probs_addr = self._att_probs_addr()
             self.kv_cache.att_probs_layer = layer
             self.kv_cache.att_probs_stride = (
                 batch_size * num_heads * seq_len * seq_len
@@ -6414,7 +6445,7 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
                             Pointer[Scalar[GPT2_DTYPE], MutAnyOrigin]
                         ](self.muon_p_memory.as_unsafe_any_origin()),
                         src_ptr=rebind[
-                            Pointer[Scalar[GPT2_DTYPE], ImmutAnyOrigin]
+                            Pointer[Scalar[GPT2_DTYPE], ImmAnyOrigin]
                         ](sp.as_unsafe_any_origin()),
                         size=self.muon_owned_elems,
                     )
@@ -6431,7 +6462,7 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
                             sl.local_off
                         ).as_unsafe_any_origin()
                     ),
-                    src_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], ImmutAnyOrigin]](
+                    src_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], ImmAnyOrigin]](
                         self.params_memory.unsafe_offset(
                             sl.flat_off
                         ).as_unsafe_any_origin()
@@ -6610,7 +6641,7 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
                         dst_local
                     ).as_unsafe_any_origin()
                 ),
-                src_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], ImmutAnyOrigin]](
+                src_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], ImmAnyOrigin]](
                     src.unsafe_offset(src_off).as_unsafe_any_origin()
                 ),
                 size=m,
@@ -6698,7 +6729,7 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
                             h_off
                         ).as_unsafe_any_origin()
                     ),
-                    src_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], ImmutAnyOrigin]](
+                    src_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], ImmAnyOrigin]](
                         self.params_memory.unsafe_offset(
                             w_off
                         ).as_unsafe_any_origin()
@@ -6880,7 +6911,7 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
                             sl.local_off
                         ).as_unsafe_any_origin()
                     ),
-                    src_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], ImmutAnyOrigin]](
+                    src_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], ImmAnyOrigin]](
                         self.grads_memory.unsafe_offset(
                             sl.flat_off
                         ).as_unsafe_any_origin()
@@ -7349,7 +7380,7 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
                 dst_ptr=rebind[Pointer[Scalar[DType.float32], MutAnyOrigin]](
                     self.grad_norm_host_buf.unsafe_ptr().as_unsafe_any_origin()
                 ),
-                src_ptr=rebind[Pointer[Scalar[DType.float32], ImmutAnyOrigin]](
+                src_ptr=rebind[Pointer[Scalar[DType.float32], ImmAnyOrigin]](
                     out_ptr.as_unsafe_any_origin()
                 ),
                 size=1,
@@ -7586,7 +7617,7 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
             dst_ptr=rebind[Pointer[Scalar[dtype], MutAnyOrigin]](
                 host.unsafe_ptr().as_unsafe_any_origin()
             ),
-            src_ptr=rebind[Pointer[Scalar[dtype], ImmutAnyOrigin]](
+            src_ptr=rebind[Pointer[Scalar[dtype], ImmAnyOrigin]](
                 src.as_unsafe_any_origin()
             ),
             size=n,
@@ -7599,7 +7630,7 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
             dst_ptr=rebind[Pointer[Scalar[dtype], MutAnyOrigin]](
                 dst.as_unsafe_any_origin()
             ),
-            src_ptr=rebind[Pointer[Scalar[dtype], ImmutAnyOrigin]](
+            src_ptr=rebind[Pointer[Scalar[dtype], ImmAnyOrigin]](
                 host.unsafe_ptr().as_unsafe_any_origin()
             ),
             size=n,
@@ -7756,7 +7787,7 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
         # read; then the -untie_at step, before any payload.
         var arch_peek = open(state_path, "r")
         var st_head = read_state_header(arch_peek)
-        arch_peek.close()
+        arch_peek^.close()
         check_arch_flags(
             state_path, st_head.flags, True, expected=STATE_ARCH_FLAGS
         )
@@ -7815,7 +7846,7 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
                     dst_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], MutAnyOrigin]](
                         self.params_memory.as_unsafe_any_origin()
                     ),
-                    src_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], ImmutAnyOrigin]](
+                    src_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], ImmAnyOrigin]](
                         (
                             host_params.unsafe_ptr().unsafe_offset(off)
                         ).as_unsafe_any_origin()
@@ -7883,7 +7914,7 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
         # so refuse a cross-optimizer resume before reading mis-sized blobs.
         var peek_file = open(state_path, "r")
         var peek_kind = read_state_header(peek_file).optimizer_kind
-        peek_file.close()
+        peek_file^.close()
         if peek_kind != self.optimizer_kind:
             raise Error(
                 "Cannot resume: checkpoint was written with optimizer_kind="
@@ -7984,7 +8015,7 @@ struct GPT2[target: StaticString, WORLD_SIZE: Int = 1, recompute: Bool = False]:
                         sl.local_off
                     ).as_unsafe_any_origin()
                 ),
-                src_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], ImmutAnyOrigin]](
+                src_ptr=rebind[Pointer[Scalar[GPT2_DTYPE], ImmAnyOrigin]](
                     (
                         host_params.unsafe_ptr().unsafe_offset(sl.flat_off)
                     ).as_unsafe_any_origin()
@@ -8501,7 +8532,7 @@ def _find_max_step(output_log_dir: String) raises -> Int:
 def _dataset_label(pattern: String) -> String:
     """`./data/.tinyshakespeare/tiny_shakespeare_train.bin` -> `tiny_shakespeare`.
     """
-    var slash = pattern.rfind("/")
+    var slash = pattern.rfind("/").or_else(-1)
     var name = String(pattern[byte = slash + 1 :]) if slash >= 0 else pattern
     for suffix in ["_train.bin", "_train_*.bin", "_*.bin", ".bin"]:
         if name.endswith(suffix):
@@ -8554,17 +8585,36 @@ def train[
         Pointer[CpuCoordinator, MutUntrackedOrigin]
     ](),
 ) raises:
-    var ctx: DeviceContext
+    # DeviceContext types are distinct per CompilationTarget: pick the typed
+    # path at compile time.
     comptime if is_cpu[target]():
-        ctx = DeviceContext(api="cpu")
+        _train[target, CPU_CTX_TARGET, WORLD_SIZE](args, rank, cpu_coord)
+    else:
+        _train[target, GPU_CTX_TARGET, WORLD_SIZE](args, rank, cpu_coord)
+
+
+def _train[
+    target: StaticString,
+    CT: CompilationTarget,
+    WORLD_SIZE: Int = 1,
+](
+    args: TrainArgs,
+    rank: Int = 0,
+    cpu_coord: Optional[Pointer[CpuCoordinator, MutUntrackedOrigin]] = Optional[
+        Pointer[CpuCoordinator, MutUntrackedOrigin]
+    ](),
+) raises:
+    var ctx: DeviceContext[CT]
+    comptime if is_cpu[target]():
+        ctx = DeviceContext[CT](api="cpu")
     else:
         comptime if WORLD_SIZE > 1:
             # True data parallelism: rank r's model, activations, and
             # optimizer state live on GPU r. (Multi-rank GPU training is
             # NVIDIA-only; _try_gpu rejects world_size > 1 on Apple GPUs.)
-            ctx = DeviceContext(device_id=rank)
+            ctx = DeviceContext[CT](device_id=rank)
         else:
-            ctx = DeviceContext()
+            ctx = DeviceContext[CT]()
 
     var zero_stage = args.zero_stage
 
@@ -8705,7 +8755,7 @@ def train[
 
     # Build the GPT-2 model from a checkpoint (.bin) or a descriptor (from
     # scratch). See GPT2.__init__ / parse_model_descriptor.
-    var model = GPT2[target, WORLD_SIZE](
+    var model = GPT2[target, CT, WORLD_SIZE](
         args.load_filename,
         rank,
         zero_stage,
@@ -8842,8 +8892,7 @@ def train[
     var rng_state = UInt64(1337)
     var gen_max_length = args.gen_tokens
     var gen_tokens = heap_alloc[Scalar[DType.int32]](gen_max_length)
-    var zero = 0
-    var null_int32_ptr = MutMemPtr[DType.int32](unsafe_from_address=zero)
+    var null_int32_ptr = MutMemPtr[DType.int32].unsafe_dangling()
 
     # Optionally resume params, optimizer moments, RNG and dataloader position
     # from the latest checkpoint in the output dir (mirrors llm.c's -y 1).
@@ -8908,7 +8957,7 @@ def train[
     # Device name drives the MFU peak-FLOPs lookup; CPU has no entry => "n/a".
     var device_name = String("cpu")
     comptime if is_gpu[target]():
-        device_name = ctx.name()
+        device_name = ctx.device().get_name()
 
     # Model label and MFU count the tied-equivalent parameters (flops_params):
     # the LM-head GEMM is one V_p*C matmul whether its weight is wte (tied)

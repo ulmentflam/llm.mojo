@@ -1,6 +1,7 @@
 from std.testing import assert_almost_equal, assert_equal, TestSuite
 from std.sys.info import size_of
 
+from llmm.vendor import CPU_CTX_TARGET
 from max.gpu.host import DeviceContext
 from std.python import Python
 
@@ -110,14 +111,14 @@ def run_zero_equivalence_test[N: Int](stage: Int) raises:
     var state_header = heap_alloc[Int32](256)
     read_to_dtype_pointer[DType.int32](state_header, state_file, 256)
     if state_header[unsafe_offset=0] != 20240520:
-        state_file.close()
+        state_file^.close()
         state_header.unsafe_free()
         raise Error("Bad magic model file")
 
     var file_B: Int = Int(state_header[unsafe_offset=2])
     var file_T: Int = Int(state_header[unsafe_offset=3])
     if file_B != B or file_T != T:
-        state_file.close()
+        state_file^.close()
         state_header.unsafe_free()
         raise Error("Dimension mismatch in state file")
 
@@ -125,15 +126,15 @@ def run_zero_equivalence_test[N: Int](stage: Int) raises:
     var y = heap_alloc[SIMD[DType.int32, 1]](B * T)
     read_to_dtype_pointer[DType.int32](x, state_file, B * T)
     read_to_dtype_pointer[DType.int32](y, state_file, B * T)
-    state_file.close()
+    state_file^.close()
     state_header.unsafe_free()
 
     # 2. Run baseline (zero_stage = 0, WORLD_SIZE = 1)
-    var ctx = DeviceContext(api="cpu")
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
     var baseline_params = heap_alloc[Float32](NUM_PARAMS)
 
     try:
-        var baseline_model = GPT2["cpu", 1](
+        var baseline_model = GPT2["cpu", CPU_CTX_TARGET, 1](
             "gpt2_tiny.bin",
             rank=0,
             zero_stage=0,
@@ -191,7 +192,7 @@ def run_zero_equivalence_test[N: Int](stage: Int) raises:
     # vector is the concatenation of the N shards, so per-shard equivalence to
     # the baseline is exactly whole-vector equivalence after an all-gather.
     for r in range(N):
-        var model = GPT2["cpu", N](
+        var model = GPT2["cpu", CPU_CTX_TARGET, N](
             "gpt2_tiny.bin",
             rank=r,
             zero_stage=stage,

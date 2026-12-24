@@ -88,25 +88,49 @@ def test_generation_does_not_crash(seed: int) -> None:
 # see that -- it only checks the exit code.
 #
 # Reference: Hugging Face `gpt2` (transformers, CPU fp32), sampled with the
-# same xorshift* RNG (seed 1337) and llm.c sample_softmax semantics as
-# max_gpt2_common.py, starting from <|endoftext|>. Its first 8 tokens are
-# [51, 615, 396, 735, 5451, 198, 50256, 3260]. Only 8 are pinned: at token 9
-# the coin lands close enough to a CDF boundary that TF32-vs-fp32 GEMM
-# differences pick a different token, after which the two runs legitimately
-# diverge. Pre-fix, llm.mojo's fp32 output started "ToughTough things all".
+# same xorshift* RNG (seed 1337) and the max-subtracted sample_softmax of
+# max_gpt2_common.py, starting from <|endoftext|>. (A reference run with an
+# unstabilised sampler can agree for the wrong reason: both sides underflow and
+# return n-1 = <|endoftext|>.) Its first 8 tokens are
+# [51, 615, 396, 735, 5451, 198, 198, 1899]. Only the first 7 are pinned
+# ("Tavistock Island\n\n"): at token 8 the coin lands close enough to a CDF
+# boundary that TF32-vs-fp32 GEMM differences pick a different token (Mojo
+# gives "For", HF "60"), after which the runs legitimately diverge. The cause is
+# TF32 GEMMs, not flash attention: a NO_TF32 build matches HF 15/15 (second
+# parametrization below), while a TF32 GEMM-attention build still emits "For".
 _FP32_BIN = "build/infer_gpt2"
 _FP32_CHECKPOINT = "gpt2_124M.bin"
-_HF_REFERENCE_PREFIX = "Tavistock Island\n<|endoftext|>After"
+_HF_REFERENCE_PREFIX = "Tavistock Island\n\n"
 
 
-def test_fp32_generation_matches_hf_reference() -> None:
-    if not os.path.exists(_FP32_BIN):
-        pytest.skip(f"{_FP32_BIN} not built — run `make build-infer` first")
+# Built with -D LLMM_NO_TF32=1 (strict fp32 GEMMs; see the Makefile's
+# build-infer-notf32). It matches HF GPT-2 for all 15 tokens
+# [51,615,396,735,5451,198,198,1899,1528,2084,198,198,15496,612,0] (smallest
+# margin-to-error ratio ~94x), so the full text can be pinned.
+_NOTF32_BIN = "build/infer_gpt2_notf32"
+_HF_REFERENCE_FULL = "Tavistock Island\n\n60 days ago\n\nHello there!"
+
+
+@pytest.mark.parametrize(
+    ("binary", "prefix", "n_tokens"),
+    [
+        (_FP32_BIN, _HF_REFERENCE_PREFIX, "9"),
+        (_NOTF32_BIN, _HF_REFERENCE_FULL, "16"),
+    ],
+    ids=["tf32-7-tokens", "no-tf32-15-tokens"],
+)
+def test_fp32_generation_matches_hf_reference(
+    binary: str, prefix: str, n_tokens: str
+) -> None:
+    if not os.path.exists(binary):
+        pytest.skip(
+            f"{binary} not built — run `make build-infer` (or build-infer-notf32)"
+        )
     if not os.path.exists(_FP32_CHECKPOINT):
         pytest.skip(f"{_FP32_CHECKPOINT} not present")
 
     res = subprocess.run(
-        [_FP32_BIN, _FP32_CHECKPOINT, "9", "1337"],
+        [binary, _FP32_CHECKPOINT, n_tokens, "1337"],
         env=_mojo_python_library_env(),
         capture_output=True,
         text=True,
@@ -116,6 +140,6 @@ def test_fp32_generation_matches_hf_reference() -> None:
     )
     assert res.returncode == 0, res.stderr
     sample = res.stdout.split("generating:\n---\n", 1)[-1]
-    assert sample.startswith(_HF_REFERENCE_PREFIX), (
+    assert sample.startswith(prefix), (
         f"fp32 generation diverged from the HF GPT-2 reference: {sample!r}"
     )

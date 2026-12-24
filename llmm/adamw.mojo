@@ -2,7 +2,8 @@ from extensibility import register
 from std.algorithm import vectorize
 from extensibility import InputTensor
 from max.gpu.host import DeviceContext
-from std.math import fma, sqrt, ceildiv
+from llmm.hal.launch import grid_elems
+from std.math import fma, sqrt
 from std.sys import simd_width_of, align_of, is_defined, get_defined_int
 from max.gpu.host.info import is_cpu, is_gpu
 from extensibility.managed_tensor_slice import (
@@ -13,6 +14,8 @@ from max.gpu import block_dim, block_idx, thread_idx
 from llmm.profiler import traced_parallelize
 from llmm.memory import ImmutKernelPtr, MutKernelPtr
 from llmm.rng_device import rng_step_counter, sr_cast_bf16
+from llmm.vendor import ctx_target_name, as_input_tensor, as_mutable_tensor
+from extensibility import Input, MutableInput, TileTensorable
 
 
 # ===----------------------------------------------------------------------=== #
@@ -228,8 +231,7 @@ def adamw_update_cpu[
 ) raises -> None:
     var num_chunks = (num_params + CHUNK_SIZE - 1) // CHUNK_SIZE
 
-    @__parameter
-    def _chunk(c: Int):
+    def _chunk(c: Int) {imm}:
         var base = c * CHUNK_SIZE
         var count = min(CHUNK_SIZE, num_params - base)
 
@@ -266,7 +268,7 @@ def adamw_update_cpu[
 
         vectorize[width, unroll_factor=UNROLL](count, _simd)
 
-    traced_parallelize["adamw_update", _chunk](num_chunks)
+    traced_parallelize["adamw_update"](_chunk, num_chunks)
 
 
 def adamw_update_cpu_seq[
@@ -400,7 +402,7 @@ def adamw_update[
     t: UInt32,
     config: AdamWConfig,
     ctx: DeviceContext,
-) capturing raises:
+) raises:
     # Bias-correction denominators (1 - beta**t), matching llm.c; the kernel
     # divides the moments by these to form m_hat / v_hat. `Float32(t)` is a
     # constructor promotion (not a numeric cast), the natural exponent type for
@@ -445,7 +447,7 @@ def adamw_update[
         # Each thread handles `width` elements, so the total thread count is
         # ceil(n / width) and the grid is ceil(num_threads / BLOCK_SIZE).
         var num_threads = (num_params + width - 1) // width
-        var num_blocks = ceildiv(num_threads, BLOCK_SIZE)
+        var num_blocks = grid_elems(num_threads, BLOCK_SIZE)
 
         comptime gpu_kernel = adamw_update_gpu[dtype, width]
         var compiled = dev_ctx.compile_function[gpu_kernel]()
@@ -484,18 +486,13 @@ struct AdamWUpdate:
     @staticmethod
     def execute[
         dtype: DType,
-        target: StaticString,
         width: Int = 8,
     ](
-        params: MutableInputTensor[dtype=dtype, rank=1, static_spec=...],
-        m_memory: MutableInputTensor[
-            dtype=DType.float32, rank=1, static_spec=...
-        ],
-        v_memory: MutableInputTensor[
-            dtype=DType.float32, rank=1, static_spec=...
-        ],
+        params_arg: Some[MutableInput & TileTensorable],
+        m_memory_arg: Some[MutableInput & TileTensorable],
+        v_memory_arg: Some[MutableInput & TileTensorable],
         t: UInt32,
-        grads: InputTensor[dtype=dtype, rank=1, static_spec=...],
+        grads_arg: Some[Input & TileTensorable],
         learning_rate: Scalar[dtype],
         beta1: Scalar[dtype],
         beta2: Scalar[dtype],
@@ -503,7 +500,12 @@ struct AdamWUpdate:
         weight_decay: Scalar[dtype],
         grad_scale: Scalar[dtype],
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
+        var params = as_mutable_tensor[dtype, 1](params_arg)
+        var m_memory = as_mutable_tensor[DType.float32, 1](m_memory_arg)
+        var v_memory = as_mutable_tensor[DType.float32, 1](v_memory_arg)
+        var grads = as_input_tensor[dtype, 1](grads_arg)
+        comptime target = ctx_target_name[ctx.target]()
         if params.size() != grads.size():
             raise Error("params and grads must have the same length")
         if m_memory.size() != params.size():

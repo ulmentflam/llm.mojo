@@ -23,7 +23,7 @@ from llmm.hadamard import (
     hadamard16_fwd_gpu,
     hadamard16_inv_gpu,
 )
-from _gpu_test_common import shared_gpu_ctx
+from _gpu_test_common import HAS_TEST_GPU, shared_gpu_ctx
 
 
 # ===----------------------------------------------------------------------=== #
@@ -73,7 +73,7 @@ def test_sign_vector_matches_reference() raises:
 # ===----------------------------------------------------------------------=== #
 
 
-def test_hadamard_known_vector_gpu() raises:
+def _gpu_body_hadamard_known_vector_gpu[on: Bool]() raises:
     if not has_gpu_accelerator():
         print(
             "SKIP tests/test_hadamard.mojo::test_hadamard_known_vector_gpu:"
@@ -181,7 +181,17 @@ def test_hadamard_known_vector_gpu() raises:
 # ===----------------------------------------------------------------------=== #
 
 
-def test_hadamard_orthogonality_random_gpu() raises:
+def test_hadamard_known_vector_gpu() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_hadamard_known_vector_gpu[True]()
+    else:
+        print(
+            "SKIP tests/test_hadamard.mojo::test_hadamard_known_vector_gpu:"
+            " needs an NVIDIA or Apple GPU"
+        )
+
+
+def _gpu_body_hadamard_orthogonality_random_gpu[on: Bool]() raises:
     if not has_gpu_accelerator():
         print(
             "SKIP tests/test_hadamard.mojo::test_hadamard_orthogonality_random_gpu:"
@@ -264,7 +274,17 @@ def test_hadamard_orthogonality_random_gpu() raises:
             )
 
 
-def test_hadamard_multi_row_grid_indexing_gpu() raises:
+def test_hadamard_orthogonality_random_gpu() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_hadamard_orthogonality_random_gpu[True]()
+    else:
+        print(
+            "SKIP tests/test_hadamard.mojo::test_hadamard_orthogonality_random_gpu:"
+            " needs an NVIDIA or Apple GPU"
+        )
+
+
+def _gpu_body_hadamard_multi_row_grid_indexing_gpu[on: Bool]() raises:
     # Regression test for the flattened (row, k-block) grid index math: use
     # a row count that is not a multiple of the block-per-launch tiling to
     # make sure every row is touched exactly once.
@@ -322,6 +342,16 @@ def test_hadamard_multi_row_grid_indexing_gpu() raises:
         var orig = host_x.unsafe_ptr()[unsafe_offset=i].cast[DType.float32]()
         var back = host_xr.unsafe_ptr()[unsafe_offset=i].cast[DType.float32]()
         assert_almost_equal[DType.float32](back, orig, atol=0.05, rtol=0.02)
+
+
+def test_hadamard_multi_row_grid_indexing_gpu() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_hadamard_multi_row_grid_indexing_gpu[True]()
+    else:
+        print(
+            "SKIP tests/test_hadamard.mojo::test_hadamard_multi_row_grid_indexing_gpu:"
+            " needs an NVIDIA or Apple GPU"
+        )
 
 
 def main() raises:

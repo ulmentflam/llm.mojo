@@ -31,6 +31,7 @@ from std.os import makedirs
 from std.os.path import exists
 
 from max.gpu.host import DeviceContext
+from llmm.vendor import GPU_CTX_TARGET
 
 from llmm.memory import MutMemPtr, heap_alloc
 from llmm.io import write_buffer, read_and_copy
@@ -48,7 +49,7 @@ def dump_tensor[
         dst_ptr=rebind[Pointer[Scalar[dtype], MutAnyOrigin]](
             host_buf.unsafe_ptr().as_unsafe_any_origin()
         ),
-        src_ptr=rebind[Pointer[Scalar[dtype], ImmutAnyOrigin]](
+        src_ptr=rebind[Pointer[Scalar[dtype], ImmAnyOrigin]](
             ptr.as_unsafe_any_origin()
         ),
         size=n,
@@ -63,7 +64,7 @@ def dump_tensor[
     write_buffer[DType.float32](
         file, rebind[MutMemPtr[DType.float32]](f32.as_unsafe_any_origin()), n
     )
-    file.close()
+    file^.close()
     f32.unsafe_free()
     _ = host_buf^
 
@@ -120,10 +121,11 @@ def main() raises:
         "gpt2_124M_untied_bf16.bin" if GPT2_DTYPE
         == DType.bfloat16 else "gpt2_124M_untied.bin"
     ) if UNTIED_HEAD else (
-        "gpt2_124M_bf16.bin" if GPT2_DTYPE == DType.bfloat16 else "gpt2_124M.bin"
+        "gpt2_124M_bf16.bin" if GPT2_DTYPE
+        == DType.bfloat16 else "gpt2_124M.bin"
     )
     comptime state_path = "gpt2_124M_untied_debug_state.bin" if UNTIED_HEAD else "gpt2_124M_debug_state.bin"
-    var model = GPT2["gpu", 1, False](
+    var model = GPT2["gpu", GPU_CTX_TARGET, 1, False](
         checkpoint,
         rank=0,
         zero_stage=0,
@@ -156,7 +158,7 @@ def main() raises:
         rebind[MutMemPtr[DType.int32]](dbg_y.as_unsafe_any_origin()),
         dB * dT,
     )
-    state_file.close()
+    state_file^.close()
     state_header.unsafe_free()
 
     # Optional argv override: <out_dir> [T] [B]. Default is the fixed debug

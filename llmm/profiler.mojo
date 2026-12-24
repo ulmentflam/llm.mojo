@@ -4,6 +4,10 @@ from std.sys import is_defined
 from std.ffi import external_call
 from std.time import global_perf_counter_ns
 from max.algorithm import sync_parallelize
+from max.gpu import block_idx, grid_dim, thread_idx
+from max.gpu.host import DeviceBuffer, DeviceContext
+from structured_kernels.trace_buf import GmemTrace, NullTrace, TraceBuf
+from llmm.hal.trace import KernelTrace, TRACE_GPU as GPU_TRACE_ON, trace_event
 from llmm.memory import heap_alloc
 
 
@@ -36,7 +40,7 @@ def thread_trace_begin(path: String) raises:
         return
     var f = open(path, "w")
     f.write("[\n")
-    f.close()
+    f^.close()
 
 
 def thread_trace_end(path: String) raises:
@@ -46,7 +50,7 @@ def thread_trace_end(path: String) raises:
         return
     var f = open(path, "a")
     f.write('{"name":"trace_end","ph":"M","pid":0,"tid":0,"args":{}}\n]\n')
-    f.close()
+    f^.close()
 
 
 @always_inline
@@ -74,7 +78,7 @@ def thread_trace_span(
         return
     var f = open(path, "a")
     f.write(_trace_event(name, start_ns, end_ns, tid))
-    f.close()
+    f^.close()
 
 
 @always_inline
@@ -95,24 +99,18 @@ def current_thread_id() -> UInt64:
 # so a profiling binary run without that env var still just does the work.
 @always_inline
 def traced_parallelize[
-    origins: OriginSet,
-    //,
     label: StaticString,
-    work_fn: def(Int) raises capturing[origins] -> None,
-](num_workers: Int) raises -> None:
-    # Mojo 1.1 dropped the `sync_parallelize[fn](n)` parameter form; it takes
-    # the body as a runtime closure. Keeping `work_fn` a parameter here spares
-    # every kernel call site the migration, and this capture-free adapter is
-    # all the unified API needs.
-    def _work(i: Int) raises:
-        work_fn(i)
-
+    F: def(Int) raises -> None,
+](work_fn: F, num_workers: Int) raises -> None:
+    # Mojo 1.3 removed `capturing` and `@parameter` closures: a closure is a
+    # value with an explicit capture list (`def _worker(w: Int) {imm}:`), so
+    # the body is a runtime argument here, as it is for `sync_parallelize`.
     comptime if not is_defined["LLMM_TRACE"]():
-        sync_parallelize(_work, num_workers)
+        sync_parallelize(work_fn, num_workers)
     else:
         var path = getenv("LLMM_THREAD_TRACE")
         if path == "":
-            sync_parallelize(_work, num_workers)
+            sync_parallelize(work_fn, num_workers)
             return
 
         var starts = heap_alloc[UInt64](num_workers)
@@ -139,7 +137,7 @@ def traced_parallelize[
                     tids[unsafe_offset=i],
                 )
             )
-        f.close()
+        f^.close()
 
         starts.unsafe_free()
         ends.unsafe_free()
@@ -170,6 +168,11 @@ struct TraceProfiler(Movable):
     var n_events: Int
     var has_t0: Bool
     var t0_ns: UInt64
+    # The GPU lane (device `globaltimer`, a different clock from the host
+    # `global_perf_counter_ns`) has its own origin; see `complete(gpu_clock=)`.
+    var has_gpu_t0: Bool
+    var gpu_t0_ns: UInt64
+    var gpu_lane_named: Bool
 
     def __init__(out self, path: String):
         self.path = path
@@ -178,12 +181,9 @@ struct TraceProfiler(Movable):
         self.n_events = 0
         self.has_t0 = False
         self.t0_ns = 0
-
-    # Build a tracer from an environment variable holding the output path. An
-    # unset/empty variable yields a disabled tracer.
-    @staticmethod
-    def from_env(name: String = "LLMM_PROFILE_TRACE") -> Self:
-        return Self(getenv(name))
+        self.has_gpu_t0 = False
+        self.gpu_t0_ns = 0
+        self.gpu_lane_named = False
 
     def _append(mut self, frag: String):
         if self.n_events > 0:
@@ -194,7 +194,9 @@ struct TraceProfiler(Movable):
     # Record a complete ("X") event spanning [start_ns, end_ns]. Timestamps are
     # raw nanoseconds from `global_perf_counter_ns()`; they are rebased to the
     # first event and emitted in microseconds (the trace format's unit) so the
-    # values stay small and keep full float precision.
+    # values stay small and keep full float precision. `gpu_clock=True` marks
+    # device `globaltimer` stamps: they are rebased to the GPU origin, not
+    # the host t0 (the two clocks are unrelated, so sharing one origin wraps).
     def complete(
         mut self,
         name: String,
@@ -204,13 +206,24 @@ struct TraceProfiler(Movable):
         pid: Int = 0,
         tid: Int = 0,
         args: String = "",
+        gpu_clock: Bool = False,
     ):
         if not self.enabled:
             return
-        if not self.has_t0:
-            self.t0_ns = start_ns
-            self.has_t0 = True
-        var ts_us = Float64(start_ns - self.t0_ns) / 1000.0
+        var base: UInt64
+        if gpu_clock:
+            if not self.has_gpu_t0:
+                self.gpu_t0_ns = start_ns
+                self.has_gpu_t0 = True
+            base = self.gpu_t0_ns
+        else:
+            if not self.has_t0:
+                self.t0_ns = start_ns
+                self.has_t0 = True
+            base = self.t0_ns
+        # Signed: a later batch can start before the origin (blocks of one
+        # launch need not begin in index order); UInt64 subtraction would wrap.
+        var ts_us = Float64(Int64(start_ns) - Int64(base)) / 1000.0
         var dur_us = Float64(end_ns - start_ns) / 1000.0
         var frag = (
             '{"name":"'
@@ -269,7 +282,7 @@ struct TraceProfiler(Movable):
         )
         var f = open(self.path, "w")
         f.write(doc)
-        f.close()
+        f^.close()
         print(
             "[profiler] wrote "
             + String(self.n_events)
@@ -277,3 +290,139 @@ struct TraceProfiler(Movable):
             + self.path
             + " (open in https://ui.perfetto.dev)"
         )
+
+
+# ===----------------------------------------------------------------------=== #
+# Per-kernel GPU tracing
+# ===----------------------------------------------------------------------=== #
+#
+# (KernelTrace / trace_event / the globaltimer read live in llmm/hal/trace.mojo.)
+# A kernel that wants device-side timing takes one extra argument,
+# `trace: KernelTrace`, and brackets its body with `gpu_trace_begin(trace)` /
+# `gpu_trace_end(trace)`. Without `-D LLMM_TRACE_GPU=1`, `KernelTrace` is
+# `NullTrace`: zero-sized (no kernel-ABI bytes) and its calls sit under a
+# `comptime if`, so the PTX is byte-identical to the kernel without the
+# argument (proved in docs/ai/structured_kernels_cleanup.md with a PTX diff).
+# With the define, `GmemTrace` points at a device buffer of two UInt64 slots
+# per block (blocks of a 2-D/3-D grid are linearised x-fastest) holding the
+# begin and end `globaltimer` (NVIDIA only; Metal has no timer, so there the
+# stamps stay 0 and `emit` skips them, producing no events).
+#
+# Host side: build a `GpuKernelTrace` per launch, pass `.kernel_arg()` to the
+# kernel, then `.emit(...)` after the launch to append one Perfetto "X" event
+# per block to a `TraceProfiler` (lane pid=1, tid=block). `globaltimer` and the
+# host `global_perf_counter_ns` are different clocks, so the GPU lane has its
+# own origin (the profiler's `gpu_t0_ns`, the earliest block start of the first
+# emitted launch) rather than being aligned with the CPU lanes.
+
+comptime GPU_TRACE_SLOTS_PER_BLOCK = 2
+
+
+@always_inline
+def _linear_block_id() -> Int:
+    """Row-major block index over the whole grid, x fastest:
+    x + grid.x * (y + grid.y * z), in [0, grid.x*grid.y*grid.z). Using block_idx.x
+    alone would make blocks (0,0) and (0,1) of a 2-D grid share slots."""
+    return Int(
+        block_idx.x + grid_dim.x * (block_idx.y + grid_dim.y * block_idx.z)
+    )
+
+
+@always_inline
+def _is_trace_writer() -> Bool:
+    """True for exactly one thread per block, so a 2-D/3-D block does not have
+    several threads racing on the same slot."""
+    return thread_idx.x == 0 and thread_idx.y == 0 and thread_idx.z == 0
+
+
+@always_inline
+def gpu_trace_begin[TraceBufT: TraceBuf](trace: TraceBufT):
+    """Stamp this block's begin time (one writer per block: thread (0,0,0))."""
+    comptime if GPU_TRACE_ON:
+        if _is_trace_writer():
+            trace_event(trace, _linear_block_id() * GPU_TRACE_SLOTS_PER_BLOCK)
+
+
+@always_inline
+def gpu_trace_end[TraceBufT: TraceBuf](trace: TraceBufT):
+    """Stamp this block's end time (one writer per block: thread (0,0,0))."""
+    comptime if GPU_TRACE_ON:
+        if _is_trace_writer():
+            trace_event(
+                trace, _linear_block_id() * GPU_TRACE_SLOTS_PER_BLOCK + 1
+            )
+
+
+struct GpuKernelTrace(Movable):
+    """Host owner of one launch's trace slots. Allocates nothing unless built
+    with `-D LLMM_TRACE_GPU=1`. `num_blocks` must be the TOTAL block count of the
+    traced launch (grid.x * grid.y * grid.z), not just grid.x."""
+
+    var num_blocks: Int
+    var buf: Optional[DeviceBuffer[DType.uint64]]
+
+    def __init__(out self, ctx: DeviceContext, num_blocks: Int) raises:
+        self.num_blocks = num_blocks
+        self.buf = None
+        comptime if GPU_TRACE_ON:
+            var b = ctx.enqueue_create_buffer[DType.uint64](
+                num_blocks * GPU_TRACE_SLOTS_PER_BLOCK
+            )
+            ctx.enqueue_memset(b, UInt64(0))
+            self.buf = b^
+
+    def kernel_arg(self) -> KernelTrace:
+        comptime if GPU_TRACE_ON:
+            return GmemTrace(
+                rebind[Pointer[UInt64, MutUntrackedOrigin]](
+                    self.buf.value().unsafe_ptr()
+                )
+            )
+        else:
+            return NullTrace()
+
+    def emit(
+        self,
+        ctx: DeviceContext,
+        mut prof: TraceProfiler,
+        name: String,
+        pid: Int = 1,
+    ) raises -> Int:
+        """Synchronise, read the slots back and append one event per block that
+        recorded both stamps. Returns the number of events (0 when off)."""
+        comptime if not GPU_TRACE_ON:
+            return 0
+        else:
+            ctx.synchronize()
+            var n = self.num_blocks * GPU_TRACE_SLOTS_PER_BLOCK
+            var host = ctx.enqueue_create_host_buffer[DType.uint64](n)
+            ctx.enqueue_copy(host, self.buf.value())
+            ctx.synchronize()
+            var emitted = 0
+            if prof.enabled and not prof.gpu_lane_named:
+                prof.gpu_lane_named = True
+                prof.process_name(pid, "GPU kernels (globaltimer)")
+            if prof.enabled and not prof.has_gpu_t0:
+                # Origin = the earliest block start, not the first block in
+                # index order, so every block of this launch has ts >= 0.
+                var first = UInt64(0)
+                for blk in range(self.num_blocks):
+                    var t0 = host[blk * GPU_TRACE_SLOTS_PER_BLOCK]
+                    var t1 = host[blk * GPU_TRACE_SLOTS_PER_BLOCK + 1]
+                    if t0 == 0 or t1 < t0:
+                        continue
+                    if first == 0 or t0 < first:
+                        first = t0
+                if first != 0:
+                    prof.gpu_t0_ns = first
+                    prof.has_gpu_t0 = True
+            for blk in range(self.num_blocks):
+                var t0 = host[blk * GPU_TRACE_SLOTS_PER_BLOCK]
+                var t1 = host[blk * GPU_TRACE_SLOTS_PER_BLOCK + 1]
+                if t0 == 0 or t1 < t0:
+                    continue
+                prof.complete(
+                    name, "gpu", t0, t1, pid=pid, tid=blk, gpu_clock=True
+                )
+                emitted += 1
+            return emitted

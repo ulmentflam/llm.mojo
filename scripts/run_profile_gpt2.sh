@@ -9,19 +9,9 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 if [ -z "${MOJO_PYTHON_LIBRARY:-}" ]; then
-	for lib in .pixi/envs/default/lib/libpython3*.dylib \
-		.pixi/envs/default/lib/libpython3*.so; do
-		if [ -f "$lib" ]; then
-			export MOJO_PYTHON_LIBRARY="$lib"
-			break
-		fi
-	done
-fi
-
-if [ -z "${MOJO_PYTHON_LIBRARY:-}" ]; then
-	echo "error: libpython not found under .pixi/envs/default/lib" >&2
-	echo "hint: run 'make install' from the repo root" >&2
-	exit 1
+	# Prints its own error and exits 1 if nothing is found (set -e aborts).
+	MOJO_PYTHON_LIBRARY="$("$ROOT/scripts/_find_libpython.sh" "$ROOT")"
+	export MOJO_PYTHON_LIBRARY
 fi
 
 # Default to the standard profiling binary; profile-threads-cpu overrides this

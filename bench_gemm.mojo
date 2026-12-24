@@ -3,9 +3,9 @@
 Times, in ONE process (so ambient GPU load cancels in the ratios), the REAL
 GPT-2 124M linear-layer shapes for three arms:
 
-  * `linalg.matmul[transpose_b=True, target="gpu"]` in bf16  (the CURRENT path
+  * `linalg.matmul[transpose_b=True]` in bf16  (the CURRENT path
     matmul_fwd's Metal branch takes),
-  * `linalg.matmul[transpose_b=True, target="gpu"]` in fp32  (to quantify the
+  * `linalg.matmul[transpose_b=True]` in fp32  (to quantify the
     bf16 headroom the current path is / isn't getting),
   * a hand-written register-tiled SIMD GEMM (fp32 accumulate, no tensor cores)
     — "Plan B", because Mojo's `layout.tensor_core.TensorCore` MMA store_d does
@@ -28,7 +28,7 @@ Run under the shared GPU lock:
 from std.math import ceildiv, sqrt
 from std.time import global_perf_counter_ns
 from layout import TileTensor
-from layout.tile_layout import row_major
+from layout.layout import row_major
 from layout.tile_tensor import stack_allocation
 from linalg.matmul import matmul
 from max.gpu.host import DeviceContext
@@ -83,12 +83,12 @@ def gemm_simd_kernel[
     var block_row = Int(block_idx.y) * BM
     var block_col = Int(block_idx.x) * BN
 
-    var a_sh = stack_allocation[
-        in_dtype, address_space=AddressSpace.SHARED
-    ](row_major[BM, BK]())
-    var b_sh = stack_allocation[
-        in_dtype, address_space=AddressSpace.SHARED
-    ](row_major[BK, BN]())
+    var a_sh = stack_allocation[in_dtype, address_space=AddressSpace.shared](
+        row_major[BM, BK]()
+    )
+    var b_sh = stack_allocation[in_dtype, address_space=AddressSpace.shared](
+        row_major[BK, BN]()
+    )
 
     var acc = Array[Float32, TM * TN](fill=0.0)
 
@@ -101,9 +101,9 @@ def gemm_simd_kernel[
             var j = e % BK
             var gr = block_row + i
             var gk = k0 + j
-            a_sh.ptr[unsafe_offset=e] = a_ptr[unsafe_offset=gr * K + gk] if (
-                gr < M and gk < K
-            ) else Scalar[in_dtype](0)
+            a_sh.unsafe_ptr()[unsafe_offset=e] = a_ptr[
+                unsafe_offset=gr * K + gk
+            ] if (gr < M and gk < K) else Scalar[in_dtype](0)
             e += NTHREADS
         e = t
         while e < BK * BN:
@@ -113,11 +113,11 @@ def gemm_simd_kernel[
             var gk = k0 + kj
 
             comptime if transpose_b:
-                b_sh.ptr[unsafe_offset=e] = b_ptr[
+                b_sh.unsafe_ptr()[unsafe_offset=e] = b_ptr[
                     unsafe_offset=gn * K + gk
                 ] if (gn < N and gk < K) else Scalar[in_dtype](0)
             else:
-                b_sh.ptr[unsafe_offset=e] = b_ptr[
+                b_sh.unsafe_ptr()[unsafe_offset=e] = b_ptr[
                     unsafe_offset=gk * N + gn
                 ] if (gn < N and gk < K) else Scalar[in_dtype](0)
             e += NTHREADS
@@ -127,11 +127,11 @@ def gemm_simd_kernel[
             var a_frag = Array[Float32, TM](uninitialized=True)
             var b_frag = Array[Float32, TN](uninitialized=True)
             comptime for i in range(TM):
-                a_frag[i] = a_sh.ptr[
+                a_frag[i] = a_sh.unsafe_ptr()[
                     unsafe_offset=(ty * TM + i) * BK + kk
                 ].cast[DType.float32]()
             comptime for j in range(TN):
-                b_frag[j] = b_sh.ptr[
+                b_frag[j] = b_sh.unsafe_ptr()[
                     unsafe_offset=kk * BN + (tx * TN + j)
                 ].cast[DType.float32]()
             comptime for i in range(TM):
@@ -206,14 +206,14 @@ def linalg_gemm[
         row_major(M, N),
     )
     var a = TileTensor(
-        Span[Scalar[dtype], ImmutAnyOrigin](unsafe_ptr=a_ptr, length=M * K),
+        Span[Scalar[dtype], ImmAnyOrigin](unsafe_ptr=a_ptr, length=M * K),
         row_major(M, K),
     )
     var b = TileTensor(
-        Span[Scalar[dtype], ImmutAnyOrigin](unsafe_ptr=b_ptr, length=N * K),
+        Span[Scalar[dtype], ImmAnyOrigin](unsafe_ptr=b_ptr, length=N * K),
         row_major(N, K),
     )
-    matmul[transpose_b=True, target="gpu"](c, a, b, ctx=ctx)
+    matmul[transpose_b=True](c, a, b, ctx=ctx)
 
 
 # ===----------------------------------------------------------------------=== #

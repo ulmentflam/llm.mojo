@@ -44,11 +44,6 @@ comptime ROTARY_BASE = 1024.0
 comptime ROTARY_BLOCK = 128
 
 
-def rotary_pairs(head_dim: Int) -> Int:
-    """Number of rotated pairs per head (the non-identity ones): hd / 4."""
-    return head_dim // 4
-
-
 def rotary_table_host(max_seq_len: Int, head_dim: Int) -> List[Float32]:
     """fp32 [cos | sin] table, each [max_seq_len, hd/4] row-major.
 
@@ -179,8 +174,7 @@ def rotary_qk_rows[
     comptime if is_cpu[target]():
         var total = batch_size * seq_len
 
-        @__parameter
-        def _worker(w: Int):
+        def _worker(w: Int) {imm}:
             var bt = w
             var t = bt % seq_len
             var row_base = bt * 3 * C
@@ -196,7 +190,7 @@ def rotary_qk_rows[
                             table_rows * n + t * n + i,
                         )
 
-        traced_parallelize["rotary_qk", _worker](total)
+        traced_parallelize["rotary_qk"](_worker, total)
     elif is_gpu[target]():
         comptime gpu_kernel = rotary_qk_gpu[dtype, inverse]
         var compiled = ctx.compile_function[gpu_kernel]()

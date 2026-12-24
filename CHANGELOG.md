@@ -5,6 +5,44 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - 2026-12-20
+
+### Added
+
+- **`llmm/hal/`, a shared kernel layer** (tile I/O, `Mma`, mbarrier and release/acquire pipelines, block/warp/lane reducers, launch helpers, GPU trace, tile GEMM), one source for NVIDIA, Metal and CPU; 7 hal test files run on GB10, `apple-m4-metal4` cross-compiles. See `docs/ai/structured_kernels_hal.md`.
+- **Flash attention (FlashAttention-2 fwd+bwd on hal, head_dim 64) is the GB10 default**: trainer step 0.718x bf16 and 0.712x fp32 of the cuBLAS GEMM attention, `acts.att_probs` no longer allocated (-1152 MiB bf16 at B=4, T=1024); sm_120 and Metal keep the GEMM route, opt in with `-D LLMM_HAL_FLASH_FWD=1 -D LLMM_HAL_FLASH_BWD=1`; `-D LLMM_GEMM_ATTENTION=1` restores the old route. `docs/ai/structured_kernels_flash_attention.md`.
+- Attention batched GEMMs on `hal.gemm` (opt-in `-D LLMM_HAL_ATTN_GEMM=1`): 0.94-1.00x of cuBLAS across QK^T, P.V, dK/dV in bf16 and TF32, parity within noise, so cuBLAS stays the NVIDIA route. `docs/ai/structured_kernels_attention_gemm.md`.
+- `make mac-probes` (`scripts/mac_probes.sh`, `tests/mac/`): one-command Apple Silicon probe pack with `MAC_PROBES_CROSS=1` for a Linux cross-compile check; first run on an M4 Max found that 16x16 simdgroup MMA needs GPU family 10 and relaxed atomics fail (hal uses 8x8 and release/acquire).
+- Mac batch 2 on an M4 Max: hal tests, probes and gates pass, but hal flash and hal.gemm measured slower than the legacy Metal attention routes (train step 2.09x fp32), so Metal stays on the legacy routes and hal stays opt-in there.
+- `make build-infer-notf32` builds the strict-fp32 inference binary behind the 15-token HF generation pin; `bench_rowwise.mojo` and `bench_norm_muon.mojo` join the compile-only coverage.
+
+### Changed
+
+- **Row-wise, optimizer and norm kernels on hal reducers** (softmax, fused classifier, LayerNorm, global norm, Muon momentum): new/old within A/A noise on GB10 and byte-identical PTX for most kernels; softmax/classifier row sums reorder (tail folded into stream 0), so 74-step val moves (bf16 3.5068 -> 3.5028 and fp8 3.5361 -> 3.5205 on the row-wise change alone, both deterministic). `docs/ai/structured_kernels_rowwise.md`.
+- fp8/fp4 transpose kernels on `hal.TransposeTile`: byte-identical gradients on all 148 tensors, perf inside A/A. `docs/ai/structured_kernels_lowp.md`.
+- Cleanup: several hundred lines of dead kernels (the largest: ~435 lines of old attention GEMM and transpose code) deleted with grep proofs, deprecation warnings swept to 0 in the trainer and `zero.mojo`, opt-in per-kernel GPU trace (`-D LLMM_TRACE_GPU=1`, zero cost off), ctx/target compile guard on every public matmul entry; the Makefile passes `--target-accelerator apple-mN-metal4` on macOS and detects NVIDIA via `/proc/driver/nvidia` so a slow `nvidia-smi` no longer silently skips the NVIDIA-only builds in `make check`. `docs/ai/structured_kernels_cleanup.md`.
+- **Mojo 1.3.0 / MAX 26.8** (was 1.2.0 / 26.7). Closures use capture lists
+  (`{imm}`), `DeviceContext` is parametric on a `CompilationTarget`
+  (`GPT2[target, CT, WS]`, `ZeroContext[..., CT]`, `CPU_CTX_TARGET` /
+  `GPU_CTX_TARGET`), `Pointer` placeholders are `unsafe_dangling()`, custom ops'
+  `execute` drops `target`, the MAX Python layers moved to `max.nn` / `max.tensor` /
+  `max.functional`, and the cuBLAS entry points MAX dropped are bound in
+  `llmm/cublas_ext.mojo`. No numerics change intended: verify-cpu bit-identical,
+  verify-gpu within 4.4e-7. See `docs/ai/mojo_1_3_migration.md`.
+
+### Fixed
+
+- Token sampler (Mojo `llmm.sampler`, `max_gpt2_common.sample_softmax`, `tests/_sampler_reference.py`) subtracts the max logit before exp and accumulates norm and cdf in float64: llm.c's raw expf underflows to 0 below about -87.3, GPT-2 logits at <|endoftext|> positions are -90..-222, so every term was 0 and the n-1 fallback (token 50256) fired every time, producing <|endoftext|> streams. Deliberate behaviour change: draws no longer match llm.c's.
+- A dataloader shard that fails to open raises a catchable error again (it
+  aborted on the first Mojo 1.3 build); `split` skips absent planes by
+  comparing against the placeholder; `matmul` asserts at compile time that the
+  target string agrees with the context type; `scripts/test_log.py` parses the
+  Mojo 1.3 lowercase `TestSuite` lines (the old parser counted failures as 0);
+  attention equivalence tests choose TF32 tolerances from MAX's
+  `Accelerator().api`; `make test-python` warms the MAX kernel cache first and no
+  longer lets its `--last-failed` retry mask a collection error (the old gate
+  could pass having run 17 of ~440 tests; now 448 collected).
+
 ## [Unreleased] - 2026-09-28
 
 ### Added

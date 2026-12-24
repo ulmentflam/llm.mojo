@@ -20,9 +20,10 @@ from std.testing import assert_true, TestSuite
 
 from max.gpu.host import DeviceContext
 
+from llmm.vendor import CPU_CTX_TARGET
 from llmm.memory import MutMemPtr, as_mut_kernel, as_immut_kernel_from_mut
 from llmm.rotary import rotary_qk_rows, rotary_table_host
-from _gpu_test_common import shared_gpu_ctx
+from _gpu_test_common import HAS_TEST_GPU, shared_gpu_ctx
 
 comptime B = 2
 comptime T = 5
@@ -50,7 +51,7 @@ def _zeros(n: Int) -> List[Float32]:
 def _run_cpu[
     inverse: Bool
 ](qkv: List[Float32], tbl: List[Float32]) raises -> List[Float32]:
-    var ctx = DeviceContext(api="cpu")
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
     var buf = ctx.enqueue_create_host_buffer[DType.float32](NQKV)
     var tb = ctx.enqueue_create_host_buffer[DType.float32](len(tbl))
     ctx.synchronize()
@@ -205,7 +206,7 @@ def test_inverse_undoes_forward_and_is_the_adjoint() raises:
     assert_true(abs(lhs - rhs) < 1e-3, "inverse is not the adjoint")
 
 
-def test_gpu_matches_cpu() raises:
+def _gpu_body_gpu_matches_cpu[on: Bool]() raises:
     var tbl = rotary_table_host(TMAX, HD)
     var x = _fill(_zeros(NQKV), 11)
     var fc = _run_cpu[False](x, tbl)
@@ -215,6 +216,16 @@ def test_gpu_matches_cpu() raises:
     for i in range(NQKV):
         assert_true(abs(fc[i] - fg[i]) < 1e-6, "gpu forward != cpu forward")
         assert_true(abs(ic[i] - ig[i]) < 1e-6, "gpu inverse != cpu inverse")
+
+
+def test_gpu_matches_cpu() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_gpu_matches_cpu[True]()
+    else:
+        print(
+            "SKIP tests/test_rotary.mojo::test_gpu_matches_cpu: needs an NVIDIA"
+            " or Apple GPU"
+        )
 
 
 def main() raises:

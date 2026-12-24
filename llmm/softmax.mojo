@@ -1,9 +1,9 @@
 from extensibility import register
-from max.gpu.primitives import block
+from llmm.hal.reduce import BlockReducer, OnlineSoftmax
+from llmm.hal.launch import DeviceInfo, grid_rows
 from extensibility import InputTensor
 from max.gpu.host import DeviceContext
 from std.math import fma, ceildiv, exp
-from max.gpu.host import DeviceAttribute
 from std.sys import simd_width_of, align_of
 from max.gpu.host.info import is_cpu, is_gpu
 from extensibility.managed_tensor_slice import (
@@ -15,6 +15,8 @@ from max.gpu import block_dim, block_idx, grid_dim, thread_idx
 
 from llmm.profiler import traced_parallelize
 from llmm.memory import ImmutKernelPtr, MutKernelPtr
+from llmm.vendor import ctx_target_name, as_input_tensor, as_mutable_tensor
+from extensibility import Input, MutableInput, TileTensorable
 
 
 # ===----------------------------------------------------------------------=== #
@@ -65,7 +67,7 @@ def softmax_phase_1_and_2_cpu[
     """Phase 1 (fused online max/sum over V) and phase 2 (lane merge) of
     the row softmax. Returns (m_row, s_row), ready for any epilogue:
     normalize, loss, or the fused classifier gradient."""
-    var m = SIMD[DType.float32, width](Scalar[DType.float32].MIN_FINITE)
+    var m = SIMD[DType.float32, width](Scalar[DType.float32].min_finite)
     var s = SIMD[DType.float32, width](0.0)
 
     # Fused Max with Sum over V. The while form keeps a single `v` (a `for`
@@ -151,8 +153,7 @@ def softmax_fwd_cpu[
     var rows_per_worker = ceildiv(total, max_workers)
     var num_workers = ceildiv(total, rows_per_worker)
 
-    @__parameter
-    def _worker(w: Int):
+    def _worker(w: Int) {imm}:
         var base = w * rows_per_worker
         var count = min(rows_per_worker, total - base)
         for local in range(count):
@@ -165,7 +166,7 @@ def softmax_fwd_cpu[
                 Int(vocab_size_padded),
             )
 
-    traced_parallelize["softmax_fwd", _worker](num_workers)
+    traced_parallelize["softmax_fwd"](_worker, num_workers)
 
 
 @always_inline
@@ -186,37 +187,30 @@ def softmax_phase_1_and_2_gpu[
     block, so every thread must call this the same number of times."""
     comptime BLOCK_SPAN = BLOCK_SIZE * width
 
-    var m = SIMD[DType.float32, width](Scalar[DType.float32].MIN_FINITE)
-    var s = SIMD[DType.float32, width](0.0)
-    var m_tail = Scalar[DType.float32].MIN_FINITE
-    var s_tail = Scalar[DType.float32](0.0)
-
+    # hal.OnlineSoftmax: per-lane (m, s) streams, ragged tail folded into
+    # stream 0, then merge across the block with BlockReducer.
+    var sm = OnlineSoftmax[width]()
+    comptime align = align_of[SIMD[dtype, width]]()
     for tile_base in range(0, vocab_size, BLOCK_SPAN):
         var lane_base = tile_base + tid * width
         if lane_base + width <= vocab_size:
             var idx = row * vocab_size_padded + lane_base
-            _softmax_comp_max[dtype, width, aligned=True](idx, logits_ptr, s, m)
+            sm.update(
+                (logits_ptr.unsafe_offset(idx))
+                .unsafe_load[width=width, alignment=align]()
+                .cast[DType.float32]()
+            )
         elif lane_base < vocab_size:
             # Ragged edge of the last tile.
             # This is so every thread keeps the same tile trip count for the reductions.
             for i in range(lane_base, vocab_size):
-                var idx = row * vocab_size_padded + i
-                _softmax_comp_max[dtype, 1, aligned=True](
-                    idx, logits_ptr, s_tail, m_tail
+                sm.update_scalar(
+                    logits_ptr[unsafe_offset=row * vocab_size_padded + i].cast[
+                        DType.float32
+                    ]()
                 )
 
-    # Per-thread merge
-    var m_thread = max(m.reduce_max(), m_tail)
-    var s_thread = (
-        s * exp(m - SIMD[DType.float32, width](m_thread))
-    ).reduce_add() + s_tail * exp(m_tail - m_thread)
-
-    # Merge across the block
-    var m_row = block.max[block_size=BLOCK_SIZE](m_thread)
-    s_thread = s_thread * exp(m_thread - m_row)
-    var s_row = block.sum[block_size=BLOCK_SIZE](s_thread)
-
-    return (m_row, s_row)
+    return sm.reduce[BlockReducer[BLOCK_SIZE]]()
 
 
 @always_inline
@@ -314,7 +308,7 @@ def softmax_fwd[
     vocab_size: Int64,  # Our V
     vocab_size_padded: Int64,  # Our Vp
     ctx: DeviceContext,
-) capturing raises:
+) raises:
     comptime if is_cpu[target]():
         comptime simd_width = simd_width_of[dtype]()
         softmax_fwd_cpu[dtype, simd_width](
@@ -327,13 +321,9 @@ def softmax_fwd[
         )
     elif is_gpu[target]():
         comptime BLOCK_SIZE = 256
-        comptime SM_OVERPROVISION = 32
         var device_ctx = ctx
         var num_rows = Int(batch_size * seq_len)
-        var num_sm = device_ctx.get_attribute(
-            DeviceAttribute.MULTIPROCESSOR_COUNT
-        )
-        var num_blocks = max(min(num_rows, SM_OVERPROVISION * num_sm), 1)
+        var num_blocks = grid_rows(DeviceInfo.get(device_ctx), num_rows)
 
         comptime gpu_kernel = softmax_fwd_gpu[dtype, BLOCK_SIZE]
         var compiled = device_ctx.compile_function[gpu_kernel]()
@@ -355,18 +345,19 @@ def softmax_fwd[
 @register("softmax_fwd")
 struct SoftmaxFwd:
     @staticmethod
-    def execute[
-        dtype: DType,
-        target: StaticString,
-    ](
-        probs: MutableInputTensor[dtype=dtype, rank=1, static_spec=...],
-        logits: InputTensor[dtype=dtype, rank=1, static_spec=...],
+    def execute(
+        probs_arg: Some[MutableInput & TileTensorable],
+        logits_arg: Some[Input & TileTensorable],
         batch_size: Int64,  # Our B
         seq_len: Int64,  # Our T
         vocab_size: Int64,  # Our V
         vocab_size_padded: Int64,  # Our Vp
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
+        comptime dtype = type_of(probs_arg).dtype
+        var probs = as_mutable_tensor[dtype, 1](probs_arg)
+        var logits = as_input_tensor[dtype, 1](logits_arg)
+        comptime target = ctx_target_name[ctx.target]()
         if probs.size() != Int(batch_size * seq_len * vocab_size_padded):
             raise Error(
                 "probs must have the same size as batch_size * seq_len *"
@@ -517,8 +508,7 @@ def softmax_bwd_cpu[
     var rows_per_worker = ceildiv(total, max_workers)
     var num_workers = ceildiv(total, rows_per_worker)
 
-    @__parameter
-    def _worker(w: Int):
+    def _worker(w: Int) {imm}:
         var base = w * rows_per_worker
         var count = min(rows_per_worker, total - base)
         for local in range(count):
@@ -532,7 +522,7 @@ def softmax_bwd_cpu[
                 Int(vocab_size_padded),
             )
 
-    traced_parallelize["softmax_bwd", _worker](num_workers)
+    traced_parallelize["softmax_bwd"](_worker, num_workers)
 
 
 @always_inline
@@ -573,7 +563,9 @@ def _softmax_bwd_gpu[
         # block reduction. Inside the row loop: accumulators and dot_row
         # are per-row state, same scoping rule as the forward.
         var dot_thread = accumulator.reduce_add() + accumulator_tail
-        var dot_row = block.sum[block_size=BLOCK_SIZE](dot_thread)
+        var dot_row = BlockReducer[BLOCK_SIZE].sum[DType.float32, 1](
+            SIMD[DType.float32, 1](dot_thread)
+        )
 
         var dot_vec = SIMD[DType.float32, width](dot_row)
         for tile_base in range(0, vocab_size, BLOCK_SPAN):
@@ -641,7 +633,7 @@ def softmax_bwd[
     vocab_size: Int64,  # Our V
     vocab_size_padded: Int64,  # Our Vp
     ctx: DeviceContext,
-) capturing raises:
+) raises:
     comptime if is_cpu[target]():
         comptime simd_width = simd_width_of[dtype]()
         softmax_bwd_cpu[dtype, simd_width](
@@ -655,13 +647,9 @@ def softmax_bwd[
         )
     elif is_gpu[target]():
         comptime BLOCK_SIZE = 256
-        comptime SM_OVERPROVISION = 32
         var device_ctx = ctx
         var num_rows = Int(batch_size * seq_len)
-        var num_sm = device_ctx.get_attribute(
-            DeviceAttribute.MULTIPROCESSOR_COUNT
-        )
-        var num_blocks = max(min(num_rows, SM_OVERPROVISION * num_sm), 1)
+        var num_blocks = grid_rows(DeviceInfo.get(device_ctx), num_rows)
 
         comptime gpu_kernel = softmax_bwd_gpu[dtype, BLOCK_SIZE]
         var compiled = device_ctx.compile_function[gpu_kernel]()
@@ -684,19 +672,21 @@ def softmax_bwd[
 @register("softmax_bwd")
 struct SoftmaxBwd:
     @staticmethod
-    def execute[
-        dtype: DType,
-        target: StaticString,
-    ](
-        d_logits: MutableInputTensor[dtype=dtype, rank=1, static_spec=...],
-        d_probs: InputTensor[dtype=dtype, rank=1, static_spec=...],
-        probs: InputTensor[dtype=dtype, rank=1, static_spec=...],
+    def execute(
+        d_logits_arg: Some[MutableInput & TileTensorable],
+        d_probs_arg: Some[Input & TileTensorable],
+        probs_arg: Some[Input & TileTensorable],
         batch_size: Int64,  # Our B
         seq_len: Int64,  # Our T
         vocab_size: Int64,  # Our V
         vocab_size_padded: Int64,  # Our Vp
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
+        comptime dtype = type_of(d_logits_arg).dtype
+        var d_logits = as_mutable_tensor[dtype, 1](d_logits_arg)
+        var d_probs = as_input_tensor[dtype, 1](d_probs_arg)
+        var probs = as_input_tensor[dtype, 1](probs_arg)
+        comptime target = ctx_target_name[ctx.target]()
         if d_logits.size() != Int(batch_size * seq_len * vocab_size_padded):
             raise Error(
                 "d_logits must have the same size as batch_size * seq_len *"

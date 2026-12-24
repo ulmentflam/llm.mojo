@@ -27,10 +27,11 @@ from std.testing import assert_true, TestSuite
 
 from max.gpu.host import DeviceContext
 
+from llmm.vendor import CPU_CTX_TARGET
 from llmm.memory import MutMemPtr, as_mut_kernel, as_immut_kernel_from_mut
 from llmm.qk_norm import qk_rows_fwd, qk_rows_bwd
 from llmm.rotary import rotary_qk_rows, rotary_table_host
-from _gpu_test_common import shared_gpu_ctx
+from _gpu_test_common import HAS_TEST_GPU, shared_gpu_ctx
 
 comptime B = 2
 comptime T = 5
@@ -82,19 +83,14 @@ def _merge(dq: List[Float32], dk: List[Float32]) -> List[Float32]:
 # --- runners: every one takes/returns plain lists, target picks the context --- #
 
 
-def _with_ctx[target: StaticString]() raises -> DeviceContext:
-    comptime if target == "cpu":
-        return DeviceContext(api="cpu")
-    else:
-        return shared_gpu_ctx()
-
-
-def _fwd[
+def _fwd_impl[
     target: StaticString, do_norm: Bool, do_rot: Bool, E: DType = DType.float32
-](q: List[Float32], k: List[Float32], tbl: List[Float32]) raises -> Tuple[
-    List[Float32], List[Float32]
-]:
-    var ctx = _with_ctx[target]()
+](
+    ctx: DeviceContext,
+    q: List[Float32],
+    k: List[Float32],
+    tbl: List[Float32],
+) raises -> Tuple[List[Float32], List[Float32]]:
     var hq = ctx.enqueue_create_host_buffer[E](NH_ELEMS)
     var hk = ctx.enqueue_create_host_buffer[E](NH_ELEMS)
     var ht = ctx.enqueue_create_host_buffer[DType.float32](len(tbl))
@@ -140,15 +136,15 @@ def _fwd[
     return (oq^, ok^)
 
 
-def _bwd[
+def _bwd_impl[
     target: StaticString, do_norm: Bool, do_rot: Bool, E: DType = DType.float32
 ](
+    ctx: DeviceContext,
     gq: List[Float32],
     gk: List[Float32],
     qkv: List[Float32],
     tbl: List[Float32],
 ) raises -> Tuple[List[Float32], List[Float32]]:
-    var ctx = _with_ctx[target]()
     var hq = ctx.enqueue_create_host_buffer[E](NH_ELEMS)
     var hk = ctx.enqueue_create_host_buffer[E](NH_ELEMS)
     var hx = ctx.enqueue_create_host_buffer[E](NQKV)
@@ -202,11 +198,44 @@ def _bwd[
     return (oq^, ok^)
 
 
+def _fwd[
+    target: StaticString, do_norm: Bool, do_rot: Bool, E: DType = DType.float32
+](q: List[Float32], k: List[Float32], tbl: List[Float32]) raises -> Tuple[
+    List[Float32], List[Float32]
+]:
+    # A context's type is parametric on its target: the CPU and GPU paths each
+    # build their own typed context, the impl takes it generically.
+    comptime if target == "cpu":
+        var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
+        return _fwd_impl[target, do_norm, do_rot, E](ctx, q, k, tbl)
+    else:
+        return _fwd_impl[target, do_norm, do_rot, E](
+            shared_gpu_ctx(), q, k, tbl
+        )
+
+
+def _bwd[
+    target: StaticString, do_norm: Bool, do_rot: Bool, E: DType = DType.float32
+](
+    gq: List[Float32],
+    gk: List[Float32],
+    qkv: List[Float32],
+    tbl: List[Float32],
+) raises -> Tuple[List[Float32], List[Float32]]:
+    comptime if target == "cpu":
+        var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
+        return _bwd_impl[target, do_norm, do_rot, E](ctx, gq, gk, qkv, tbl)
+    else:
+        return _bwd_impl[target, do_norm, do_rot, E](
+            shared_gpu_ctx(), gq, gk, qkv, tbl
+        )
+
+
 def _rotary_tokens[
     inverse: Bool
 ](qkv: List[Float32], tbl: List[Float32]) raises -> List[Float32]:
     """The pre-W10 token-layout rotary kernel (CPU), for the composition."""
-    var ctx = DeviceContext(api="cpu")
+    var ctx = DeviceContext[CPU_CTX_TARGET](api="cpu")
     var buf = ctx.enqueue_create_host_buffer[DType.float32](NQKV)
     var tb = ctx.enqueue_create_host_buffer[DType.float32](len(tbl))
     ctx.synchronize()
@@ -365,20 +394,60 @@ def test_bwd_cpu_rot_only() raises:
     _check_bwd_vs_ref["cpu", False]()
 
 
-def test_fwd_gpu_norm_rot() raises:
+def _gpu_body_fwd_gpu_norm_rot[on: Bool]() raises:
     _check_fwd_vs_ref["gpu", True]()
 
 
-def test_fwd_gpu_rot_only() raises:
+def test_fwd_gpu_norm_rot() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_fwd_gpu_norm_rot[True]()
+    else:
+        print(
+            "SKIP tests/test_qk_rotary_fused.mojo::test_fwd_gpu_norm_rot: needs"
+            " an NVIDIA or Apple GPU"
+        )
+
+
+def _gpu_body_fwd_gpu_rot_only[on: Bool]() raises:
     _check_fwd_vs_ref["gpu", False]()
 
 
-def test_bwd_gpu_norm_rot() raises:
+def test_fwd_gpu_rot_only() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_fwd_gpu_rot_only[True]()
+    else:
+        print(
+            "SKIP tests/test_qk_rotary_fused.mojo::test_fwd_gpu_rot_only: needs"
+            " an NVIDIA or Apple GPU"
+        )
+
+
+def _gpu_body_bwd_gpu_norm_rot[on: Bool]() raises:
     _check_bwd_vs_ref["gpu", True]()
 
 
-def test_bwd_gpu_rot_only() raises:
+def test_bwd_gpu_norm_rot() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_bwd_gpu_norm_rot[True]()
+    else:
+        print(
+            "SKIP tests/test_qk_rotary_fused.mojo::test_bwd_gpu_norm_rot: needs"
+            " an NVIDIA or Apple GPU"
+        )
+
+
+def _gpu_body_bwd_gpu_rot_only[on: Bool]() raises:
     _check_bwd_vs_ref["gpu", False]()
+
+
+def test_bwd_gpu_rot_only() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_bwd_gpu_rot_only[True]()
+    else:
+        print(
+            "SKIP tests/test_qk_rotary_fused.mojo::test_bwd_gpu_rot_only: needs"
+            " an NVIDIA or Apple GPU"
+        )
 
 
 def test_fused_equals_old_two_kernel_composition() raises:
@@ -403,7 +472,7 @@ def test_fused_equals_old_two_kernel_composition() raises:
     assert_true(_maxdiff(d_old, d_new) < 2e-5, "bwd: fused != old")
 
 
-def test_gpu_matches_cpu_all_combos() raises:
+def _gpu_body_gpu_matches_cpu_all_combos[on: Bool]() raises:
     var tbl = rotary_table_host(TMAX, HD)
     var qkv = _fill(NQKV, 41)
     var q = _split(qkv, 0)
@@ -418,6 +487,16 @@ def test_gpu_matches_cpu_all_combos() raises:
     var bg = _bwd["gpu", True, True](gq, gk, qkv, tbl)
     assert_true(_maxdiff(bc[0], bg[0]) < 1e-5, "gpu bwd dq != cpu")
     assert_true(_maxdiff(bc[1], bg[1]) < 1e-5, "gpu bwd dk != cpu")
+
+
+def test_gpu_matches_cpu_all_combos() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_gpu_matches_cpu_all_combos[True]()
+    else:
+        print(
+            "SKIP tests/test_qk_rotary_fused.mojo::test_gpu_matches_cpu_all_combos:"
+            " needs an NVIDIA or Apple GPU"
+        )
 
 
 def test_position_zero_and_identity_half_are_norm_only() raises:
@@ -450,7 +529,7 @@ def _round_bf16(x: List[Float32]) -> List[Float32]:
     return out^
 
 
-def test_bf16_gpu_vs_float64_model() raises:
+def _gpu_body_bf16_gpu_vs_float64_model[on: Bool]() raises:
     # The training build is bf16, every other case here is fp32. GPU only (a
     # bf16 "cpu" instantiation crashes AArch64 codegen). The model sees the same
     # bf16-rounded inputs the kernel reads; 0.03 is about two ulps of the
@@ -482,6 +561,16 @@ def test_bf16_gpu_vs_float64_model() raises:
         < 0.03,
         "bf16 fused backward dk != float64 model",
     )
+
+
+def test_bf16_gpu_vs_float64_model() raises:
+    comptime if HAS_TEST_GPU:
+        _gpu_body_bf16_gpu_vs_float64_model[True]()
+    else:
+        print(
+            "SKIP tests/test_qk_rotary_fused.mojo::test_bf16_gpu_vs_float64_model:"
+            " needs an NVIDIA or Apple GPU"
+        )
 
 
 def main() raises:

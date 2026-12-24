@@ -7,13 +7,19 @@ LATEX_SOURCES := docs/backprop.tex
 # Auto-detect python library for Mojo standard library python interop.
 # Keep this a repo-relative path — absolute iCloud paths contain spaces and
 # break Mojo's libpython discovery if MOJO_PYTHON_LIBRARY is unset at runtime.
-MOJO_PYTHON_LIBRARY ?= $(shell find .pixi/envs/default/lib -maxdepth 1 \( -name 'libpython3*.dylib' -o -name 'libpython3*.so' \) -print -quit 2>/dev/null)
+MOJO_PYTHON_LIBRARY ?= $(shell scripts/_find_libpython.sh . 2>/dev/null)
 export MOJO_PYTHON_LIBRARY
 
 TRAIN_MOJO_SRC := train_gpt2.mojo
 TRAIN_BIN := build/train_gpt2
 TRAIN_RUNNER := scripts/run_train_gpt2.sh
-MOJO_INCLUDES := -I .
+# macOS only: build for the Metal 4 deployment target of this chip
+# (apple-m<N>-metal4). Release/acquire atomics (hal CounterPipeline) are
+# rejected on plain metal:N, and relaxed atomics are wrong on Apple (verified
+# by the tests/mac probes). Empty on Linux, so NVIDIA/CPU builds are unchanged.
+METAL4_CHIP := $(shell [ "$$(uname -s)" = Darwin ] && sysctl -n machdep.cpu.brand_string 2>/dev/null | sed -n 's/^Apple M\([0-9][0-9]*\).*/\1/p')
+MOJO_TARGET_FLAGS := $(if $(METAL4_CHIP), --target-accelerator apple-m$(METAL4_CHIP)-metal4,)
+MOJO_INCLUDES := -I .$(MOJO_TARGET_FLAGS)
 # Link libm explicitly: from-scratch weight init (llmm/rand.mojo) draws Gaussian
 # noise via sinf/cosf, which the backend fuses into sincosf — a libm symbol that
 # the AOT linker otherwise reports as "DSO missing from command line".
@@ -31,6 +37,7 @@ WORLD_SIZE ?= 1
 INFER_MOJO_SRC := infer_gpt2.mojo
 INFER_BIN := build/infer_gpt2
 INFER_BIN_BF16 := build/infer_gpt2_bf16
+INFER_BIN_NOTF32 := build/infer_gpt2_notf32
 INFER_BIN_FP8 := build/infer_gpt2_fp8
 
 # Profiling: a single forward/backward/update step on synthetic data, built as
@@ -128,12 +135,19 @@ HAVE_NVCC := $(shell command -v nvcc 2>/dev/null)
 # Detect Apple Silicon so make benchmark auto-selects the Metal path.
 IS_DARWIN := $(shell uname -s 2>/dev/null)
 IS_APPLE_SILICON := $(shell [ "$$(uname -s)" = "Darwin" ] && [ "$$(uname -m)" = "arm64" ] && echo 1 || echo 0)
-# 1 when this host has an NVIDIA GPU that answers nvidia-smi. Mojo resolves
-# has_nvidia_gpu_accelerator(), and with it llmm/vendor.mojo's HAS_CUBLAS,
-# from the build host, so cuBLAS-only code compiles only where this is 1. A
-# driver that hangs counts as no GPU: the 2s timeout keeps a wedged
-# nvidia-smi from stalling every make invocation.
-HAS_NVIDIA_GPU := $(shell command -v nvidia-smi >/dev/null 2>&1 && timeout 2 nvidia-smi >/dev/null 2>&1 && echo 1 || echo 0)
+# 1 when this host has an NVIDIA GPU. Mojo resolves has_nvidia_gpu_accelerator(),
+# and with it llmm/vendor.mojo's HAS_CUBLAS, from the build host, so cuBLAS-only
+# code compiles only where this is 1. Detection must not depend on a responsive
+# bare nvidia-smi: under GPU load `timeout 2 nvidia-smi` can time out, and
+# compile-rest would then silently skip the NVIDIA-only builds while `make
+# check` went green. So a populated /proc/driver/nvidia/gpus (driver bound to a
+# GPU, no userspace call) counts as a GPU, else `nvidia-smi -L` (enumeration
+# only) with a 30s timeout. A GPU that is present but slow is therefore still
+# built for, and a real failure is loud instead of a skip.
+HAS_NVIDIA_GPU := $(shell \
+  if [ -n "$$(ls /proc/driver/nvidia/gpus 2>/dev/null)" ]; then echo 1; \
+  elif command -v nvidia-smi >/dev/null 2>&1 && timeout 30 nvidia-smi -L 2>/dev/null | grep -q '^GPU '; then echo 1; \
+  else echo 0; fi)
 
 SHELL := /bin/bash
 
@@ -165,7 +179,7 @@ $(PIXI_STAMP):
 	@rm -f .pixi/.provisioned-*
 	@touch $@
 
-.PHONY: help install install-cuda install-with-data install-cuda-with-data install-hooks data update lint lint-python lint-mojo lint-c lint-cuda lint-latex \
+.PHONY: help mac-probes install install-cuda install-with-data install-cuda-with-data install-hooks data update lint lint-python lint-mojo lint-c lint-cuda lint-latex \
         format format-python format-mojo format-c format-cuda format-latex \
         verify-untied-cpu verify-untied-gpu check-untied-idle check-untied-head check-untie-at \
         typecheck check compile-rest clean figures figure-precision figure-muon figure-adoption figure-adoption-collect figure-adoption-seeds figure-adoption-seeds-collect figure-adoption-headline build         build-mojo build-train build-bf16 build-fp8 build-fp4 train train-cpu train-metal train-bf16 train-fp8 train-fp4 train-zero \
@@ -173,7 +187,7 @@ $(PIXI_STAMP):
         build-profile build-profile-bf16 build-profile-fp8 build-profile-fp8-static build-profile-fp4 profile profile-trace profile-cpu profile-threads-cpu profile-ncu \
         profile-nsys profile-nsys-cpu profile-fp32-ncu profile-fp32-nsys \
         profile-metal \
-        build-infer build-infer-bf16 build-infer-fp8 build-infer-untied infer-untied verify-untied-dump infer-max-graph infer-max-eager data-hellaswag eval eval-cpu benchmark-eval \
+        build-infer build-infer-bf16 build-infer-notf32 build-infer-fp8 build-infer-untied infer-untied verify-untied-dump infer-max-graph infer-max-eager data-hellaswag eval eval-cpu benchmark-eval \
         verify-fp8-grads verify-fp8-static-grads calibrate-fp8-scales \
         build-llmc build-llmc-cpu build-llmc-gpu benchmark benchmark-cpu benchmark-gpu benchmark-metal benchmark-zero \
         figure-blindness figure-breakeven figures-wte benchmark-vocab-tiles \
@@ -253,10 +267,11 @@ help:
 	@echo "Inference & eval:"
 	@echo "  build-infer      Compile infer_gpt2.mojo to build/infer_gpt2 (fp32/CPU-capable)"
 	@echo "  build-infer-bf16 Compile the bf16 (-D LLMM_BF16) inference binary, build/infer_gpt2_bf16"
+	@echo "  build-infer-notf32 Compile the strict-fp32 (-D LLMM_NO_TF32) inference binary, build/infer_gpt2_notf32 (15-token HF pin in the generation smoke test)"
 	@echo "  build-infer-fp8  Compile the fp8 (-D LLMM_PRECISION=fp8) inference binary, build/infer_gpt2_fp8"
-	@echo "  infer-max-graph  GPT-2 generation on MAX's stable graph API (infer_gpt2_max_graph.py;"
+	@echo "  infer-max-graph  GPT-2 generation on MAX's graph API (infer_gpt2_max_graph.py;"
 	@echo "                   ARGS=\"--device gpu -n 128 --prompt ...\" pass-through)"
-	@echo "  infer-max-eager  GPT-2 generation on MAX's experimental eager API (infer_gpt2_max_eager.py;"
+	@echo "  infer-max-eager  GPT-2 generation on MAX's eager API (infer_gpt2_max_eager.py;"
 	@echo "                   ARGS=\"--mode eager|compiled ...\" pass-through)"
 	@echo "  verify-fp8-grads Build both grad-dump binaries, dump 148 param-grad tensors fp8 vs"
 	@echo "                   bf16 on the fixed debug-state batch, and run the recalibrated"
@@ -265,7 +280,8 @@ help:
 	@echo "  eval             Build (bf16) + score CHECKPOINT on HellaSwag (default"
 	@echo "                   CHECKPOINT=log124M/model_19552.bin; override on the command line,"
 	@echo "                   e.g. make eval CHECKPOINT=log124M/model_5000.bin EVAL_B=32)"
-	@echo "  eval-cpu         Same as eval, but the fp32/CPU inference binary"
+	@echo "  eval-cpu         Same as eval, but the fp32 inference binary forced onto the CPU"
+	@echo "                   (LLMM_INFER_TARGET=cpu, even on a host with a GPU; slow)"
 	@echo "  benchmark-eval   Score + render the llm.mojo-vs-llm.c HellaSwag comparison"
 	@echo "                   chart into figures/ (make eval + Wilson CI + plot)"
 	@echo ""
@@ -424,7 +440,15 @@ check: lint build-mojo build build-profile compile-rest
 # not compile ON PURPOSE. Gating on them would mean a red board by design.
 COMPILE_ONLY_MOJO := bench_collectives.mojo bench_gemm.mojo \
                      bench_gemm_vocab_tiles.mojo dump_grads_gpt2.mojo \
-                     infer_gpt2.mojo test_gpt2.mojo
+                     infer_gpt2.mojo test_gpt2.mojo \
+                     bench_attn_gemm.mojo bench_attn_portable.mojo \
+                     bench_rowwise.mojo bench_norm_muon.mojo
+# NVIDIA-only: bench_attn_flash forces BR=BC=64 flash tiles whose SMEM assert
+# fails on Metal (the trainer never routes flash there), and bench_hal_vs_cublas
+# uses sm_80+ mma shapes and cuBLASLt. Both build for the native NVIDIA target.
+# bench_attn_flash also builds with -D LLMM_GEMM_ATTENTION=1 (its GEMM-baseline
+# arm must not be rerouted to flash; a comptime assert enforces it).
+COMPILE_ONLY_MOJO_NVIDIA := bench_attn_flash.mojo bench_hal_vs_cublas.mojo
 
 compile-rest: | $(PIXI_STAMP)
 	@fail=0; \
@@ -434,6 +458,13 @@ compile-rest: | $(PIXI_STAMP)
 			-o /dev/null "$$f" || fail=1; \
 	done; \
 	if [ "$(HAS_NVIDIA_GPU)" = 1 ]; then \
+		for f in $(COMPILE_ONLY_MOJO_NVIDIA); do \
+			echo "==> compile-only: $$f"; \
+			flags=""; \
+			[ "$$f" = bench_attn_flash.mojo ] && flags="-D LLMM_GEMM_ATTENTION=1"; \
+			$(PIXI) run mojo build $$flags $(MOJO_INCLUDES) $(MOJO_LINK_FLAGS) \
+				-o /dev/null "$$f" || fail=1; \
+		done; \
 		echo "==> compile-only: calibrate_fp8_scales.mojo (-D LLMM_PRECISION=fp8)"; \
 		$(PIXI) run mojo build -D LLMM_PRECISION=fp8 $(MOJO_INCLUDES) \
 			$(MOJO_LINK_FLAGS) -o /dev/null calibrate_fp8_scales.mojo || fail=1; \
@@ -606,6 +637,12 @@ $(INFER_BIN): $(INFER_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES)
 	@mkdir -p build
 	$(PIXI) run mojo build -D WORLD_SIZE=$(WORLD_SIZE) $(MOJO_INCLUDES) $(MOJO_LINK_FLAGS) $(MOJO_DEFINES) -o $(INFER_BIN) $(INFER_MOJO_SRC)
 
+build-infer-notf32: $(INFER_BIN_NOTF32)
+
+$(INFER_BIN_NOTF32): $(INFER_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES)
+	@mkdir -p build
+	$(PIXI) run mojo build -D WORLD_SIZE=$(WORLD_SIZE) -D LLMM_NO_TF32=1 $(MOJO_INCLUDES) $(MOJO_LINK_FLAGS) $(MOJO_DEFINES) -o $(INFER_BIN_NOTF32) $(INFER_MOJO_SRC)
+
 build-infer-bf16: $(INFER_BIN_BF16)
 
 $(INFER_BIN_BF16): $(INFER_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES)
@@ -627,8 +664,8 @@ $(INFER_BIN_UNTIED): $(INFER_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES)
 infer-untied: $(INFER_BIN_UNTIED)
 	./$(INFER_BIN_UNTIED) $(CHECKPOINT) $(ARGS)
 
-# GPT-2 inference on MAX's Python APIs: the stable graph API (max.nn +
-# max.graph) and the experimental eager API (max.experimental), sharing
+# GPT-2 inference on MAX's Python APIs: the graph API (max.nn.legacy +
+# max.graph) and the eager API (max.nn + max.tensor), sharing
 # max_gpt2_common.py. They depend on build-mojo because their llmm_attention /
 # llmm_gelu helpers load the kernel package. tests/test_max_gpt2.py holds their
 # acceptance tests against a Hugging Face GPT-2 reference.
@@ -762,7 +799,7 @@ eval: build-infer-bf16 $(EVAL_BIN)
 	./$(INFER_BIN_BF16) --eval $(CHECKPOINT) $(EVAL_BIN) $(EVAL_B) $(EVAL_T)
 
 eval-cpu: build-infer $(EVAL_BIN)
-	./$(INFER_BIN) --eval $(CHECKPOINT) $(EVAL_BIN) $(EVAL_B) $(EVAL_T)
+	LLMM_INFER_TARGET=cpu ./$(INFER_BIN) --eval $(CHECKPOINT) $(EVAL_BIN) $(EVAL_B) $(EVAL_T)
 
 # Runs `make eval`, computes a Wilson CI, and renders the llm.mojo-vs-llm.c
 # comparison chart into figures/ (see scripts/benchmark_eval.py's docstring).
@@ -1467,17 +1504,58 @@ test-mojo: | $(PIXI_STAMP)
 # CPU custom-op execute SIGSEGVs while another MAX process (a trainer) runs on
 # the box — upstream bug, see docs/ai/max_cpu_custom_op_crash_2026-07-24.md.
 # Warn up front; retry failures twice to absorb one-off flakes on a quiet box.
+#
+# Collection errors must NEVER be masked. On a cold env parallel workers race
+# to compile max/_kv_cache_ops/__mojocache__ and xdist dies at collection
+# ("Different tests were collected between gwN and gwM"). A --last-failed retry
+# would then re-run only pytest's tiny last-failed set and exit 0 -- ~400 tests
+# never ran and the gate was green. So: (1) warm
+# the MAX kernel cache serially first; (2) only plain test FAILURES (pytest
+# exit 1, no "error" in the summary) are retried; (3) the retry must re-pass at
+# least as many tests as are still failing (--last-failed shrinks the set as
+# tests pass, so each failed retry lowers the bar to its own failure count),
+# and the verdict reports the first run's collected count. Logs: build/test-python/{run1,retry}.log.
 test-python: build-mojo
 	@if pgrep -f 'build/train_gpt2' >/dev/null 2>&1; then \
 		echo "WARNING: a train_gpt2 process is running — CPU custom-op tests"; \
 		echo "  will segfault until it exits (docs/ai/max_cpu_custom_op_crash_2026-07-24.md)"; \
 	fi; \
-	$(PIXI) run pytest tests/ -v -n auto && exit 0; \
+	$(PIXI) run python -c "import max._kv_cache_ops" || { echo "test-python FAIL: cannot warm MAX kernel cache"; exit 1; }; \
+	tmp=build/test-python; mkdir -p $$tmp; \
+	{ $(PIXI) run pytest tests/ -v -n auto; echo $$? > $$tmp/rc; } 2>&1 | tee $$tmp/run1.log; \
+	rc=$$(cat $$tmp/rc); \
+	collected=$$(sed -n 's/.*workers\{0,1\} \[\([0-9]*\) items\{0,1\}\].*/\1/p; s/^collected \([0-9]*\) items.*/\1/p' $$tmp/run1.log | head -1); \
+	summary=$$(grep -E '^=+ .*(passed|failed|error).* in [0-9.]+s' $$tmp/run1.log | tail -1); \
+	if [ -z "$$collected" ] || [ "$$collected" -eq 0 ]; then \
+		echo "test-python FAIL: no tests collected (pytest exit $$rc)"; exit 1; \
+	fi; \
+	if [ "$$rc" -eq 0 ]; then \
+		echo "test-python OK: collected=$$collected :: $$summary"; exit 0; \
+	fi; \
+	if [ "$$rc" -ne 1 ] || echo "$$summary" | grep -qE '[0-9]+ errors?'; then \
+		echo "test-python FAIL: pytest exit $$rc with collection/session errors (collected=$$collected :: $$summary); not retrying"; exit 1; \
+	fi; \
+	nfail=$$(echo "$$summary" | sed -n 's/.*\b\([0-9]\+\) failed.*/\1/p'); \
+	[ -n "$$nfail" ] || { echo "test-python FAIL: exit $$rc but no failure count parsed"; exit 1; }; \
 	for i in 1 2; do \
-		echo "== test-python retry $$i (--last-failed) =="; \
-		if $(PIXI) run pytest tests/ -v -n auto --last-failed --last-failed-no-failures none; then exit 0; fi; \
+		echo "== test-python retry $$i: re-running the $$nfail failed test(s) of $$collected collected =="; \
+		$(PIXI) run pytest tests/ -v -n auto --last-failed --last-failed-no-failures none > $$tmp/retry.log 2>&1; rrc=$$?; \
+		tail -3 $$tmp/retry.log; \
+		rsum=$$(grep -E '^=+ .*in [0-9.]+s' $$tmp/retry.log | tail -1); \
+		rpass=$$(echo "$$rsum" | sed -n 's/.*\b\([0-9]\+\) passed.*/\1/p'); \
+		if [ "$$rrc" -eq 0 ] && [ "$${rpass:-0}" -ge "$$nfail" ]; then \
+			echo "test-python OK after retry: collected=$$collected, $$nfail flaky failure(s) re-passed (retry: $$rsum)"; exit 0; \
+		fi; \
+		if { [ "$$rrc" -ne 0 ] && [ "$$rrc" -ne 1 ]; } || echo "$$rsum" | grep -qE '[0-9]+ errors?'; then \
+			echo "test-python FAIL: retry $$i exit $$rrc with collection/session errors (retry: $$rsum)"; exit 1; \
+		fi; \
+		if [ "$$rrc" -eq 1 ]; then \
+			rfail=$$(echo "$$rsum" | sed -n 's/.*\b\([0-9]\+\) failed.*/\1/p'); \
+			[ -n "$$rfail" ] || { echo "test-python FAIL: retry $$i exit 1 but no failure count parsed"; exit 1; }; \
+			nfail=$$rfail; \
+		fi; \
 	done; \
-	exit 1
+	echo "test-python FAIL: failures persist after retries (collected=$$collected :: $$summary)"; exit 1
 
 test-python-cuda: build-mojo
 	MAX_USE_ACCELERATOR=1 $(PIXI) run -e cuda pytest tests/ -v
@@ -1706,3 +1784,8 @@ clean:
 		build/profile_llmc.ncu.csv build/profile_llmc.nsys-rep build/profile_llmc.sqlite
 	rm -rf build/llmc
 	@# figures/ holds dated, hardware-stamped benchmark PNGs — kept on purpose.
+
+# Apple-Silicon probe pack: builds and runs tests/mac/*.mojo and prints one
+# pasteable result block. Run on the Mac; see scripts/mac_probes.sh for knobs.
+mac-probes: | $(PIXI_STAMP)
+	@PIXI="$(PIXI)" ./scripts/mac_probes.sh

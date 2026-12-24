@@ -13,6 +13,8 @@ from max.gpu import block_dim, block_idx, grid_dim, thread_idx
 
 from llmm.profiler import traced_parallelize
 from llmm.memory import ImmutKernelPtr, MutKernelPtr
+from llmm.vendor import ctx_target_name, as_input_tensor, as_mutable_tensor
+from extensibility import Input, MutableInput, TileTensorable
 
 
 # ===----------------------------------------------------------------------=== #
@@ -172,8 +174,7 @@ def gelu_fwd_cpu[
     var chunk = ceildiv(num_params, max_workers)
     var num_workers = ceildiv(num_params, chunk)
 
-    @__parameter
-    def _worker(w: Int):
+    def _worker(w: Int) {imm}:
         var base = w * chunk
         var count = min(chunk, num_params - base)
 
@@ -187,7 +188,7 @@ def gelu_fwd_cpu[
 
         vectorize[width, unroll_factor=UNROLL](count, _simd)
 
-    traced_parallelize["gelu_fwd", _worker](num_workers)
+    traced_parallelize["gelu_fwd"](_worker, num_workers)
 
 
 def gelu_fwd[
@@ -381,14 +382,15 @@ def bias_gelu_fwd[
 @register("gelu_fwd")
 struct GeluFwd:
     @staticmethod
-    def execute[
-        dtype: DType,
-        target: StaticString,
-    ](
-        output: MutableInputTensor[dtype=dtype, rank=2, static_spec=...],
-        x: InputTensor[dtype=dtype, rank=2, static_spec=...],
+    def execute(
+        output_arg: Some[MutableInput & TileTensorable],
+        x_arg: Some[Input & TileTensorable],
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
+        comptime dtype = type_of(output_arg).dtype
+        var output = as_mutable_tensor[dtype, 2](output_arg)
+        var x = as_input_tensor[dtype, 2](x_arg)
+        comptime target = ctx_target_name[ctx.target]()
         if output.size() != x.size():
             raise Error("output and x must have the same size")
         gelu_fwd[dtype, target](output, x, ctx)
@@ -509,8 +511,7 @@ def gelu_bwd_cpu[
     var chunk = ceildiv(num_params, max_workers)
     var num_workers = ceildiv(num_params, chunk)
 
-    @__parameter
-    def _worker(w: Int):
+    def _worker(w: Int) {imm}:
         var base = w * chunk
         var count = min(chunk, num_params - base)
 
@@ -524,7 +525,7 @@ def gelu_bwd_cpu[
 
         vectorize[width, unroll_factor=UNROLL](count, _simd)
 
-    traced_parallelize["gelu_bwd", _worker](num_workers)
+    traced_parallelize["gelu_bwd"](_worker, num_workers)
 
 
 def gelu_bwd[
@@ -566,14 +567,15 @@ def gelu_bwd[
 @register("gelu_bwd")
 struct GeluBwd:
     @staticmethod
-    def execute[
-        dtype: DType,
-        target: StaticString,
-    ](
-        output: MutableInputTensor[dtype=dtype, rank=2, static_spec=...],
-        x: InputTensor[dtype=dtype, rank=2, static_spec=...],
+    def execute(
+        output_arg: Some[MutableInput & TileTensorable],
+        x_arg: Some[Input & TileTensorable],
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
+        comptime dtype = type_of(output_arg).dtype
+        var output = as_mutable_tensor[dtype, 2](output_arg)
+        var x = as_input_tensor[dtype, 2](x_arg)
+        comptime target = ctx_target_name[ctx.target]()
         if output.size() != x.size():
             raise Error("output and x must have the same size")
         gelu_bwd[dtype, target](output, x, ctx)
@@ -585,14 +587,15 @@ struct GeluBwd:
 @register("relu2_fwd")
 struct Relu2Fwd:
     @staticmethod
-    def execute[
-        dtype: DType,
-        target: StaticString,
-    ](
-        output: MutableInputTensor[dtype=dtype, rank=2, static_spec=...],
-        x: InputTensor[dtype=dtype, rank=2, static_spec=...],
+    def execute(
+        output_arg: Some[MutableInput & TileTensorable],
+        x_arg: Some[Input & TileTensorable],
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
+        comptime dtype = type_of(output_arg).dtype
+        var output = as_mutable_tensor[dtype, 2](output_arg)
+        var x = as_input_tensor[dtype, 2](x_arg)
+        comptime target = ctx_target_name[ctx.target]()
         if output.size() != x.size():
             raise Error("output and x must have the same size")
         gelu_fwd[dtype, target, True](output, x, ctx)
@@ -601,14 +604,15 @@ struct Relu2Fwd:
 @register("relu2_bwd")
 struct Relu2Bwd:
     @staticmethod
-    def execute[
-        dtype: DType,
-        target: StaticString,
-    ](
-        output: MutableInputTensor[dtype=dtype, rank=2, static_spec=...],
-        x: InputTensor[dtype=dtype, rank=2, static_spec=...],
+    def execute(
+        output_arg: Some[MutableInput & TileTensorable],
+        x_arg: Some[Input & TileTensorable],
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
+        comptime dtype = type_of(output_arg).dtype
+        var output = as_mutable_tensor[dtype, 2](output_arg)
+        var x = as_input_tensor[dtype, 2](x_arg)
+        comptime target = ctx_target_name[ctx.target]()
         if output.size() != x.size():
             raise Error("output and x must have the same size")
         gelu_bwd[dtype, target, True](output, x, ctx)

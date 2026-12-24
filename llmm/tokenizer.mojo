@@ -103,7 +103,7 @@ struct Tokenizer:
                 print("---")
         finally:
             try:
-                file.close()
+                file^.close()
             except:
                 pass
 

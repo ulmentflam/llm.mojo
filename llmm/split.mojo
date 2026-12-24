@@ -11,6 +11,7 @@ from extensibility.managed_tensor_slice import (
 
 from llmm.head_layout import (
     head_layout_flat_at_head_dim_zero,
+    is_placeholder_ptr,
     null_immut_ptr,
     null_mut_ptr,
     token_layout_plane0_flat_at_head_dim_zero,
@@ -18,6 +19,8 @@ from llmm.head_layout import (
 )
 from llmm.profiler import traced_parallelize
 from llmm.memory import ImmutKernelPtr, MutKernelPtr
+from llmm.vendor import ctx_target_name, as_input_tensor, as_mutable_tensor
+from extensibility import Input, MutableInput, TileTensorable
 
 # ===----------------------------------------------------------------------=== #
 # Constants
@@ -53,13 +56,13 @@ def _split_planes[
     channels: Int,
 ) -> None:
     comptime if backward:
-        if num_splits >= 1 and Int(plane0) != 0:
+        if num_splits >= 1 and not is_placeholder_ptr(plane0):
             (qkv_ptr.unsafe_offset(token_layout_src_flat_index)).unsafe_store(
                 (plane0.unsafe_offset(head_layout_dst_flat_index)).unsafe_load[
                     width=width
                 ]()
             )
-        if num_splits >= 2 and Int(plane1) != 0:
+        if num_splits >= 2 and not is_placeholder_ptr(plane1):
             (
                 qkv_ptr.unsafe_offset(
                     token_layout_src_flat_index
@@ -69,7 +72,7 @@ def _split_planes[
                     width=width
                 ]()
             )
-        if num_splits >= 3 and Int(plane2) != 0:
+        if num_splits >= 3 and not is_placeholder_ptr(plane2):
             (
                 (
                     qkv_ptr.unsafe_offset(token_layout_src_flat_index)
@@ -79,7 +82,7 @@ def _split_planes[
                     width=width
                 ]()
             )
-        if num_splits >= 4 and Int(plane3) != 0:
+        if num_splits >= 4 and not is_placeholder_ptr(plane3):
             (
                 (
                     qkv_ptr.unsafe_offset(token_layout_src_flat_index)
@@ -91,13 +94,13 @@ def _split_planes[
             )
     else:
         var src_immut = rebind[ImmutKernelPtr[dtype]](qkv_ptr)
-        if num_splits >= 1 and Int(dst0) != 0:
+        if num_splits >= 1 and not is_placeholder_ptr(dst0):
             (dst0.unsafe_offset(head_layout_dst_flat_index)).unsafe_store(
                 (
                     src_immut.unsafe_offset(token_layout_src_flat_index)
                 ).unsafe_load[width=width]()
             )
-        if num_splits >= 2 and Int(dst1) != 0:
+        if num_splits >= 2 and not is_placeholder_ptr(dst1):
             (dst1.unsafe_offset(head_layout_dst_flat_index)).unsafe_store(
                 (
                     src_immut.unsafe_offset(
@@ -105,7 +108,7 @@ def _split_planes[
                     ).unsafe_offset(channels)
                 ).unsafe_load[width=width]()
             )
-        if num_splits >= 3 and Int(dst2) != 0:
+        if num_splits >= 3 and not is_placeholder_ptr(dst2):
             (dst2.unsafe_offset(head_layout_dst_flat_index)).unsafe_store(
                 (
                     (
@@ -113,7 +116,7 @@ def _split_planes[
                     ).unsafe_offset(2 * channels)
                 ).unsafe_load[width=width]()
             )
-        if num_splits >= 4 and Int(dst3) != 0:
+        if num_splits >= 4 and not is_placeholder_ptr(dst3):
             (dst3.unsafe_offset(head_layout_dst_flat_index)).unsafe_store(
                 (
                     (
@@ -202,8 +205,7 @@ def _split_cpu[
 ) raises -> None:
     var channels = num_heads * head_dim
 
-    @__parameter
-    def _worker(bh: Int):
+    def _worker(bh: Int) {imm}:
         var b = bh // num_heads
         var h = bh % num_heads
         for t in range(seq_len):
@@ -233,7 +235,7 @@ def _split_cpu[
                 head_dim,
             )
 
-    traced_parallelize["split", _worker](batch_size * num_heads)
+    traced_parallelize["split"](_worker, batch_size * num_heads)
 
 
 # ===----------------------------------------------------------------------=== #
@@ -467,20 +469,23 @@ def split_fwd[
 @register("split_fwd")
 struct SplitFwd:
     @staticmethod
-    def execute[
-        dtype: DType,
-        target: StaticString,
-    ](
-        dst0: MutableInputTensor[dtype=dtype, rank=1, static_spec=...],
-        dst1: MutableInputTensor[dtype=dtype, rank=1, static_spec=...],
-        dst2: MutableInputTensor[dtype=dtype, rank=1, static_spec=...],
-        src: InputTensor[dtype=dtype, rank=1, static_spec=...],
+    def execute(
+        dst0_arg: Some[MutableInput & TileTensorable],
+        dst1_arg: Some[MutableInput & TileTensorable],
+        dst2_arg: Some[MutableInput & TileTensorable],
+        src_arg: Some[Input & TileTensorable],
         batch_size: Int64,
         seq_len: Int64,
         num_heads: Int64,
         head_dim: Int64,
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
+        comptime dtype = type_of(dst0_arg).dtype
+        var dst0 = as_mutable_tensor[dtype, 1](dst0_arg)
+        var dst1 = as_mutable_tensor[dtype, 1](dst1_arg)
+        var dst2 = as_mutable_tensor[dtype, 1](dst2_arg)
+        var src = as_input_tensor[dtype, 1](src_arg)
+        comptime target = ctx_target_name[ctx.target]()
         var dst_ptrs = List[MutKernelPtr[dtype]]()
         dst_ptrs.append(dst0.unsafe_ptr())
         dst_ptrs.append(dst1.unsafe_ptr())
@@ -603,20 +608,23 @@ def split_bwd[
 @register("split_bwd")
 struct SplitBwd:
     @staticmethod
-    def execute[
-        dtype: DType,
-        target: StaticString,
-    ](
-        d_src: MutableInputTensor[dtype=dtype, rank=1, static_spec=...],
-        d_dst0: InputTensor[dtype=dtype, rank=1, static_spec=...],
-        d_dst1: InputTensor[dtype=dtype, rank=1, static_spec=...],
-        d_dst2: InputTensor[dtype=dtype, rank=1, static_spec=...],
+    def execute(
+        d_src_arg: Some[MutableInput & TileTensorable],
+        d_dst0_arg: Some[Input & TileTensorable],
+        d_dst1_arg: Some[Input & TileTensorable],
+        d_dst2_arg: Some[Input & TileTensorable],
         batch_size: Int64,
         seq_len: Int64,
         num_heads: Int64,
         head_dim: Int64,
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
+        comptime dtype = type_of(d_src_arg).dtype
+        var d_src = as_mutable_tensor[dtype, 1](d_src_arg)
+        var d_dst0 = as_input_tensor[dtype, 1](d_dst0_arg)
+        var d_dst1 = as_input_tensor[dtype, 1](d_dst1_arg)
+        var d_dst2 = as_input_tensor[dtype, 1](d_dst2_arg)
+        comptime target = ctx_target_name[ctx.target]()
         var d_dst_ptrs = List[ImmutKernelPtr[dtype]]()
         d_dst_ptrs.append(d_dst0.unsafe_ptr())
         d_dst_ptrs.append(d_dst1.unsafe_ptr())

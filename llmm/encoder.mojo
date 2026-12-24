@@ -1,7 +1,8 @@
 from extensibility import register
-from layout.tile_layout import row_major
+from layout.layout import row_major
 from layout.tile_tensor import stack_allocation
 from std.math import ceildiv
+from llmm.hal.launch import grid_elems, is_aligned
 from extensibility import InputTensor
 from max.gpu.host import DeviceContext
 from max.gpu.memory import AddressSpace
@@ -17,6 +18,8 @@ from max.gpu import barrier
 
 from llmm.profiler import traced_parallelize
 from llmm.memory import ImmutKernelPtr, MutKernelPtr
+from llmm.vendor import ctx_target_name, as_input_tensor, as_mutable_tensor
+from extensibility import Input, MutableInput, TileTensorable
 
 
 # ===----------------------------------------------------------------------=== #
@@ -114,8 +117,7 @@ def encoder_fwd_cpu[
     var rows_per_worker = ceildiv(total_rows, max_workers)
     var num_workers = ceildiv(total_rows, rows_per_worker)
 
-    @__parameter
-    def _worker(w: Int):
+    def _worker(w: Int) {imm}:
         var base_row = w * rows_per_worker
         var count_row = min(rows_per_worker, total_rows - base_row)
 
@@ -136,7 +138,7 @@ def encoder_fwd_cpu[
 
             vectorize[width, unroll_factor=4](channels, _simd)
 
-    traced_parallelize["encoder_fwd", _worker](num_workers)
+    traced_parallelize["encoder_fwd"](_worker, num_workers)
 
 
 @always_inline
@@ -240,7 +242,7 @@ def encoder_fwd[
     seq_len: Int,
     channels: Int,
     ctx: DeviceContext,
-) capturing raises:
+) raises:
     comptime if is_cpu[target]():
         comptime width = simd_width_of[dtype]()
         encoder_fwd_cpu[dtype, width, use_wpe=use_wpe](
@@ -260,8 +262,8 @@ def encoder_fwd[
 
         # Dispatch aligned vs. scalar-fallback kernels at the host; see
         # encoder_fwd_gpu_kernel's docstring.
-        if channels % width == 0:
-            var grid_y = ceildiv(channels, BLOCK_SIZE * width)
+        if is_aligned[dtype, width](channels):
+            var grid_y = grid_elems(channels, BLOCK_SIZE, width)
             comptime gpu_kernel = encoder_fwd_gpu[
                 dtype, BLOCK_SIZE, width, aligned=True, use_wpe=use_wpe
             ]
@@ -278,7 +280,7 @@ def encoder_fwd[
                 block_dim=(BLOCK_SIZE,),
             )
         else:
-            var grid_y_u = ceildiv(channels, BLOCK_SIZE)
+            var grid_y_u = grid_elems(channels, BLOCK_SIZE)
             comptime gpu_kernel_u = encoder_fwd_gpu[
                 dtype, BLOCK_SIZE, width, aligned=False, use_wpe=use_wpe
             ]
@@ -301,19 +303,22 @@ def encoder_fwd[
 @register("encoder_fwd")
 struct EncoderFwd:
     @staticmethod
-    def execute[
-        dtype: DType,
-        target: StaticString,
-    ](
-        output: MutableInputTensor[dtype=dtype, rank=3, static_spec=...],
-        inp: InputTensor[dtype=DType.int32, rank=2, static_spec=...],
-        wte: InputTensor[dtype=dtype, rank=2, static_spec=...],
-        wpe: InputTensor[dtype=dtype, rank=2, static_spec=...],
+    def execute(
+        output_arg: Some[MutableInput & TileTensorable],
+        inp_arg: Some[Input & TileTensorable],
+        wte_arg: Some[Input & TileTensorable],
+        wpe_arg: Some[Input & TileTensorable],
         batch_size: Int64,
         seq_len: Int64,
         channels: Int64,
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
+        comptime dtype = type_of(output_arg).dtype
+        var output = as_mutable_tensor[dtype, 3](output_arg)
+        var inp = as_input_tensor[DType.int32, 2](inp_arg)
+        var wte = as_input_tensor[dtype, 2](wte_arg)
+        var wpe = as_input_tensor[dtype, 2](wpe_arg)
+        comptime target = ctx_target_name[ctx.target]()
         if output.size() != Int(batch_size * seq_len * channels):
             raise Error("output size mismatch")
         if inp.size() != Int(batch_size * seq_len):
@@ -673,8 +678,7 @@ def wte_backward_cpu[
     var buckets_per_worker = ceildiv(num_buckets, max_workers)
     var num_workers = ceildiv(num_buckets, buckets_per_worker)
 
-    @__parameter
-    def _worker(w: Int):
+    def _worker(w: Int) {imm}:
         var base = w * buckets_per_worker
         var count = min(buckets_per_worker, num_buckets - base)
 
@@ -731,7 +735,7 @@ def wte_backward_cpu[
 
                 vectorize[width, unroll_factor=4](c_len, _simd)
 
-    traced_parallelize["wte_backward", _worker](num_workers)
+    traced_parallelize["wte_backward"](_worker, num_workers)
 
 
 def wpe_backward_cpu[
@@ -748,8 +752,7 @@ def wpe_backward_cpu[
     var t_per_worker = ceildiv(seq_len, max_workers)
     var num_workers = ceildiv(seq_len, t_per_worker)
 
-    @__parameter
-    def _worker(w: Int):
+    def _worker(w: Int) {imm}:
         var base_t = w * t_per_worker
         var count_t = min(t_per_worker, seq_len - base_t)
 
@@ -785,7 +788,7 @@ def wpe_backward_cpu[
 
             vectorize[width, unroll_factor=4](channels, _simd)
 
-    traced_parallelize["wpe_backward", _worker](num_workers)
+    traced_parallelize["wpe_backward"](_worker, num_workers)
 
 
 @always_inline
@@ -840,7 +843,7 @@ def wte_backward_gpu_kernel[
 
     comptime SMEM_SIZE = BLOCK_SIZE * width
     var accum_shared = stack_allocation[
-        DType.float32, address_space=AddressSpace.SHARED
+        DType.float32, address_space=AddressSpace.shared
     ](row_major[SMEM_SIZE]())
     # GOTCHA (Metal): access shared memory via .ptr directly — do NOT cast to
     # AddressSpace.GENERIC. A cast like
@@ -848,7 +851,7 @@ def wte_backward_gpu_kernel[
     # silently returns zeros on Apple GPU: Metal's address-space model keeps
     # threadgroup (shared) memory in a distinct address space and a GENERIC cast
     # corrupts the pointer. Direct .ptr access keeps the pointer in
-    # AddressSpace.SHARED, which Metal resolves correctly. On Nvidia CUDA
+    # AddressSpace.shared, which Metal resolves correctly. On Nvidia CUDA
     # shared memory is addressable as GENERIC, so both patterns compile
     # identically there.
 
@@ -1058,7 +1061,7 @@ def encoder_bwd[
     channels: Int,
     ctx: DeviceContext,
     include_wpe: Bool = True,
-) capturing raises:
+) raises:
     # `include_wpe=False` computes only the wte half. The row-sparse encoder
     # backward calls this once per row-chunk, and dwpe does not depend on the
     # chunk at all — computing it every chunk would accumulate it N_chunks
@@ -1095,7 +1098,7 @@ def encoder_bwd[
         var device_ctx = ctx
         # Dispatch aligned vs. scalar-fallback kernels at the host; see
         # wte_backward_gpu_kernel/wpe_backward_gpu_kernel's docstrings.
-        var aligned = channels % width == 0
+        var aligned = is_aligned[dtype, width](channels)
 
         if num_buckets > 0:
             if aligned:
@@ -1167,23 +1170,27 @@ def encoder_bwd[
 @register("encoder_bwd")
 struct EncoderBwd:
     @staticmethod
-    def execute[
-        dtype: DType,
-        target: StaticString,
-    ](
-        dwte: MutableInputTensor[dtype=dtype, rank=2, static_spec=...],
-        dwpe: MutableInputTensor[dtype=dtype, rank=2, static_spec=...],
-        bucket_info: InputTensor[dtype=DType.int32, rank=2, static_spec=...],
-        workload_indices: InputTensor[
-            dtype=DType.int32, rank=1, static_spec=...
-        ],
-        dout: InputTensor[dtype=dtype, rank=3, static_spec=...],
+    def execute(
+        dwte_arg: Some[MutableInput & TileTensorable],
+        dwpe_arg: Some[MutableInput & TileTensorable],
+        bucket_info_arg: Some[Input & TileTensorable],
+        workload_indices_arg: Some[Input & TileTensorable],
+        dout_arg: Some[Input & TileTensorable],
         num_buckets: Int64,
         batch_size: Int64,
         seq_len: Int64,
         channels: Int64,
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
+        comptime dtype = type_of(dwte_arg).dtype
+        var dwte = as_mutable_tensor[dtype, 2](dwte_arg)
+        var dwpe = as_mutable_tensor[dtype, 2](dwpe_arg)
+        var bucket_info = as_input_tensor[DType.int32, 2](bucket_info_arg)
+        var workload_indices = as_input_tensor[DType.int32, 1](
+            workload_indices_arg
+        )
+        var dout = as_input_tensor[dtype, 3](dout_arg)
+        comptime target = ctx_target_name[ctx.target]()
         if dwte.size() != Int(dwte.shape()[0]) * Int(channels):
             raise Error("dwte size mismatch")
         if dwpe.size() != Int(seq_len * channels):

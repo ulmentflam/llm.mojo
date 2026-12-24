@@ -1,4 +1,4 @@
-from std.testing import assert_equal, TestSuite
+from std.testing import assert_equal, assert_true, TestSuite
 from std.python import Python
 from llmm.dataloader import DataLoader
 
@@ -175,6 +175,33 @@ def test_dataloader_shards() raises:
     loader.next_batch()
     assert_equal(loader.inputs.unsafe_load(0), 106)
     assert_equal(loader.inputs.unsafe_load(5), 111)
+
+
+def test_dataloader_missing_shard_raises() raises:
+    # A shard that vanishes before a rollover must surface as a catchable error
+    # from next_batch (Mojo 1.2: "invalid file handle"). With the Optional
+    # FileHandle, Optional.value() on empty would ABORT the process.
+    var os = Python.import_module("os")
+    var utils = Python.import_module("data.utils")
+    utils.write_datafile(
+        "test_gone_0.bin", Python.evaluate("[i for i in range(24)]"), "gpt-2"
+    )
+    utils.write_datafile(
+        "test_gone_1.bin",
+        Python.evaluate("[i for i in range(100, 124)]"),
+        "gpt-2",
+    )
+    var loader = DataLoader("test_gone_*.bin", batch_size=2, seq_len=3)
+    for _ in range(3):
+        loader.next_batch()
+    _ = os.remove("test_gone_1.bin")
+    var raised = False
+    try:
+        loader.next_batch()  # rollover reopens the deleted shard 1
+    except e:
+        raised = "invalid file handle" in String(e)
+    _ = os.remove("test_gone_0.bin")
+    assert_true(raised, "next_batch on a vanished shard must raise, not abort")
 
 
 def test_dataloader_distributed() raises:

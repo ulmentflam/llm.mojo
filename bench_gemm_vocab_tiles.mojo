@@ -16,7 +16,7 @@ and the realized tile count can be lower than the knob. Measuring an even
 split would time a decomposition the real head never performs.
 
 Methodology is deliberately copied from `bench_gemm.mojo` -- same
-`linalg.matmul[transpose_b=True, target="gpu"]` call, same warmup/iters
+`linalg.matmul[transpose_b=True]` call, same warmup/iters
 timing shape, same `2*M*N*K` FLOP count -- so the numbers here are
 comparable with that harness rather than being a new methodology.
 
@@ -50,7 +50,7 @@ Output is machine-readable lines prefixed `RESULT ` / `CHECK ` for
 from std.math import ceildiv, sqrt
 from std.time import global_perf_counter_ns
 from layout import TileTensor
-from layout.tile_layout import row_major
+from layout.layout import row_major
 from linalg.matmul import matmul
 from max.gpu.host import DeviceContext
 
@@ -99,14 +99,14 @@ def linalg_gemm[
         row_major(M, N),
     )
     var a = TileTensor(
-        Span[Scalar[dtype], ImmutAnyOrigin](unsafe_ptr=a_ptr, length=M * K),
+        Span[Scalar[dtype], ImmAnyOrigin](unsafe_ptr=a_ptr, length=M * K),
         row_major(M, K),
     )
     var b = TileTensor(
-        Span[Scalar[dtype], ImmutAnyOrigin](unsafe_ptr=b_ptr, length=N * K),
+        Span[Scalar[dtype], ImmAnyOrigin](unsafe_ptr=b_ptr, length=N * K),
         row_major(N, K),
     )
-    matmul[transpose_b=True, target="gpu"](c, a, b, ctx=ctx)
+    matmul[transpose_b=True](c, a, b, ctx=ctx)
 
 
 # Fills benchmark operands with xorshift64 (Marsaglia's 13/7/17 triple) mapped

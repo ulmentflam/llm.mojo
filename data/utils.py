@@ -2,7 +2,9 @@
 Common utilities for data processing.
 """
 
+import contextlib
 import functools
+import os
 from typing import Any, TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -34,12 +36,37 @@ def get_gpt2_encoding() -> "tiktoken.Encoding":
     return tiktoken.Encoding(**openai_public.ENCODING_CONSTRUCTORS["gpt2"]())
 
 
+@contextlib.contextmanager
+def atomic_output(path: str, mode: str = "w"):
+    """Open ``path + ".part"`` for writing; rename it to ``path`` only if the
+    block finishes without raising, else delete it. A failed or interrupted
+    write therefore never leaves a partial file that later runs would mistake
+    for a finished one."""
+    tmp_path = path + ".part"
+    try:
+        with open(tmp_path, mode) as file:
+            yield file
+        os.replace(tmp_path, path)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
+
+
 def download_file(url: str, output_path: str) -> None:
-    """Helper to download a file from a URL to a local path."""
+    """Download ``url`` to ``output_path``, failing loudly on any bad response.
+
+    Raises on a non-2xx status (a 404 body is never saved as if it were data),
+    on an empty body, and on a short read when content-length is advertised (compared in
+    encoded wire bytes, so gzip/deflate responses are not falsely rejected).
+    The file appears only once complete (see ``atomic_output``).
+    """
     response = requests.get(url, stream=True)
+    response.raise_for_status()
     total = int(response.headers.get("content-length", 0))
+    written = 0
     with (
-        open(output_path, "wb") as file,
+        atomic_output(output_path, "wb") as file,
         tqdm(
             desc=output_path,
             total=total,
@@ -50,7 +77,18 @@ def download_file(url: str, output_path: str) -> None:
     ):
         for data in response.iter_content(chunk_size=1024):
             size = file.write(data)
+            written += size
             bar.update(size)
+        if written == 0:
+            raise RuntimeError(f"empty response downloading {url}")
+        # content-length counts the *encoded* bytes on the wire, while
+        # iter_content() yields decoded bytes (gzip/deflate), so compare
+        # against the bytes urllib3 read off the socket, not ``written``.
+        encoded = response.raw.tell()
+        if total and encoded != total:
+            raise RuntimeError(
+                f"short download of {url}: got {encoded} of {total} bytes"
+            )
 
 
 HEADERS_INFO: dict = {
