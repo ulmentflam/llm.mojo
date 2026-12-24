@@ -1179,16 +1179,16 @@ The optimization campaign and benchmarks documented in this file (2026-06-30 →
 vian AI assistant, under the direction of Evan Owen, who set the goals,
 constraints, and acceptance criteria and reviewed the results.
 
-**Models used and their roles:**
+**AI assistant roles:**
 
-| model | role |
+| assistant | role |
 |---|---|
-| **AI assistant** (`ai-assistant`) | Orchestrator: task decomposition, dispatching/reviewing all sub-agents, independent verification of agent claims (trace re-analysis, dataflow audits, final A/B benchmarks), and this log. |
+| **Orchestration assistant** | Orchestrator: task decomposition, dispatching/reviewing all sub-agents, independent verification of agent claims (trace re-analysis, dataflow audits, final A/B benchmarks), and this log. |
 | **AI assistant** | All coding tasks: kernel alignment sweep (㉘), vendor/portability branch (㉙), selective gradient zeroing (㉚), round-2 lever A/Bs (㉛), LN broadcast fusion (㉜), dead-allocation removal (㉝), plus read-only scoping/investigation passes. |
 | **AI assistant** | Benchmarking and profiling data collection: wall-clock baselines, ncu per-kernel confirmation runs, nsys timeline traces, head-to-head A/Bs. |
 | **AI assistant** | Hard analysis: activation-gradient accumulator classification (which buffers truly need per-step zeroing) and the structural parity analysis (nvjet GEMM investigation, LN fusion design, recompute-policy audit). |
 
-**Goal prompt (operator-issued):** *"Reach parity or exceed the performance of
+**Goal prompt (operator-issued, model names generalized):** *"Reach parity or exceed the performance of
 llm.c on GPU. Keep a detailed log of key findings in docs/benchmarks.md. For all
 coding tasks use AI agents, for all benchmarking tasks use AI agents, and
 for tasks that need more thought call AI assistant; if AI assistant can't figure it out, the
