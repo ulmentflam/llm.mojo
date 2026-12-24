@@ -50,6 +50,24 @@ smaller labs, and educational projects like this repository. The factual
 description links to Anthropic's December 18 announcement; the criticism is the
 project owner's position.
 
+## Community trace-sharing investigation
+
+The requested project appears to be [Commontraces](https://commontraces.org/),
+with source at [MonliH/commontraces](https://github.com/MonliH/commontraces).
+Its README, FAQ, and terms were reviewed. They describe local redaction and
+explicit publication, acknowledge redaction failures, and dedicate published
+contributions to CC0. That also permits Anthropic reuse. The README response
+guide makes this tradeoff explicit and requires review of rights, text, and
+images before any voluntary publication. At the owner's direction, community
+trace contributions are the preferred response; cancelling Claude is also
+listed as a way to withdraw financial support.
+
+This investigation did not install its uploader, inspect local session logs,
+upload data, or run its tests. It is a documentation review, not a security
+audit or endorsement. The MITNC-1.0 license, README rationale, and changelog
+update passed `make lint` and the pre-push `make check` gate before publication
+at `d761149`.
+
 ## AI use statement
 
 Written with AI assistance (Codex), directed by Evan Owen.

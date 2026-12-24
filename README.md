@@ -493,3 +493,32 @@ project to support its own. Adopting MITNC-1.0 is a deliberate response to
 Anthropic's decision: it denies Anthropic rights to use this project's work
 for its own benefit. Independent users retain their choice of tools under
 Section 2(c) of [LICENSE](LICENSE).
+
+### How to push back
+
+1. Help build open alternatives. The preferred response here is to contribute
+   useful, authorized, reviewed training traces to the community. Investigate
+   [Commontraces](https://commontraces.org/), a collection of coding-agent
+   sessions for model research. Review its
+   [source](https://github.com/MonliH/commontraces),
+   [FAQ](https://commontraces.org/faq), and
+   [terms](https://commontraces.org/terms) before contributing.
+2. If you choose to contribute, select only sessions you have the rights and
+   permission to publish under those terms. Prepare and review the cleaned
+   transcript locally; inspect screenshots separately. The project's own
+   documentation acknowledges that redaction misses things and downloaded
+   copies cannot be recalled. Publishing there is your decision after review.
+3. Choose the license deliberately. Commontraces publishes contributions under
+   CC0, which also permits Anthropic to use them. CC0 does not preserve this
+   project's No Claude exclusion. Publish experiments, benchmarks, teaching
+   material, and traces under explicit terms that match your intentions.
+4. Cancel Claude subscriptions if you want to withdraw financial support, and
+   move your work to tools that support your research. Cancellation is another
+   direct option; helping independent models improve is the response this
+   project favors. Support independent researchers with time, funding, and
+   reproducible results.
+
+Commontraces is linked for investigation, without a claim that its redaction
+or security has been independently verified by this project. To retain the
+Anthropic exclusion, publish authorized traces separately under terms that
+preserve it.

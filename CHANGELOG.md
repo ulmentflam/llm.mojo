@@ -24,6 +24,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reproducibility, independent scrutiny, and smaller labs, alongside the damage
   to education and learning projects like this repository.
 
+### Added
+
+- Added a practical response guide that favors community training-trace
+  contributions to improve independent models, with cancelling Claude as
+  another direct option. Linked Commontraces for investigation, with its
+  source, FAQ, and terms; explained
+  that its CC0 publication permits Anthropic reuse and does not preserve this
+  project's exclusion. Session publication requires rights and manual review.
+
 ### Removed
 
 - Removed named Claude contributor credits from project documentation and
