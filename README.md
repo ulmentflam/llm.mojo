@@ -452,4 +452,4 @@ See [CHANGELOG.md](CHANGELOG.md) for a detailed history of notable changes to th
 
 ## License
 
-This project is licensed under the [MIT License](LICENSE).
+This project is licensed under the [MIT License with No Claude Restriction](LICENSE).

@@ -1,4 +1,4 @@
-MIT License
+MIT License with No Claude Restriction
 
 Copyright (c) 2026 Evan Owen
 
@@ -11,6 +11,15 @@ furnished to do so, subject to the following conditions:
 
 The above copyright notice and this permission notice shall be included in all
 copies or substantial portions of the Software.
+
+No Claude restriction: Notwithstanding the permissions above, the Software
+may not be used, copied, modified, merged, published, distributed,
+sublicensed, or sold by or on behalf of Anthropic, PBC or its affiliates.
+The Software may not be used to train, fine-tune, evaluate, or otherwise
+improve any Claude model or service, or be provided to, accessed by, or
+processed through Claude, Claude Code, or any other Claude-based tool or
+service. This restriction must be included in all copies or substantial
+portions of the Software.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
