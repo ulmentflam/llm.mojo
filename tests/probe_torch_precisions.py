@@ -231,7 +231,7 @@ def probe_scaled_mm_fp8(device: str) -> bool:
             f"  e4m3 x e4m3 -> bf16 forward: OK, shape={tuple(out.shape)}, rel_L2={rel:.4g}"
         )
         fwd_ok = True
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         print(f"  e4m3 x e4m3 -> bf16 forward: FAILED: {e!r}")
         fwd_ok = False
 
@@ -252,7 +252,7 @@ def probe_scaled_mm_fp8(device: str) -> bool:
             f"rel_L2={rel_wrong:.4g} (expected huge, confirms scale_a/b are dequant "
             f"factors = 1/quant_multiplier)"
         )
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         print(f"  sanity check raised instead of silently misbehaving: {e!r}")
 
     def quantize_e5m2(x):
@@ -287,7 +287,7 @@ def probe_scaled_mm_fp8(device: str) -> bool:
             f"  e5m2 x e4m3 -> bf16 (grad-path pairing, correct col-major mat_b): OK, shape={tuple(dgrad.shape)}, rel_L2={rel:.4g}"
         )
         bwd_ok = True
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         print(f"  e5m2 x e4m3 -> bf16 (grad-path pairing): FAILED: {e!r}")
         bwd_ok = False
 
@@ -302,7 +302,7 @@ def probe_scaled_mm_fp8(device: str) -> bool:
             out_dtype=torch.bfloat16,
         )
         print("  (sanity) row-major mat_b for the same pairing: unexpectedly succeeded")
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         print(
             f"  (sanity) row-major mat_b for the same pairing FAILS as expected: {type(e).__name__}: CUBLAS_STATUS_NOT_SUPPORTED (confirms the earlier fix was layout, not dtype pairing)"
         )
@@ -382,7 +382,7 @@ def probe_scaled_mm_nvfp4(device: str) -> bool:
         return False
     try:
         from torch.nn.functional import ScalingType, SwizzleType
-    except ImportError as e:  # noqa: BLE001
+    except ImportError as e:
         print(f"  ScalingType/SwizzleType not importable -> FAILS: {e!r}")
         return False
 
@@ -407,7 +407,7 @@ def probe_scaled_mm_nvfp4(device: str) -> bool:
             swizzle_b=SwizzleType.SWIZZLE_32_4_4,
             output_dtype=torch.bfloat16,
         )
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         print(
             f"  NVFP4 scaled_mm (BlockWise1x16, sm_{torch.cuda.get_device_capability()}): FAILED: {e!r}"
         )

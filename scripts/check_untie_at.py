@@ -139,14 +139,6 @@ def split_model(mb):
     return h, H, mb[1024 : 1024 + 4 * H], mb[len(mb) - 4 * H :], mb
 
 
-def state_parts(sb, n17, opt):
-    """m, v byte strings. Muon v is compact (AdamW ranges only), so only the
-    head's tail is compared by position for both."""
-    m = sb[1024 : 1024 + 4 * n17]
-    v = sb[1024 + 4 * n17 :]
-    return m, v
-
-
 def nz(b):
     return any(b)
 
@@ -225,7 +217,7 @@ def main():
                     nbad += 1
                 # t = 1: mhat = m/(1-b1), vhat = v/(1-b2)
                 for t, store in ((1, "ok"), (4, "t4")):
-                    mh = m[i] / (1 - B1**t) if t == 1 else m[i] / (1 - B1**t)
+                    mh = m[i] / (1 - B1**t)
                     vh = v[i] / (1 - B2**t)
                     exp = h3[i] - lr * (mh / (math.sqrt(vh) + EPS) + WD * h3[i])
                     err = abs(exp - h4[i])
@@ -257,7 +249,7 @@ def main():
             os.makedirs(rd_, exist_ok=True)
             shutil.copy(os.path.join(cont, "model_%d.bin" % r), rd_)
             shutil.copy(os.path.join(cont, "state_%d_0.bin" % r), rd_)
-            p = run(untied, rd_, opt, ["-untie_at", "0.5"], resume=True)
+            run(untied, rd_, opt, ["-untie_at", "0.5"], resume=True)
             gaps = []
             for k in range(r + 1, 7):
                 for stem in ("model_%d.bin", "state_%d_0.bin"):

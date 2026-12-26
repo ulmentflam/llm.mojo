@@ -24,7 +24,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFilter
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from scripts.bench_gif_frame import (  # noqa: E402
+from scripts.bench_gif_frame import (
     ACCENT,
     BASE,
     CAPTION,

@@ -44,6 +44,7 @@ from scripts.benchmark_train import (  # noqa: E402
     GRID_COLOR,
     TEXT_GRAY,
     TEXT_INK,
+    _slug,
 )
 
 FIGURES = os.path.join(ROOT, "figures")
@@ -55,7 +56,8 @@ DEFAULT_OUT = os.path.join(ROOT, "zero", "bench", "bench_vocab_tiles.json")
 COLOR_COST = "#2a78d6"
 COLOR_BUYS = "#1baf7a"
 
-# Tile counts Team L's multi-tile correctness case actually verifies at
+# Tile counts the multi-tile correctness case (tests/test_lm_head_vocab_tiling.mojo)
+# actually verifies at
 # V_p=50304. Anything outside this is drawn as unverified.
 VERIFIED_TILE_COUNTS = (1, 2, 4, 8, 16)
 
@@ -71,10 +73,6 @@ CHECK_RE = re.compile(
     r"max_abs=\s*([0-9.eE+-]+)\s+max_rel=\s*([0-9.eE+-]+)\s+"
     r"ref_mag=\s*([0-9.eE+-]+)"
 )
-
-
-def _slug(s):
-    return re.sub(r"[^A-Za-z0-9.]+", "-", s).strip("-") or "x"
 
 
 def _gpu_name():

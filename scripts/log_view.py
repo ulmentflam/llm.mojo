@@ -43,7 +43,7 @@ import textwrap
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from scripts.train_log import LogReader  # noqa: E402
+from scripts.train_log import LogReader
 
 RECORD = os.environ.get("LOG_VIEW_RECORD", "")
 REPLAY = os.environ.get("LOG_VIEW_REPLAY", "")

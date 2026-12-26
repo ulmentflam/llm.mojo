@@ -15,7 +15,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from scripts.train_log import steps_and_vals  # noqa: E402
+from scripts.train_log import steps_and_vals
 
 
 def load(path):
