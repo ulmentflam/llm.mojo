@@ -10,25 +10,54 @@ it.
 from std.math import ceildiv
 from max.gpu.host import DeviceContext, DeviceBuffer, DeviceAttribute
 from bench_common import _mut, _imm
-from bench_rowwise import rnd, zeros, hash_buf, Timer, report, REPS, BLOCKS, WARM
+from bench_rowwise import (
+    rnd,
+    zeros,
+    hash_buf,
+    Timer,
+    report,
+    REPS,
+    BLOCKS,
+    WARM,
+)
 from llmm.global_norm import global_norm_squared_gpu, global_norm_aggregate_gpu
 from llmm.muon import muon_momentum_gpu, muon_zero_gpu
 
 
 def gn_once[
     dt: DType, BS: Int, width: Int
-](ctx: DeviceContext, outb: DeviceBuffer[DType.float32], data: DeviceBuffer[dt], n: Int, grid_x: Int) raises:
-    var k1 = ctx.compile_function[global_norm_squared_gpu[dt, BS, width, aligned=True]]()
+](
+    ctx: DeviceContext,
+    outb: DeviceBuffer[DType.float32],
+    data: DeviceBuffer[dt],
+    n: Int,
+    grid_x: Int,
+) raises:
+    var k1 = ctx.compile_function[
+        global_norm_squared_gpu[dt, BS, width, aligned=True]
+    ]()
     var k2 = ctx.compile_function[global_norm_aggregate_gpu[BS]]()
     ctx.enqueue_memset(outb, Float32(0))
-    ctx.enqueue_function(k1, _mut(outb), _imm(data), Int64(n), Int64(n), grid_dim=(grid_x, 1), block_dim=(BS,))
-    ctx.enqueue_function(k2, _mut(outb), Int64(grid_x), grid_dim=(1,), block_dim=(BS,))
+    ctx.enqueue_function(
+        k1,
+        _mut(outb),
+        _imm(data),
+        Int64(n),
+        Int64(n),
+        grid_dim=(grid_x, 1),
+        block_dim=(BS,),
+    )
+    ctx.enqueue_function(
+        k2, _mut(outb), Int64(grid_x), grid_dim=(1,), block_dim=(BS,)
+    )
 
 
 def bench_gn[dt: DType, width: Int](ctx: DeviceContext, n: Int) raises:
     comptime BS = 512
     var data = rnd[dt](ctx, n, 1.0)
-    var sm = Int(ctx.device().get_attribute(DeviceAttribute.MULTIPROCESSOR_COUNT))
+    var sm = Int(
+        ctx.device().get_attribute(DeviceAttribute.MULTIPROCESSOR_COUNT)
+    )
     var grid_x = (sm * 2048) // BS
     var outb = zeros[DType.float32](ctx, grid_x + 1)
     gn_once[dt, BS, width](ctx, outb, data, n, grid_x)
@@ -46,13 +75,30 @@ def bench_gn[dt: DType, width: Int](ctx: DeviceContext, n: Int) raises:
 
 def mu_once[
     dt: DType, W: Int, BLK: Int
-](ctx: DeviceContext, g: DeviceBuffer[dt], m: DeviceBuffer[DType.float32], x: DeviceBuffer[DType.bfloat16], norms: DeviceBuffer[DType.float32], count: Int, n: Int) raises:
+](
+    ctx: DeviceContext,
+    g: DeviceBuffer[dt],
+    m: DeviceBuffer[DType.float32],
+    x: DeviceBuffer[DType.bfloat16],
+    norms: DeviceBuffer[DType.float32],
+    count: Int,
+    n: Int,
+) raises:
     var k = ctx.compile_function[muon_momentum_gpu[dt, W]]()
     ctx.enqueue_memset(norms, Float32(0))
     ctx.enqueue_function(
-        k, _imm(g), _mut(m), _mut(x), _mut(norms), Int64(n), Int64(n),
-        Float32(1.0), Float32(0.95), UInt8(1),
-        grid_dim=(ceildiv(n, BLK * W), count), block_dim=(BLK,),
+        k,
+        _imm(g),
+        _mut(m),
+        _mut(x),
+        _mut(norms),
+        Int64(n),
+        Int64(n),
+        Float32(1.0),
+        Float32(0.95),
+        UInt8(1),
+        grid_dim=(ceildiv(n, BLK * W), count),
+        block_dim=(BLK,),
     )
 
 
