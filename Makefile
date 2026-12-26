@@ -487,7 +487,20 @@ build build-train: $(TRAIN_BIN)
 # alone.
 build: build-mojo
 
-$(TRAIN_BIN): $(TRAIN_MOJO_SRC) $(LLMM_SOURCES) | $(PIXI_STAMP)
+# Comptime flags are baked into a binary, but make only compares file times:
+# without this, `make build WORLD_SIZE=2` after a WORLD_SIZE=1 build (or a
+# changed MOJO_DEFINES) reports "up to date" and the run silently uses the old
+# flags. Each binary depends on <binary>.flags, which is rewritten only when
+# the flags differ from the ones it was last built with. A binary that has no
+# stamp yet rebuilds once. A dry run cannot do the comparison, so `make -n` and
+# `make -q` always report these binaries as out of date.
+MOJO_FLAGS_SIG = WORLD_SIZE=$(WORLD_SIZE) MOJO_DEFINES=$(MOJO_DEFINES)
+build/%.flags: FORCE
+	@mkdir -p $(@D); \
+	printf '%s\n' '$(MOJO_FLAGS_SIG)' | cmp -s - $@ || printf '%s\n' '$(MOJO_FLAGS_SIG)' > $@
+FORCE:
+
+$(TRAIN_BIN): $(TRAIN_MOJO_SRC) $(LLMM_SOURCES) $(TRAIN_BIN).flags | $(PIXI_STAMP)
 	@mkdir -p build
 	$(PIXI) run mojo build -D WORLD_SIZE=$(WORLD_SIZE) $(MOJO_INCLUDES) $(MOJO_LINK_FLAGS) $(MOJO_DEFINES) -o $(TRAIN_BIN) $(TRAIN_MOJO_SRC)
 
@@ -499,7 +512,7 @@ TRAIN_RUNNER_BF16 := scripts/run_train_gpt2_bf16.sh
 
 build-bf16: $(TRAIN_BIN_BF16)
 
-$(TRAIN_BIN_BF16): $(TRAIN_MOJO_SRC) $(LLMM_SOURCES)
+$(TRAIN_BIN_BF16): $(TRAIN_MOJO_SRC) $(LLMM_SOURCES) $(TRAIN_BIN_BF16).flags
 	@mkdir -p build
 	$(PIXI) run mojo build -D WORLD_SIZE=$(WORLD_SIZE) -D LLMM_BF16=1 $(MOJO_INCLUDES) $(MOJO_LINK_FLAGS) $(MOJO_DEFINES) -o $(TRAIN_BIN_BF16) $(TRAIN_MOJO_SRC)
 
@@ -513,7 +526,7 @@ TRAIN_BIN_FP8 := build/train_gpt2_fp8
 
 build-fp8: $(TRAIN_BIN_FP8)
 
-$(TRAIN_BIN_FP8): $(TRAIN_MOJO_SRC) $(LLMM_SOURCES)
+$(TRAIN_BIN_FP8): $(TRAIN_MOJO_SRC) $(LLMM_SOURCES) $(TRAIN_BIN_FP8).flags
 	@mkdir -p build
 	$(PIXI) run mojo build -D WORLD_SIZE=$(WORLD_SIZE) -D LLMM_PRECISION=fp8 $(MOJO_INCLUDES) $(MOJO_LINK_FLAGS) $(MOJO_DEFINES) -o $(TRAIN_BIN_FP8) $(TRAIN_MOJO_SRC)
 
@@ -529,7 +542,7 @@ TRAIN_BIN_FP4 := build/train_gpt2_fp4
 
 build-fp4: $(TRAIN_BIN_FP4)
 
-$(TRAIN_BIN_FP4): $(TRAIN_MOJO_SRC) $(LLMM_SOURCES)
+$(TRAIN_BIN_FP4): $(TRAIN_MOJO_SRC) $(LLMM_SOURCES) $(TRAIN_BIN_FP4).flags
 	@mkdir -p build
 	$(PIXI) run mojo build -D WORLD_SIZE=$(WORLD_SIZE) -D LLMM_PRECISION=fp4 $(MOJO_INCLUDES) $(MOJO_LINK_FLAGS) $(MOJO_DEFINES) -o $(TRAIN_BIN_FP4) $(TRAIN_MOJO_SRC)
 
@@ -597,7 +610,7 @@ train-metal: $(TRAIN_BIN) $(TRAIN_RUNNER)
 # train_gpt2.cu).
 build-profile: $(PROFILE_BIN)
 
-$(PROFILE_BIN): $(PROFILE_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES) | $(PIXI_STAMP)
+$(PROFILE_BIN): $(PROFILE_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES) $(PROFILE_BIN).flags | $(PIXI_STAMP)
 	@mkdir -p build
 	$(PIXI) run mojo build -D WORLD_SIZE=$(WORLD_SIZE) $(MOJO_INCLUDES) $(MOJO_LINK_FLAGS) $(MOJO_DEFINES) -o $(PROFILE_BIN) $(PROFILE_MOJO_SRC)
 
@@ -605,14 +618,14 @@ $(PROFILE_BIN): $(PROFILE_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES) | $(PIXI_S
 # weights + optimizer moments). GPU-only by policy; see profile_gpt2.mojo.
 build-profile-bf16: $(PROFILE_BIN_BF16)
 
-$(PROFILE_BIN_BF16): $(PROFILE_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES)
+$(PROFILE_BIN_BF16): $(PROFILE_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES) $(PROFILE_BIN_BF16).flags
 	@mkdir -p build
 	$(PIXI) run mojo build -D WORLD_SIZE=$(WORLD_SIZE) -D LLMM_BF16=1 $(MOJO_INCLUDES) $(MOJO_LINK_FLAGS) $(MOJO_DEFINES) -o $(PROFILE_BIN_BF16) $(PROFILE_MOJO_SRC)
 
 # fp8 build of the profiling harness (see build-fp8 above).
 build-profile-fp8: $(PROFILE_BIN_FP8)
 
-$(PROFILE_BIN_FP8): $(PROFILE_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES)
+$(PROFILE_BIN_FP8): $(PROFILE_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES) $(PROFILE_BIN_FP8).flags
 	@mkdir -p build
 	$(PIXI) run mojo build -D WORLD_SIZE=$(WORLD_SIZE) -D LLMM_PRECISION=fp8 $(MOJO_INCLUDES) $(MOJO_LINK_FLAGS) $(MOJO_DEFINES) -o $(PROFILE_BIN_FP8) $(PROFILE_MOJO_SRC)
 
@@ -624,32 +637,32 @@ PROFILE_BIN_FP8_STATIC := build/profile_gpt2_fp8_static
 
 build-profile-fp8-static: $(PROFILE_BIN_FP8_STATIC)
 
-$(PROFILE_BIN_FP8_STATIC): $(PROFILE_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES)
+$(PROFILE_BIN_FP8_STATIC): $(PROFILE_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES) $(PROFILE_BIN_FP8_STATIC).flags
 	@mkdir -p build
 	$(PIXI) run mojo build -D WORLD_SIZE=$(WORLD_SIZE) -D LLMM_PRECISION=fp8 -D LLMM_FP8_STATIC_SCALES=1 $(MOJO_INCLUDES) $(MOJO_LINK_FLAGS) $(MOJO_DEFINES) -o $(PROFILE_BIN_FP8_STATIC) $(PROFILE_MOJO_SRC)
 
 # fp4 build of the profiling harness (see build-fp4 above).
 build-profile-fp4: $(PROFILE_BIN_FP4)
 
-$(PROFILE_BIN_FP4): $(PROFILE_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES)
+$(PROFILE_BIN_FP4): $(PROFILE_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES) $(PROFILE_BIN_FP4).flags
 	@mkdir -p build
 	$(PIXI) run mojo build -D WORLD_SIZE=$(WORLD_SIZE) -D LLMM_PRECISION=fp4 $(MOJO_INCLUDES) $(MOJO_LINK_FLAGS) $(MOJO_DEFINES) -o $(PROFILE_BIN_FP4) $(PROFILE_MOJO_SRC)
 
 build-infer: $(INFER_BIN)
 
-$(INFER_BIN): $(INFER_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES)
+$(INFER_BIN): $(INFER_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES) $(INFER_BIN).flags
 	@mkdir -p build
 	$(PIXI) run mojo build -D WORLD_SIZE=$(WORLD_SIZE) $(MOJO_INCLUDES) $(MOJO_LINK_FLAGS) $(MOJO_DEFINES) -o $(INFER_BIN) $(INFER_MOJO_SRC)
 
 build-infer-notf32: $(INFER_BIN_NOTF32)
 
-$(INFER_BIN_NOTF32): $(INFER_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES)
+$(INFER_BIN_NOTF32): $(INFER_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES) $(INFER_BIN_NOTF32).flags
 	@mkdir -p build
 	$(PIXI) run mojo build -D WORLD_SIZE=$(WORLD_SIZE) -D LLMM_NO_TF32=1 $(MOJO_INCLUDES) $(MOJO_LINK_FLAGS) $(MOJO_DEFINES) -o $(INFER_BIN_NOTF32) $(INFER_MOJO_SRC)
 
 build-infer-bf16: $(INFER_BIN_BF16)
 
-$(INFER_BIN_BF16): $(INFER_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES)
+$(INFER_BIN_BF16): $(INFER_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES) $(INFER_BIN_BF16).flags
 	@mkdir -p build
 	$(PIXI) run mojo build -D WORLD_SIZE=$(WORLD_SIZE) -D LLMM_BF16=1 $(MOJO_INCLUDES) $(MOJO_LINK_FLAGS) $(MOJO_DEFINES) -o $(INFER_BIN_BF16) $(INFER_MOJO_SRC)
 
@@ -661,7 +674,7 @@ INFER_BIN_UNTIED := build/infer_gpt2_bf16_untied
 
 build-infer-untied: $(INFER_BIN_UNTIED)
 
-$(INFER_BIN_UNTIED): $(INFER_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES)
+$(INFER_BIN_UNTIED): $(INFER_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES) $(INFER_BIN_UNTIED).flags
 	@mkdir -p build
 	$(PIXI) run mojo build -D WORLD_SIZE=$(WORLD_SIZE) -D LLMM_BF16=1 -D LLMM_UNTIED_HEAD=1 $(MOJO_INCLUDES) $(MOJO_LINK_FLAGS) $(MOJO_DEFINES) -o $(INFER_BIN_UNTIED) $(INFER_MOJO_SRC)
 
@@ -682,7 +695,7 @@ infer-max-eager: build-mojo
 # fp8 build of the inference binary (see build-fp8 above). FP8/FP4 load the bf16 checkpoint (storage stays bf16).
 build-infer-fp8: $(INFER_BIN_FP8)
 
-$(INFER_BIN_FP8): $(INFER_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES)
+$(INFER_BIN_FP8): $(INFER_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES) $(INFER_BIN_FP8).flags
 	@mkdir -p build
 	$(PIXI) run mojo build -D WORLD_SIZE=$(WORLD_SIZE) -D LLMM_PRECISION=fp8 $(MOJO_INCLUDES) $(MOJO_LINK_FLAGS) $(MOJO_DEFINES) -o $(INFER_BIN_FP8) $(INFER_MOJO_SRC)
 
@@ -699,13 +712,13 @@ DUMP_BIN_FP8 := build/dump_grads_gpt2_fp8
 GRAD_DUMP_DIR_BF16 := build/grad_dump_bf16
 GRAD_DUMP_DIR_FP8 := build/grad_dump_fp8
 
-$(DUMP_BIN_BF16): $(DUMP_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES)
+$(DUMP_BIN_BF16): $(DUMP_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES) $(DUMP_BIN_BF16).flags
 	@mkdir -p build
 	$(PIXI) run mojo build -D WORLD_SIZE=$(WORLD_SIZE) -D LLMM_BF16=1 $(MOJO_INCLUDES) $(MOJO_LINK_FLAGS) $(MOJO_DEFINES) -o $(DUMP_BIN_BF16) $(DUMP_MOJO_SRC)
 
-$(DUMP_BIN_FP8): $(DUMP_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES)
+$(DUMP_BIN_FP8): $(DUMP_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES) $(DUMP_BIN_FP8).flags
 	@mkdir -p build
-	$(PIXI) run mojo build -D WORLD_SIZE=$(WORLD_SIZE) -D LLMM_PRECISION=fp8 $(MOJO_INCLUDES) $(MOJO_LINK_FLAGS) -o $(DUMP_BIN_FP8) $(DUMP_MOJO_SRC)
+	$(PIXI) run mojo build -D WORLD_SIZE=$(WORLD_SIZE) -D LLMM_PRECISION=fp8 $(MOJO_INCLUDES) $(MOJO_LINK_FLAGS) $(MOJO_DEFINES) -o $(DUMP_BIN_FP8) $(DUMP_MOJO_SRC)
 
 # GPU-only (both dump binaries require an accelerator); run under the shared
 # GPU lock in contended environments: `flock -w 10800 /tmp/llmm-gpu.lock -c
@@ -722,9 +735,9 @@ verify-fp8-grads: $(DUMP_BIN_BF16) $(DUMP_BIN_FP8)
 DUMP_BIN_UNTIED := build/dump_grads_gpt2_untied
 GRAD_DUMP_DIR_UNTIED := build/grad_dump_untied
 
-$(DUMP_BIN_UNTIED): $(DUMP_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES)
+$(DUMP_BIN_UNTIED): $(DUMP_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES) $(DUMP_BIN_UNTIED).flags
 	@mkdir -p build
-	$(PIXI) run mojo build -D WORLD_SIZE=$(WORLD_SIZE) -D LLMM_NO_TF32=1 -D LLMM_UNTIED_HEAD=1 $(MOJO_INCLUDES) $(MOJO_LINK_FLAGS) -o $(DUMP_BIN_UNTIED) $(DUMP_MOJO_SRC)
+	$(PIXI) run mojo build -D WORLD_SIZE=$(WORLD_SIZE) -D LLMM_NO_TF32=1 -D LLMM_UNTIED_HEAD=1 $(MOJO_INCLUDES) $(MOJO_LINK_FLAGS) $(MOJO_DEFINES) -o $(DUMP_BIN_UNTIED) $(DUMP_MOJO_SRC)
 
 verify-untied-dump: $(DUMP_BIN_UNTIED)
 	@mkdir -p $(GRAD_DUMP_DIR_UNTIED)
@@ -741,9 +754,9 @@ verify-untied-dump: $(DUMP_BIN_UNTIED)
 DUMP_BIN_FP8_STATIC := build/dump_grads_gpt2_fp8_static
 GRAD_DUMP_DIR_FP8_STATIC := build/grad_dump_fp8_static
 
-$(DUMP_BIN_FP8_STATIC): $(DUMP_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES)
+$(DUMP_BIN_FP8_STATIC): $(DUMP_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES) $(DUMP_BIN_FP8_STATIC).flags
 	@mkdir -p build
-	$(PIXI) run mojo build -D WORLD_SIZE=$(WORLD_SIZE) -D LLMM_PRECISION=fp8 -D LLMM_FP8_STATIC_SCALES=1 $(MOJO_INCLUDES) $(MOJO_LINK_FLAGS) -o $(DUMP_BIN_FP8_STATIC) $(DUMP_MOJO_SRC)
+	$(PIXI) run mojo build -D WORLD_SIZE=$(WORLD_SIZE) -D LLMM_PRECISION=fp8 -D LLMM_FP8_STATIC_SCALES=1 $(MOJO_INCLUDES) $(MOJO_LINK_FLAGS) $(MOJO_DEFINES) -o $(DUMP_BIN_FP8_STATIC) $(DUMP_MOJO_SRC)
 
 verify-fp8-static-grads: $(DUMP_BIN_BF16) $(DUMP_BIN_FP8_STATIC)
 	@mkdir -p $(GRAD_DUMP_DIR_BF16) $(GRAD_DUMP_DIR_FP8_STATIC)
@@ -762,9 +775,9 @@ verify-fp8-static-grads: $(DUMP_BIN_BF16) $(DUMP_BIN_FP8_STATIC)
 CALIBRATE_MOJO_SRC := calibrate_fp8_scales.mojo
 CALIBRATE_BIN_FP8 := build/calibrate_fp8_scales_fp8
 
-$(CALIBRATE_BIN_FP8): $(CALIBRATE_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES)
+$(CALIBRATE_BIN_FP8): $(CALIBRATE_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES) $(CALIBRATE_BIN_FP8).flags
 	@mkdir -p build
-	$(PIXI) run mojo build -D WORLD_SIZE=$(WORLD_SIZE) -D LLMM_PRECISION=fp8 $(MOJO_INCLUDES) $(MOJO_LINK_FLAGS) -o $(CALIBRATE_BIN_FP8) $(CALIBRATE_MOJO_SRC)
+	$(PIXI) run mojo build -D WORLD_SIZE=$(WORLD_SIZE) -D LLMM_PRECISION=fp8 $(MOJO_INCLUDES) $(MOJO_LINK_FLAGS) $(MOJO_DEFINES) -o $(CALIBRATE_BIN_FP8) $(CALIBRATE_MOJO_SRC)
 
 calibrate-fp8-scales: $(CALIBRATE_BIN_FP8)
 	./$(CALIBRATE_BIN_FP8) $(ARGS)
@@ -811,9 +824,9 @@ benchmark-eval:
 
 # Tracing build: same harness, with the per-thread kernel instrumentation
 # compiled in via -D LLMM_TRACE=1.
-$(PROFILE_TRACE_BIN): $(PROFILE_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES)
+$(PROFILE_TRACE_BIN): $(PROFILE_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES) $(PROFILE_TRACE_BIN).flags
 	@mkdir -p build
-	$(PIXI) run mojo build -D WORLD_SIZE=$(WORLD_SIZE) -D LLMM_TRACE=1 $(MOJO_INCLUDES) $(MOJO_LINK_FLAGS) -o $(PROFILE_TRACE_BIN) $(PROFILE_MOJO_SRC)
+	$(PIXI) run mojo build -D WORLD_SIZE=$(WORLD_SIZE) -D LLMM_TRACE=1 $(MOJO_INCLUDES) $(MOJO_LINK_FLAGS) $(MOJO_DEFINES) -o $(PROFILE_TRACE_BIN) $(PROFILE_MOJO_SRC)
 
 # Run one forward/backward/update step and emit a Chrome-trace-format JSON of the
 # high-level phases, loadable directly at https://ui.perfetto.dev. Set
@@ -1477,13 +1490,16 @@ endif
 # (TEST_DEFINES wins when both are set); empty by default (command line unchanged).
 TEST_DEFINES ?= $(MOJO_DEFINES)
 
+# TEST_MOJO_FILES narrows the run to a subset (`make smoke` does).
+TEST_MOJO_FILES ?= $(wildcard tests/test_*.mojo)
+
 test-mojo: | $(PIXI_STAMP)
-	@if ls tests/test_*.mojo >/dev/null 2>&1; then \
+	@if [ -n "$(strip $(TEST_MOJO_FILES))" ]; then \
 		fail=0; \
 		bindir=$$(mktemp -d -t llmm-test-bins-XXXXXX); \
 		trap 'rm -rf "$$bindir"' EXIT INT TERM; \
 		export TEST_TALLY="$$bindir/tally" TEST_RUN_START=$$(date +%s); \
-		for f in tests/test_*.mojo; do \
+		for f in $(TEST_MOJO_FILES); do \
 			export TEST_START=$$(date +%s); \
 			bin="$$bindir/$$(basename "$$f" .mojo)"; \
 			if ! $(PIXI) run python scripts/test_log.py --build "$$f" -- \
@@ -1629,12 +1645,8 @@ SMOKE_MOJO := tests/test_zero_equivalence.mojo tests/test_zero.mojo
 
 smoke: lint build-mojo
 	@fail=0; \
-	for f in $(SMOKE_MOJO); do \
-		echo "==> smoke mojo: $$f"; \
-		start=$$(date +%s); \
-		timeout $(TEST_FILE_TIMEOUT) $(PIXI) run mojo run -I . "$$f" || fail=1; \
-		echo "==> $$f done in $$(($$(date +%s) - start))s"; \
-	done; \
+	echo "==> smoke mojo: $(SMOKE_MOJO)"; \
+	$(MAKE) --no-print-directory test-mojo TEST_MOJO_FILES="$(SMOKE_MOJO)" || fail=1; \
 	echo "==> smoke pytest: $(words $(SMOKE_PYTEST)) files (cuda env)"; \
 	MAX_USE_ACCELERATOR=1 $(PIXI) run -e cuda pytest $(SMOKE_PYTEST) -q || fail=1; \
 	echo ""; \
