@@ -6,7 +6,7 @@ from std.sys.info import CompilationTarget
 from llmm.vendor import CPU_CTX_TARGET, GPU_CTX_TARGET
 
 
-from llmm.memory import MutMemPtr, ImmutMemPtr, heap_alloc
+from llmm.memory import MutMemPtr, heap_alloc
 from llmm.sampler import random_f32
 from llmm.tokenizer import Tokenizer, safe_print
 from llmm.eval_dataloader import EvalDataLoader, eval_stat_correct
@@ -136,7 +136,7 @@ def run_infer[
         zero_stage=0,
         ctx=ctx,
     )
-    # W7: a model trained with -attn_scale needs the same scale here
+    # A model trained with -attn_scale needs the same scale here
     # (LLMM_ATTN_SCALE=<f>); with -D LLMM_QK_NORM=1 the norm itself is baked in.
     if getenv("LLMM_ATTN_SCALE") != "":
         model.set_attn_scale(Float32(atof(getenv("LLMM_ATTN_SCALE"))))

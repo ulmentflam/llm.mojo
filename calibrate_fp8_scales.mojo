@@ -20,8 +20,8 @@
 # onto the tiny fine-tuning dataset), so an end-of-run-only readback can
 # silently miss exactly the outlier a safety margin is supposed to cover.
 # Reading every step and keeping a running min-over-time (in addition to the
-# min-over-layers the design always wanted) fixes this: the reported
-# constant is now the smallest scale ANY layer needed at ANY point during
+# min-over-layers the static-scale design wants) fixes this: the reported
+# constant is the smallest scale ANY layer needed at ANY point during
 # the whole calibration run, which is the correct "worst case observed"
 # input to the safety-factor margin.
 #

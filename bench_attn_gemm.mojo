@@ -217,8 +217,8 @@ def _bench_shape[
             _ = _time_arm[dt, 2 + k](ctx, a, b, c, p)
     var tt = List[Float64](length=NCFG, fill=0)
     for rnd in range(ROUNDS):
-        var t0 = Float64(0)
-        var t1 = Float64(0)
+        var t0: Float64
+        var t1: Float64
         # Alternate the arm order every round (0,1,hal... / hal...,1,0) so a
         # drifting tenant load or clock cannot favour one arm.
         if rnd % 2 == 0:

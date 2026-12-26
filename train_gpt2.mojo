@@ -24,7 +24,6 @@ from max.gpu.host import (
     DeviceBuffer,
     DeviceAttribute,
 )
-from max.gpu import block_dim, block_idx, grid_dim
 from std.memory import unsafe_memcpy
 
 from llmm.io import read_and_copy
@@ -53,7 +52,6 @@ from llmm.checkpointing import (
     peek_model_header,
     write_model_checkpoint,
     read_model_checkpoint,
-    peek_model_header,
     write_state_checkpoint,
     read_state_checkpoint,
     read_state_header,
@@ -150,13 +148,13 @@ comptime WORLD_SIZE_DEF = get_defined_int["WORLD_SIZE", 1]()
 # tiles instead of running it as one GEMM over the whole padded vocabulary.
 #
 # `wte` is [V_p, C] — 50304*768 = 147 MiB in fp32 at GPT-2 124M — and it is the
-# single largest tensor in the model. Because the LM head touched all of it at
-# once, it set the floor on the ZeRO-2/3 gradient bucket pool (which had to hold
+# single largest tensor in the model. An untiled LM head touches all of it at
+# once, which sets the floor on the ZeRO-2/3 gradient bucket pool (it has to hold
 # a whole wte gradient) and on the ZeRO-3 embedding gather window. Tiling the
 # vocabulary lets backward reduce-scatter one tile's rows and recycle the pool,
 # and lets ZeRO-3 gather one tile's rows at a time.
 #
-# K=1 restores the exact pre-tiling behavior (single GEMM, no staging, no extra
+# K=1 is the untiled path (single GEMM, no staging, no extra
 # collectives) and is the escape hatch if tiling ever costs more step time than
 # the memory is worth. The tile row count is rounded up to a multiple of 128 for
 # GEMM friendliness whenever V_p >= 128 (V_p=50304=128*393 divides cleanly), so
@@ -192,13 +190,13 @@ comptime LM_HEAD_CHUNKED_CE = (
 # in the per-step embedding gather window and instead gather each LM-head vocab
 # tile's rows on demand, right before the tile's GEMM.
 #
-# This is the other half of the ~150 MiB ZeRO-3 floor, but it is only safe once
-# the ENCODER also stops needing a fully-resident wte (the indexed encoder
-# gather — a separate workstream). Until that lands, `encoder_fwd`/`encoder_bwd`
-# still index arbitrary vocab rows out of `params.wte`, so the default keeps wte
-# resident and the LM head simply addresses tiles inside that resident window at
-# no extra cost. Flipping this on before the encoder change would read garbage
-# embeddings, not fail loudly — do not enable it standalone.
+# This is the other half of the ~150 MiB ZeRO-3 floor, but it is only safe if
+# the ENCODER also does not need a fully-resident wte, which would take an
+# indexed encoder gather. `encoder_fwd`/`encoder_bwd` index arbitrary vocab
+# rows out of `params.wte`, so the default keeps wte resident and the LM head
+# simply addresses tiles inside that resident window at no extra cost. Flipping
+# this on without such a gather reads garbage embeddings instead of failing
+# loudly — do not enable it standalone.
 comptime Z3_WTE_ONDEMAND = is_defined["LLMM_Z3_WTE_ONDEMAND"]()
 
 # Untied LM head under ZeRO-3 streaming (LLMM_UNTIED_HEAD=1). The head has one
@@ -207,7 +205,7 @@ comptime Z3_WTE_ONDEMAND = is_defined["LLMM_Z3_WTE_ONDEMAND"]()
 # `wte_tile_buf` right before each tile GEMM (forward, chunked-CE recompute and
 # the backward weight gradient). `wte` stays resident because the encoder still
 # indexes arbitrary rows. -D LLMM_Z3_HEAD_RESIDENT=1 keeps the whole head in the
-# embed window instead (design Q5 escape hatch): bigger window, no per-tile
+# embed window instead (an escape hatch): bigger window, no per-tile
 # collective. Both are no-ops in the tied build.
 comptime Z3_HEAD_RESIDENT = is_defined["LLMM_Z3_HEAD_RESIDENT"]()
 comptime Z3_HEAD_ONDEMAND = UNTIED_HEAD and not Z3_HEAD_RESIDENT
@@ -257,8 +255,8 @@ comptime NUM_ACTIVATION_TENSORS = 26
 #                              Only meaningful with LLMM_FP8_STATIC_SCALES.
 #   LLMM_FP8_FAST_ACCUM=1      cuBLASLt fast accumulation, FORWARD GEMM only;
 #                              dgrad/wgrad always precise. llmm/matmul.mojo.
-#   LLMM_FP8_STASH_LEGACY=1    forward-written transposed fp8 stash (the old
-#                              default) instead of the backward's
+#   LLMM_FP8_STASH_LEGACY=1    forward-written transposed fp8 stash instead of
+#                              the default, the backward's
 #                              requantize-at-consumption. llmm/matmul.mojo.
 # FP4 (all inert unless LLMM_PRECISION=fp4)
 #   LLMM_FP4_FIRST=<int>       first N blocks stay bf16 (default 2).
@@ -266,13 +264,14 @@ comptime NUM_ACTIVATION_TENSORS = 26
 #                              resolved at runtime (_layer_in_fp4_range).
 #   LLMM_FP4_NO_RHT=1          ablation: disable the Wgrad random Hadamard
 #                              transform. llmm/matmul.mojo.
-# Stochastic rounding
+# Init / activation
 #   LLMM_INIT_SEED=<int>       from-scratch weight-init seed, default 42.
 #   LLMM_MLP_ACT=gelu|relu2    MLP activation (default gelu). relu2 = relu(x)^2;
 #                              forces the unfused (non-cuBLASLt-epilogue) path.
 #                              llmm/gelu.mojo, llmm/matmul.mojo.
 #   LLMM_ZERO_INIT_PROJ=0|1|2  residual-projection init: 0 GPT-2 scaled normal
 #                              (default), 1 zeros, 2 N(0, 0.02*0.1).
+# Stochastic rounding
 #   LLMM_SR_MASTER=1           SR on the master->bf16 param store (llmm/adamw.mojo).
 #   LLMM_SR_SEED=<int>         shared SR seed, default 1746221221 (adamw +
 #                              nvfp4; decorrelated by stream id, see
@@ -280,8 +279,25 @@ comptime NUM_ACTIVATION_TENSORS = 26
 # Model layout
 #   LLMM_UNTIED_HEAD=1         17th parameter tensor `lm_head` [V_p, C] (separate
 #                              from wte); model files version 13 (fp32) / 15
-#                              (bf16). Slice S0: head idle (LM head still reads
-#                              wte, optimizer skips the head).
+#                              (bf16). The head trains from step 0 unless
+#                              -untie_at keeps it tied to wte (idle) first.
+#   LLMM_ROTARY=1              half-truncated rotary on q/k instead of the
+#                              learned position embedding; `wpe` stays in the
+#                              parameter layout but is unused. llmm/rotary.mojo.
+#   LLMM_QK_NORM=1             RMS-normalize q and k per head before the
+#                              attention scores (no affine); pair with
+#                              -attn_scale. llmm/qk_norm.mojo.
+# Memory (LM head, ZeRO-3)
+#   LLMM_LM_HEAD_VOCAB_TILES=<K>  split the LM head into K vocab tiles (default
+#                              8); 1 = one GEMM over the whole padded vocab.
+#   LLMM_LM_HEAD_CHUNKED_CE=1  chunked cross-entropy: the full (B*T, V_p) logits
+#                              activation never exists, at the cost of one
+#                              extra LM-head forward GEMM per step.
+#   LLMM_Z3_WTE_ONDEMAND=1     ZeRO-3: gather each LM-head vocab tile's wte rows
+#                              on demand instead of keeping wte resident. Not
+#                              safe standalone (see Z3_WTE_ONDEMAND below).
+#   LLMM_Z3_HEAD_RESIDENT=1    ZeRO-3, untied build: keep the whole head in the
+#                              embed window instead of gathering it per tile.
 # Numerics / dispatch
 #   LLMM_NO_TF32=1             true IEEE fp32 GEMMs (llmm/vendor.mojo).
 #   LLMM_FORCE_PORTABLE_GPU=1  vendor-neutral GPU path (llmm/vendor.mojo).
@@ -294,6 +310,9 @@ comptime NUM_ACTIVATION_TENSORS = 26
 #                              scan of every parameter-class-per-layer gradient
 #                              slice; prints ALL non-finite slices in backward
 #                              execution order. ZeRO-0/1 (non-bucketing) only.
+#   LLMM_DEBUG_RANK_STAGGER=1  delay rank r by ~120 ms x r before the first
+#                              backward, so ranks do not enter it in lockstep
+#                              (fp8 multi-rank NaN probe).
 # Runtime env vars (read at startup, not -D)
 #   LLMM_USE_CPU=1             force CPU dispatch (raises under bf16-storage
 #                              builds, which includes fp8/fp4).
@@ -339,7 +358,6 @@ def _resolve_precision() -> StaticString:
 
 
 comptime PRECISION = _resolve_precision()
-comptime LOWP_ENABLED = PRECISION == "fp8" or PRECISION == "fp4"
 # -D LLMM_FP8_FWD_ONLY=1 keeps the fp8 forward linears but forces the four
 # per-block backward sites onto their bf16 matmul_bwd branch. Default unset is
 # full fp8 backward.
@@ -366,13 +384,13 @@ comptime FP8_SITE_PROJ = get_defined_int["LLMM_FP8_SITE_PROJ", 1]() != 0
 comptime STORAGE_DTYPE = (
     DType.float32 if PRECISION == "fp32" else DType.bfloat16
 )
-comptime GPT2_DTYPE = STORAGE_DTYPE  # keep the existing name/usage
+comptime GPT2_DTYPE = STORAGE_DTYPE  # the name the model code uses
 comptime MASTER_DTYPE = DType.float32
-# `USE_BF16` keeps its exact current meaning ("keep an fp32 master + bf16
-# storage"); fp8/fp4 storage is also bf16 (see above), so they inherit the
-# same fp32-master path — llmm/adamw.mojo, llmm/zero.mojo, and the
-# `_dispatch_cpu` GPU-only guard (which raises whenever `USE_BF16`) need no
-# change and automatically also gate fp8/fp4 off the CPU target (landmine #1).
+# `USE_BF16` means "keep an fp32 master + bf16 storage"; fp8/fp4 storage is
+# also bf16 (see above), so they inherit the same fp32-master path in
+# llmm/adamw.mojo and llmm/zero.mojo, and the `_dispatch_cpu` GPU-only guard
+# (which raises whenever `USE_BF16`) also keeps fp8/fp4 off the CPU target
+# (AArch64 codegen crashes if a low-precision build instantiates it).
 comptime USE_BF16 = STORAGE_DTYPE == DType.bfloat16
 
 # FP4 layer-range policy: NVFP4 applies ONLY to the MLP linears (fc/fc_proj)
@@ -395,14 +413,13 @@ comptime GPT2_MAGIC = 20240520
 # downloads); same header layout and version convention as ours.
 comptime GPT2_MAGIC_LEGACY = 20240326
 comptime EPSILON = 1e-5
-comptime UNROLL = 4
 
+# RMS-normalize q and k per head before the attention scores (no affine;
+# llmm/qk_norm.mojo). Opt-in: -D LLMM_QK_NORM=1. Pair with -attn_scale.
+comptime QK_NORM = get_defined_int["LLMM_QK_NORM", 0]() != 0
 # From-scratch init draws the same random numbers as llm.c (and PyTorch) so the
 # initial weights are bit-identical: seed 42, weights ~N(0, 0.02), the residual
 # projections additionally scaled by 1/sqrt(2*L). See gpt_build_from_descriptor.
-# W7: RMS-normalize q and k per head before the attention scores (no affine;
-# llmm/qk_norm.mojo). Opt-in: -D LLMM_QK_NORM=1. Pair with -attn_scale.
-comptime QK_NORM = get_defined_int["LLMM_QK_NORM", 0]() != 0
 comptime INIT_RNG_SEED = get_defined_int["LLMM_INIT_SEED", 42]()
 comptime INIT_WEIGHT_STD = Float32(0.02)
 # Residual-projection init (attn_proj_weight, proj_weight), -D LLMM_ZERO_INIT_PROJ:
@@ -1135,10 +1152,10 @@ struct GPT2Config:
 # (mirrors the existing `master_buf`/`USE_BF16` convention: "always declare
 # the field; make it an inert placeholder — empty lists here, a size-1 buffer
 # there — under the regimes that don't need it"). It is `__init__`'s
-# population loop that is comptime-gated on `PRECISION == "fp8"` (narrower
-# than `LOWP_ENABLED`, which also covers fp4 — fp4 never reads this state, so
-# gating on the broader flag would allocate 12 x num_layer unread
-# `AmaxState`s and their GPU init kernels for no reason): under bf16/fp32/fp4,
+# population loop that is comptime-gated on `PRECISION == "fp8"` (not on the
+# broader fp8-or-fp4 condition — fp4 never reads this state, so gating on
+# that would allocate 12 x num_layer unread `AmaxState`s and their GPU init
+# kernels for no reason): under bf16/fp32/fp4,
 # that branch is never elaborated, so no `AmaxState` (and therefore no GPU
 # kernel launch — `AmaxState.__init__` compiles and enqueues an init kernel)
 # is ever instantiated for those builds, preserving the invariant that no
@@ -1747,10 +1764,10 @@ struct GPT2[
     var enc_bitmap_union: MutMemPtr[DType.uint32]
     var enc_row_of_token: MutMemPtr[DType.int32]
     var enc_row_sparse: Bool
-    # True when the LM head reads `wte` (always, in the tied build). Slice S0 of
-    # the untied-head work keeps this True in the untied build too: the 17th
-    # tensor exists, is loaded, saved and sharded, but is idle (no forward, no
-    # gradient, no optimizer update). See `_head_t`.
+    # True when the LM head reads `wte` (always, in the tied build). The untied
+    # build sets it only for the tie phase of -untie_at and the idle-head test
+    # hook: the 17th tensor then exists, is loaded, saved and sharded, but is
+    # idle (no forward, no gradient, no optimizer update). See `_head_t`.
     var head_tied: Bool
     # -l_head: lr multiplier of the untied head's AdamW range; < 0 = same as
     # `adam_lr_mult` (the other AdamW ranges).
@@ -1847,7 +1864,7 @@ struct GPT2[
             padded_vocab_size=0,
         )
         # Trivial placeholder (num_layer=0 -> no AmaxState instances, no GPU
-        # kernel launches even under LOWP_ENABLED): definite-initialization
+        # kernel launches even in an fp8 build): definite-initialization
         # requires every field set before the first `self.<method>()` call
         # below (`self.allocate_parameters`/etc.), mirroring `self.config`'s
         # own placeholder-then-real-value pattern immediately above. Replaced
@@ -1911,8 +1928,8 @@ struct GPT2[
         self.enc_bitmap_union = NULL_UINT32_PTR
         self.enc_row_of_token = NULL_INT32_PTR
         self.enc_row_sparse = False
-        # Untied build: the head trains from construction (S2). The tie phase
-        # (-untie_at, S4) and the idle-head test hook set this True again.
+        # Untied build: the head trains from construction. The tie phase
+        # (-untie_at) and the idle-head test hook set this True again.
         self.head_tied = not UNTIED_HEAD
         self.head_lr_mult = Float32(-1.0)
         self.untie_step = 0
@@ -1926,7 +1943,7 @@ struct GPT2[
         self.num_grads = 0
         self.batch_size = 0
         self.seq_len = 0
-        self.mean_loss = -1.0
+        self.mean_loss = -1.0  # -1.0 designates no loss has been computed yet.
 
         self.params = ParameterTensors[GPT2_DTYPE]()
         self.grads = ParameterTensors[GPT2_DTYPE]()
@@ -2122,21 +2139,9 @@ struct GPT2[
         if self.z3_streaming:
             self._z3_alloc_windows()
 
-        # Init Activations and activation gradients (allocated dynamically per batch).
-        self.acts = ActivationTensors[GPT2_DTYPE]()
-        self.acts_memory = MutMemPtr[GPT2_DTYPE].unsafe_dangling()
-        self.num_activations = 0
-
-        self.grad_acts = ActivationTensors[GPT2_DTYPE]()
-        self.grad_acts_memory = MutMemPtr[GPT2_DTYPE].unsafe_dangling()
-
-        self.batch_size = 0
-        self.seq_len = 0
-        self.mean_loss = -1.0  # -1.0 designates no loss has been computed yet.
-        self.inputs = MutMemPtr[DType.int32].unsafe_dangling()
-        self.targets = MutMemPtr[DType.int32].unsafe_dangling()
-        self.inputs_dev = MutMemPtr[DType.int32].unsafe_dangling()
-        self.targets_dev = MutMemPtr[DType.int32].unsafe_dangling()
+        # Activations and activation gradients keep the empty placeholders set
+        # at the top of this constructor: they are sized per (B, T) by
+        # `allocate_activations` on the first forward.
 
         # The compact terminal layout (llmm/term.mojo) folds this summary into
         # the trainer's one-line header.
@@ -2168,11 +2173,9 @@ struct GPT2[
     @always_inline
     def _z3_param_offset(self, t: Int) -> Int:
         """Flat offset of parameter tensor `t` in the conceptual full parameter
-        vector (tensors are laid out back-to-back by `point_parameters`)."""
-        var acc = 0
-        for i in range(t):
-            acc += self.param_sizes[i]
-        return acc
+        vector (tensors are laid out back-to-back by `point_parameters`).
+        Same as `param_offset`."""
+        return self.param_offset(t)
 
     @always_inline
     def _z3_shard_ptr(self) -> Pointer[Scalar[GPT2_DTYPE], MutAnyOrigin]:
@@ -2206,7 +2209,7 @@ struct GPT2[
         NEVER made resident on the device (which is what actually lowers peak;
         freeing a full device buffer later does not, because the runtime's
         caching allocator keeps its high-water mark). Otherwise the full padded
-        buffer is allocated and seeded as before.
+        buffer is allocated and seeded.
 
         `point_parameters` is still run so the non-streaming paths are unchanged;
         for streaming its outputs are stale (they assume the full layout) but
@@ -3021,7 +3024,7 @@ struct GPT2[
         )
 
     def _use_bucketing(self) -> Bool:
-        """True when backward should reduce-scatter gradient buckets in place
+        """True when backward should reduce-scatter gradient buckets one by one
         instead of materializing the full gradient buffer. Enabled for the
         sharded-gradient stages (ZeRO-2/3) at WORLD_SIZE > 1; z0/z1 keep the
         monolithic full grads buffer (z1 all-reduces it, z0 is DDP)."""
@@ -3136,22 +3139,19 @@ struct GPT2[
         """Largest simultaneous gradient bucket: one LM-head vocab tile vs the
         encoder's row chunk vs one transformer layer's 12 tensors.
 
-        Both halves of the tied-`wte` work have now landed, so neither bucket
-        holds the whole [V_p, C] tensor any more and the old combined
-        `wte + wpe` term is gone. It is not merely dropped, though — each
-        replacement subsumes it on its own fallback path, which is what makes
-        removing it safe:
+        With vocab tiling and the row-sparse encoder both active, neither
+        tied-`wte` bucket holds the whole [V_p, C] tensor, so there is no
+        combined `wte + wpe` term. Each term covers the full tensor on its own
+        fallback path instead:
 
           * `_lm_head_tile_rows()` returns `V_p` when tiling is off
-            (LLMM_LM_HEAD_VOCAB_TILES <= 1), so the LM-head term is still the
-            full wte in that configuration. Bucket 1 carries no wpe.
+            (LLMM_LM_HEAD_VOCAB_TILES <= 1), so the LM-head term is the full
+            wte in that configuration. Bucket 1 carries no wpe.
           * `_enc_grad_pool_elems()` returns `wte + wpe` outright when
             row-sparsity is off, and chunk + wpe when it is on.
 
-        So every previously-reachable configuration still gets a bound at least
-        as large as before, and the floor drops only when both halves are
-        actually active — which is the honest statement of what this campaign
-        bought.
+        So the bound is at least `wte + wpe` unless both are active; the floor
+        drops only then.
         """
         var lm_head = self._lm_head_tile_rows() * self.config.channels
         return max(
@@ -3351,11 +3351,10 @@ struct GPT2[
         self.grads.point_parameters(self.param_sizes, self.grads_memory)
         self.num_grads = self.num_parameters
 
-        # ZeRO-0/1 reduce-scatter gradients IN PLACE into grads_memory: after
-        # the reduce, rank r's shard [r*opt, (r+1)*opt) of grads_memory holds
-        # the cross-rank gradient sum, and the optimizer reads it from
-        # grads_memory + rank*opt — the exact same addressing ZeRO-1 uses after
-        # its all-reduce.
+        # ZeRO-0/1 all-reduce the gradients IN PLACE in grads_memory: after
+        # the reduce every rank holds the full cross-rank gradient sum. ZeRO-0
+        # updates all of it; ZeRO-1's optimizer reads only its own shard
+        # [rank*opt, (rank+1)*opt) at grads_memory + rank*opt.
 
         self.has_allocated_grads = True
 
@@ -3392,7 +3391,7 @@ struct GPT2[
                     "QK-clip needs a GPU target (no CPU logit-max hook)"
                 )
         # Multi-rank: the per-head maxima are allreduce-maxed so every rank
-        # applies the same clip (docs/ai/zero_sharded_muon_design_*.md, S5).
+        # applies the same clip (docs/ai/zero_sharded_muon_design_*.md).
         # Supported: ZeRO-0 with either optimizer (full-buffer clip) and
         # ZeRO-1/2/3 Muon (clip applied in owner space inside update(); the
         # qkv bias is clipped in the resident params, or the flat shard under
@@ -4352,22 +4351,21 @@ struct GPT2[
             # acts.att_probs[layer] so the backward reads them back instead of
             # recomputing QKᵀ. Enabled on BOTH targets.
             #
-            # NOTE (Metal recompute): the QKᵀ-recompute backward is now
-            # numerically correct — the root-cause bug was in attention.mojo,
-            # where the Metal backward reused the single, layer-overwritten
-            # gemm_att scratch (p_buf) as "the stored P". Since forward and
-            # backward run as two separate whole-model loops, p_buf held only the
-            # LAST forward layer's P at backward time, aliasing every backward
-            # layer to it and amplifying gradients with depth. That fast-path is
-            # removed; disabling the store (att_probs_addr=0) now takes the true
-            # per-layer QKᵀ recompute (correct, verified 16/16). It is NOT enabled
-            # because it is a net LOSS with the current tensor-core Metal GEMM
-            # kernels: measured +3.5% step time (fp32 736.6→762.9 ms, bf16
-            # 587.1→606.8 ms, B=4 T=1024) — the att_probs store is no longer the
-            # bottleneck, so the extra backward QKᵀ GEMM costs more than the store
-            # saves. Make `_att_probs_addr` return 0 on Metal (`if not HAS_METAL`)
-            # to trade that 3.5% for ~2.4 GB (fp32) less memory
-            # if T-scaling (att_probs grows as T²) ever makes the store dominate.
+            # NOTE (Metal recompute): disabling the store (att_probs_addr=0)
+            # makes the backward take the true per-layer QKᵀ recompute (correct,
+            # verified 16/16). The Metal backward must not treat the single,
+            # layer-overwritten gemm_att scratch (p_buf) as "the stored P":
+            # forward and backward run as two separate whole-model loops, so at
+            # backward time p_buf holds only the LAST forward layer's P, which
+            # would alias every backward layer to it and amplify gradients with
+            # depth. Recompute is NOT enabled because it is a net LOSS with the
+            # tensor-core Metal GEMM kernels: measured +3.5% step time (fp32
+            # 736.6→762.9 ms, bf16 587.1→606.8 ms, B=4 T=1024) — the att_probs
+            # store is not the bottleneck, so the extra backward QKᵀ GEMM costs
+            # more than the store saves. Make `_att_probs_addr` return 0 on
+            # Metal (`if not HAS_METAL`) to trade that 3.5% for ~2.4 GB (fp32)
+            # less memory if T-scaling (att_probs grows as T²) ever makes the
+            # store dominate.
             self.kv_cache.att_probs_addr = self._att_probs_addr()
             self.kv_cache.att_probs_layer = layer
             self.kv_cache.att_probs_stride = (
@@ -4630,7 +4628,7 @@ struct GPT2[
                     " inference reserve holds"
                 )
         if chunked_ce:
-            # Two-pass online softmax over vocab tiles. `acts.logits` is now a
+            # Two-pass online softmax over vocab tiles. `acts.logits` is a
             # single PACKED [B*T, oc] tile, reused by every tile — the full
             # (B*T, V_p) matrix is never formed. Pass 1 accumulates the running
             # per-row (max, sum-exp) and the target logit; the loss epilogue and
@@ -4870,7 +4868,7 @@ struct GPT2[
                 # before its bucket's kernels run.
                 self.grad_shard_buf.enqueue_fill(Scalar[GPT2_DTYPE](0.0))
                 if self.optimizer_kind == 1:
-                    # Owner-space accumulator for the Muon matrices (S2).
+                    # Owner-space accumulator for the Muon matrices.
                     self.muon_g_buf.enqueue_fill(Scalar[GPT2_DTYPE](0.0))
             else:
                 self.grads_buf.enqueue_fill(Scalar[GPT2_DTYPE](0.0))
@@ -4905,8 +4903,8 @@ struct GPT2[
                 # `allocate_activations`), which shifts the fc_proj/
                 # residual_3 offset down by `fch`'s size — using `act_sizes`
                 # here (the *forward* acts layout, still full-size) would
-                # compute an offset into memory `grad_acts_buf` no longer
-                # has. This also still tracks other config changes
+                # compute an offset into memory `grad_acts_buf` does not
+                # have. This also tracks other config changes
                 # (`Self.recompute` shrinking `fch`/`fch_gelu`).
                 var off_encoded = 0
                 var cnt_encoded = self.grad_act_sizes[Activations.encoded]
@@ -5045,10 +5043,10 @@ struct GPT2[
         # Backward Pass
         ##############################################################
 
-        # NOTE: The fused classifier (cross-entropy loss + dlogits) now runs ONCE,
-        # in forward(), which already wrote dlogits in-place into acts.logits with
-        # the constant dL/dloss = 1/(B·T·grad_accum_steps). The backward reads them
-        # directly here, eliminating a redundant 206M-element pass (matches llm.c).
+        # NOTE: The fused classifier (cross-entropy loss + dlogits) runs ONCE,
+        # in forward(), which wrote dlogits in-place into acts.logits with the
+        # constant dL/dloss = 1/(B·T·grad_accum_steps). The backward reads them
+        # directly here, with no second 206M-element pass (matches llm.c).
 
         # Bucket 1 — wte (LM-head contribution). wte is tied (written again by
         # encoder_bwd at the end); reduce-scatter linearity lets its two
@@ -5535,7 +5533,7 @@ struct GPT2[
             # GOTCHA (gradient flow): GELU lives at the 4C boundary between FC
             # and PROJ. Its gradient must fuse into THIS (PROJ) backward —
             # use_gelu=True here, use_gelu=False in the FC backward below. The
-            # reverse assignment was wrong (C2): gelu'() ran at C-wide stride
+            # reverse assignment is wrong: gelu'() would run at C-wide stride
             # instead of 4C-wide, corrupting d_ln_2. (llm.c: gelu fuses into the
             # fcproj backward, not the fc one.) See metal_port_gotchas_and_optimizations.md C2.
             #
@@ -5547,7 +5545,6 @@ struct GPT2[
             # d(fch_gelu) and on to d(fch). With use_gelu=True and pre_gelu=l_fch,
             # matmul_d_input_bwd computes d_l_fch_gelu = gelu'(l_fch) ⊙
             # (d_fc_proj @ proj_weight) = d_fch (post-GELU-grad, still 4C-wide).
-            var loop_t0 = global_perf_counter_ns()
             # fp8 site: C=4*channels, OC=channels;
             # input=l_fch_gelu, weight=l_proj_weight, d_output=d_l_fc_proj.
             comptime if FP8_BWD_ENABLED and FP8_SITE_PROJ:
@@ -5710,7 +5707,7 @@ struct GPT2[
             # its targets (`d_inp1 += LN_dinp; d_inp2 += LN_dinp`). The incoming
             # residual gradient dR must be seeded into both targets BEFORE the fused
             # kernel runs; omitting this drops the identity-skip and causes block
-            # gradients to decay geometrically with depth (C1, July 2026).
+            # gradients to decay geometrically with depth.
             # See docs/ai/metal_port_gotchas_and_optimizations.md C1.
             #
             # HAS_RESID_IN=True fuses that seed into the SAME kernel pass as
@@ -6095,14 +6092,13 @@ struct GPT2[
             # re-sum, multiply-counting earlier contributions.
             if micro_step != grad_accum_steps - 1:
                 return
-            # ZeRO-0 (DDP) and ZeRO-1 use allreduce: full gradient sum is replicated
-            # to all ranks (2N communication). ZeRO-1 then reads grads_memory + rank*opt
-            # in the optimizer step.
-            # ZeRO-2/3 use an IN-PLACE reduce-scatter (N communication): rank r's
-            # shard [r*opt, (r+1)*opt) of grads_memory is overwritten with the
-            # cross-rank gradient sum. The optimizer then reads that shard from
-            # grads_memory + rank*opt — identical addressing to ZeRO-1's
-            # post-allreduce read, so no separate shard buffer is needed.
+            # Only ZeRO-0 (DDP) and ZeRO-1 reach this point (`bucketing` is
+            # exactly "ZeRO-2/3" at WORLD_SIZE > 1 and returned above). Both
+            # use allreduce: the full gradient sum is replicated to all ranks
+            # (2N communication). ZeRO-1 then reads grads_memory + rank*opt in
+            # the optimizer step. ZeRO-2/3 instead reduce-scattered each bucket
+            # (N communication) into the grad_shard accumulator during the
+            # backward pass itself.
             # -D LLMM_DEBUG_LOCAL_GRADNORM=1: print each rank's LOCAL grad
             # norm BEFORE the cross-rank reduce — discriminates "a rank's
             # fp8 backward produced NaN locally" from "the collective
@@ -6122,24 +6118,16 @@ struct GPT2[
             # gradient here.
             comptime if is_defined["LLMM_DEBUG_TENSOR_NANSCAN"]():
                 self._debug_grad_nanscan(self.zero_ctx.rank, step, micro_step)
-            if self.zero_ctx.zero_stage <= 1:
-                # Padded length: the staged GPU allreduce slices the buffer
-                # into WORLD_SIZE equal SIMD-aligned shards. The padding tail
-                # is zero-filled at allocation and never written by backward,
-                # so reducing it is a harmless no-op.
-                self.zero_ctx.allreduce(
-                    rebind[Pointer[Scalar[GPT2_DTYPE], MutAnyOrigin]](
-                        self.grads_memory.as_unsafe_any_origin()
-                    ),
-                    self.padded_num_parameters,
-                )
-            else:
-                self.zero_ctx.reducescatter_inplace(
-                    rebind[Pointer[Scalar[GPT2_DTYPE], MutAnyOrigin]](
-                        self.grads_memory.as_unsafe_any_origin()
-                    ),
-                    self.padded_num_parameters,
-                )
+            # Padded length: the staged GPU allreduce slices the buffer into
+            # WORLD_SIZE equal SIMD-aligned shards. The padding tail is
+            # zero-filled at allocation and never written by backward, so
+            # reducing it is a harmless no-op.
+            self.zero_ctx.allreduce(
+                rebind[Pointer[Scalar[GPT2_DTYPE], MutAnyOrigin]](
+                    self.grads_memory.as_unsafe_any_origin()
+                ),
+                self.padded_num_parameters,
+            )
             self.ctx.synchronize()
 
     def param_offset(self, index: Int) -> Int:
@@ -6162,7 +6150,7 @@ struct GPT2[
         gradient straight to its owner; ZeRO-3 (streaming and not) additionally
         keeps the owner copy as the authoritative parameters.
         """
-        # S7: under sharded Muon this trims m/master to A_r and builds the
+        # Under sharded Muon this trims m/master to A_r and builds the
         # owner buffers; a second call would read the trimmed buffers as if
         # they were still shard-sized (out of bounds), so refuse it.
         if self.optimizer_kind == 1:
@@ -6237,7 +6225,7 @@ struct GPT2[
                 self._build_muon_ownership()
 
     def _trim_flat_m_master(mut self, segs: List[AdamSeg]) raises:
-        """S7: sharded Muon only. Replace the shard-sized flat `m` and `master`
+        """Sharded Muon only. Replace the shard-sized flat `m` and `master`
         with buffers of A_r elements (the same layout as the compact `v`):
         AdamW segment k moves from `shard_rel` to `compact_off`. The Muon
         matrix positions of the old buffers were never read (momentum and
@@ -6546,9 +6534,9 @@ struct GPT2[
 
     @always_inline
     def _head_t(self) -> Int:
-        """Index of the parameter tensor the LM head reads: always `wte` in
-        slice S0 (the untied head tensor exists but is idle). `Parameters.
-        lm_head` is returned only once a later slice clears `head_tied`."""
+        """Index of the parameter tensor the LM head reads: `wte` while
+        `head_tied` (the untied head tensor, if any, is idle), and
+        `Parameters.lm_head` once the untied build clears `head_tied`."""
         comptime if UNTIED_HEAD:
             if not self.head_tied:
                 return Parameters.lm_head
@@ -6745,7 +6733,7 @@ struct GPT2[
 
     def _head_idle_from(self, flat_start: Int) -> Bool:
         """True when a flat range starting at `flat_start` lies in the untied
-        head and the head is not being trained (tied phase / slice S0). The
+        head and the head is not being trained (tied phase). The
         tied build has no head range, so this is constant False there."""
         comptime if UNTIED_HEAD:
             return self.head_tied and flat_start >= self.param_offset(
@@ -6806,7 +6794,6 @@ struct GPT2[
     ) raises:
         """Muon step: AdamW over the non-matrix ranges, then one muon_update
         over the Muon groups. Whole-buffer (unsharded) layouts only."""
-        var adam_config = self._adam_config(config)
         var ranges = self._adamw_ranges()
         for k in range(len(ranges) // 2):
             var start = ranges[2 * k]
@@ -6921,7 +6908,6 @@ struct GPT2[
             # The CPU Muon reference reads the packed gradients directly on
             # the host, so the (queued) pack copies must have landed first.
             self.ctx.synchronize()
-            var adam_config = self._adam_config(config)
             var segs = self._adamw_shard_segments()
             for i in range(len(segs)):
                 ref sg = segs[i]
@@ -6972,7 +6958,7 @@ struct GPT2[
                 )
             self.ctx.synchronize()
 
-            # S5 QK-clip block: after every local write, before the gathers.
+            # QK-clip: after every local write, before the gathers.
             if self.qk_clip_tau > 0.0:
                 self._qk_clip_sharded()
 
@@ -7086,14 +7072,11 @@ struct GPT2[
                     p_ptr = self.params_memory.unsafe_offset(
                         (0 if self.z3_streaming else offset)
                     )
-                    # Every sharded stage now reads its gradient shard from
-                    # grads_memory + offset: ZeRO-1 all-reduced (grads fully
-                    # replicated), ZeRO-2/3 in-place reduce-scattered (only slice
-                    # [offset, offset+opt) holds the reduced sum) — same address.
-                    # grads stay a full buffer even under ZeRO-3 streaming.
+                    # ZeRO-1 all-reduced the full grads buffer, so its shard
+                    # is the slice at grads_memory + offset.
                     g_ptr = self.grads_memory.unsafe_offset(offset)
-                    # Bucketing keeps no full grads buffer: the reduced shard is
-                    # the accumulator at grad_shard_memory[0 : opt].
+                    # ZeRO-2/3 (bucketing) keep no full grads buffer: the
+                    # reduced shard is the accumulator grad_shard_memory[0 : opt].
                     if self._use_bucketing():
                         g_ptr = self.grad_shard_memory
                     update_num_params = local_num_params
@@ -7104,7 +7087,6 @@ struct GPT2[
                 self._update_hybrid(t, config)
                 hybrid_done = True
             if update_num_params > 0 and not hybrid_done:
-                comptime simd_w = simd_width_of[GPT2_DTYPE]()
                 self._adamw_flat(
                     update_num_params,
                     as_mut_kernel[GPT2_DTYPE](p_ptr),
@@ -7188,10 +7170,10 @@ struct GPT2[
                     )
                     self.ctx.synchronize()
                 else:
-                    # ZeRO 2/3: grads were reduce-scattered into this rank's
-                    # reduced shard. Under bucketing that shard is the
-                    # accumulator grad_shard_memory[0 : opt]; otherwise (the
-                    # legacy in-place path) it sits at grads_memory + offset.
+                    # ZeRO 2/3: backward reduce-scattered every gradient
+                    # bucket into this rank's reduced shard, the accumulator
+                    # grad_shard_memory[0 : opt] (`_use_bucketing()` is True
+                    # for every stage >= 2 at WORLD_SIZE > 1).
                     var offset = (
                         self.zero_ctx.rank * self.optimizer_num_parameters
                     )
@@ -7254,11 +7236,11 @@ struct GPT2[
         Multi-rank consistency: after backward() the gradient state differs by
         stage. ZeRO-0/1 all-reduce, so grads_memory holds the identical global
         gradient sum on every rank and the local norm IS the global norm.
-        ZeRO-2/3 reduce-scatter IN PLACE, so only this rank's shard
-        [rank*opt, (rank+1)*opt) of grads_memory holds the reduced sum (the
-        other slices hold local, unreduced gradients — meaningless for
-        clipping). Instead we take the sum of squares over this rank's REDUCED
-        shard at grads_memory + rank*opt (the shards tile the full vector),
+        ZeRO-2/3 reduce-scatter each gradient bucket into the grad_shard
+        accumulator, so a rank only ever holds its own reduced shard
+        [rank*opt, (rank+1)*opt) of the global gradient (there is no full
+        grads buffer). There we take the sum of squares over this rank's
+        REDUCED shard in grad_shard_memory (the shards tile the full vector),
         then sum those partials across ranks via the host-side scalar
         all-reduce. This makes stage-2/3 clipping decisions identical to
         stage-0/1 (up to fp summation order).
@@ -7282,17 +7264,12 @@ struct GPT2[
         comptime if Self.WORLD_SIZE > 1:
             if self.zero_ctx.zero_stage >= 2:
                 # optimizer_num_parameters includes the zero-filled padding
-                # tail on the last rank(s); zeros contribute nothing. The
-                # in-place reduce-scatter left this rank's reduced shard at
-                # grads_memory + rank*opt.
+                # tail on the last rank(s); zeros contribute nothing. ZeRO-2/3
+                # always bucket (`_use_bucketing()` is this same condition), so
+                # the reduced shard is the accumulator, not a slice of a full
+                # grads buffer at rank*opt.
                 n = self.optimizer_num_parameters
-                grads_src = self.grads_memory.unsafe_offset(
-                    (self.zero_ctx.rank * self.optimizer_num_parameters)
-                )
-                # Bucketing keeps the reduced shard in the accumulator, not in a
-                # full grads buffer sliced at rank*opt.
-                if self._use_bucketing():
-                    grads_src = self.grad_shard_memory
+                grads_src = self.grad_shard_memory
                 sharded = True
         var sumsq = self._grad_sumsq(grads_src, n)
         if self.optimizer_kind == 1:
@@ -7371,9 +7348,6 @@ struct GPT2[
             )
             # Metal: aggregate kernel → enqueue_copy (device→host) sequenced
             # by in-order queue; no sync needed before creating the host buffer.
-            comptime if not HAS_METAL:
-                self.ctx.synchronize()
-
             comptime if not HAS_METAL:
                 self.ctx.synchronize()
             self.ctx.enqueue_copy(
@@ -7895,7 +7869,7 @@ struct GPT2[
                 host_master[i] = val.cast[MASTER_DTYPE]()
             var n_master_copy = n_master
             if self._sharded_muon():
-                # S7: master is compact (A_r elements, `compact_off` layout);
+                # Master is compact (A_r elements, `compact_off` layout);
                 # gather the AdamW segments from the shard-relative seed. The
                 # ascending in-place copy is safe (compact_off <= shard_rel).
                 var msegs = self._adamw_shard_segments()
@@ -8213,7 +8187,7 @@ struct GPT2[
         )
         s += "," + _mem_kv("grad_pool_elems", self.grad_pool_elems)
         # Untied-head builds only (the tied schema stays byte-identical). The
-        # `untied_head` object (S6) is emitted further down; its presence is
+        # `untied_head` object is emitted further down; its presence is
         # the untied-build flag.
         comptime if UNTIED_HEAD:
             s += "," + _mem_kv("untie_step", self.untie_step)
@@ -8949,7 +8923,6 @@ def _train[
     #####################################################################################
 
     var tokens_per_step = WORLD_SIZE * B * T * grad_accum_steps
-    var total_sum_iteration_time_s = 0.0
     var ema_tokens_per_second = 0.0
     # Sliding-window z-score detectors for the loss and gradient norm.
     var loss_detector = OutlierDetector()
@@ -9273,7 +9246,6 @@ def _train[
         # Smooth tok/s with a bias-corrected EMA, treating step 0 as warmup.
         var bias_corrected_ema = tokens_per_second
         if step > 0:
-            total_sum_iteration_time_s += time_elapsed_ms / 1000.0
             ema_tokens_per_second = (
                 0.95 * ema_tokens_per_second + 0.05 * tokens_per_second
             )

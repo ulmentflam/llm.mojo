@@ -7,7 +7,7 @@ Prints `portable dtype= fwd_ms= bwd_ms=` (median of ROUNDS rounds of ITERS launc
 """
 
 from std.time import global_perf_counter_ns
-from max.gpu.host import DeviceContext, DeviceBuffer
+from max.gpu.host import DeviceContext
 
 from llmm.attention import attention_fwd, attention_bwd, KVCache, KVCachePtr
 
