@@ -3,7 +3,7 @@ from std.sys import CompilationTarget
 from std.sys.info import size_of
 from std.ffi import external_call
 from std.math import ceildiv
-from comm import Signal, MAX_GPUS
+from comm import Signal
 from comm.allgather import allgather
 from std.collections import Array
 from max.gpu import block_dim, block_idx, thread_idx
@@ -48,10 +48,9 @@ struct CpuBarrier:
     converts into every other rank hanging forever, which is strictly worse
     than the original error: the failure that started it is a printed line
     nobody is reading, and what you observe is a wedged process with idle
-    devices and one spinning core. That is exactly how it presented -- a
-    multi-GPU test appeared to "take 45 minutes" when in fact one rank had
-    raised in its first seconds and its peers were spinning on `wait()` until
-    the harness timeout killed them.
+    devices and one spinning core: a multi-GPU test appears to "take 45
+    minutes" when in fact one rank raised in its first seconds and its peers
+    spin on `wait()` until the harness timeout kills them.
 
     Any rank that is about to stop participating MUST call `abort()` (see
     `CpuCoordinator.abort`). Every waiter then raises instead of spinning, so
@@ -214,15 +213,14 @@ def _pump_asyncrt_worker(pump_ctx: DeviceContext) raises:
     which thread ran it; if it was THIS thread, the run loop was entered and
     the local list drained first, otherwise retry, up to
     `_BARRIER_PUMP_MAX_TRIES`. In practice the no-op almost never runs here
-    (measured ~0.5% from inside 4 ranks, for this and for the earlier
-    `_run`-based pump alike), so a pump almost always makes all 8 round trips,
+    (measured ~0.5% from inside 4 ranks), so a pump almost always makes all 8 round trips,
     a few microseconds each. The check is cheap insurance, not the mechanism.
 
-    PUBLIC API ONLY, ON PURPOSE. The first version of this fix called the
-    private `std.runtime._asyncrt._run` (the stdlib marks Mojo async as
-    unstable, and the compiler warns on `async def`). `enqueue_cpu_function`
-    and `synchronize` are public MAX `DeviceContext` API, and the probe
-    showed the same scheduling behaviour. What neither version makes public
+    PUBLIC API ONLY, ON PURPOSE. The private `std.runtime._asyncrt._run`
+    would also pump the run loop, with the same measured scheduling
+    behaviour, but the stdlib marks Mojo async as unstable and the compiler
+    warns on `async def`. `enqueue_cpu_function` and `synchronize` are
+    public MAX `DeviceContext` API. What neither route makes public
     is the RUNTIME BEHAVIOUR it relies on: that a worker waiting in
     `synchronize` re-enters the run loop and drains its local list first. If
     an upgrade changes that, this compiles and silently stops working. The
@@ -479,19 +477,10 @@ struct ZeroContext[
       sharply below ~6 MiB (0.75 MiB: ~6.7 GB/s), i.e. small collectives are
       latency-bound, not bandwidth-bound.
 
-    An earlier revision of this docstring claimed "~75 GB/s aggregate on the
-    8-GPU fp32 GPT-2 gradient (~92 ms)". That figure is UNVERIFIED — it had no
-    harness behind it and no one has reproduced it. It is not contradicted
-    either: it implies ~9.4 GB/s per rank at N=8, and per-rank bandwidth is
-    expected to fall as N grows (more peers contending for the same staged
-    copies), so ~21 GB/s at N=2 is consistent with it without confirming it.
-
-    It also cannot be re-measured on this box. Physical GPU index 1 is dead
-    hardware (GSP faults at idle; RMA-grade), so **this machine has 7 usable
-    GPUs, not 8** — do not go looking for the N=8 configuration, it no longer
-    exists here. Settling the original claim needs a genuinely 8-GPU machine:
+    N=8 is unmeasured. Per-rank bandwidth is expected to fall as N grows
+    (more peers contending for the same staged copies). To measure it on an
+    8-GPU machine:
     `make benchmark-collectives BENCH_COLL_WORLD=8 BENCH_COLL_GPUS=<8 uuids>`.
-    For a world-size trend on this box, N=2 through N=7 is available.
 
     signal_buffer remains only because the (P2P-only, unusable here)
     comm-based ShardedParameter.gather path reads it; it is a 1-byte dummy.
@@ -594,8 +583,8 @@ struct ZeroContext[
         collectives.
 
         `reducescatter_buckets` and `allgather_ranges` both require every rank
-        to pass the same `(dest_starts, pool_offsets, lengths)`. Until now that
-        was documented but unchecked, and violating it does NOT hang: both
+        to pass the same `(dest_starts, pool_offsets, lengths)`. Violating
+        that does NOT hang: both
         barriers sit outside the per-range loop, so barrier counts still match.
         Instead each rank indexes its PEERS' buffers at offsets taken from its
         OWN list, silently reading the wrong rows — wrong gradients, no crash,
@@ -1434,8 +1423,8 @@ struct ZeroContext[
                 # just the intersection of each range with
                 # [rank*shard_size, (rank+1)*shard_size), the same rule
                 # reducescatter_buckets uses in its no-coordinator branch.
-                # (This used to treat the local shard as the whole vector and
-                # read out of bounds.)
+                # (Treating the local shard as the whole vector would read
+                # out of bounds.)
                 var my_lo = self.rank * shard_size
                 var my_hi = my_lo + shard_size
                 for i in range(count):

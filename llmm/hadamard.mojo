@@ -32,7 +32,6 @@ regenerated per call, NOT a device RNG. Hardcoded literal below (generated
 once from `random.Random(1234)`):
 
 ```python
-import random
 rng = random.Random(1234)
 signs = [1 if rng.random() < 0.5 else -1 for _ in range(16)]
 # -> [-1, 1, 1, -1, -1, -1, -1, 1, -1, 1, 1, -1, 1, -1, -1, 1]
@@ -44,8 +43,9 @@ diverge.
 ## GPU-only
 
 Per project policy (AArch64 codegen hazard when any "cpu" target is
-instantiated under low-precision-adjacent code — see memory note
-`bf16-build-needs-gpu-only-dispatch`), the kernel-launching entry points
+instantiated under low-precision-adjacent code: an LLMM_BF16 build crashes
+AArch64 codegen if a "cpu" target of such a kernel is instantiated), the
+kernel-launching entry points
 below are `comptime if is_gpu[target]()`-guarded and raise on any other
 target. Nothing here actually uses an fp8/fp4 SIMD dtype (bf16 in/out,
 fp32 compute), but the guard is kept because these kernels are meant to run
@@ -56,7 +56,7 @@ from std.collections import Array
 from std.math import ceildiv
 from max.gpu.host import DeviceContext
 from max.gpu.host.info import is_gpu
-from max.gpu import block_dim, block_idx, grid_dim, thread_idx
+from max.gpu import block_dim, block_idx, thread_idx
 
 from llmm.memory import ImmutKernelPtr, MutKernelPtr
 

@@ -1,12 +1,8 @@
 from extensibility import register
 from llmm.hal.launch import grid_elems
 from std.math import log
-from extensibility import InputTensor
 from max.gpu.host import DeviceContext
 from max.gpu.host.info import is_cpu, is_gpu
-from extensibility.managed_tensor_slice import (
-    _MutableInputTensor as MutableInputTensor,
-)
 from max.gpu import block_dim, block_idx, thread_idx
 from llmm.memory import ImmutKernelPtr, MutKernelPtr
 
@@ -34,8 +30,6 @@ def _crossentropy_ohe_fwd[
     losses_ptr: MutKernelPtr[DType.float32],
     probs_ptr: ImmutKernelPtr[dtype],
     targets_ptr: ImmutKernelPtr[DType.int32],
-    batch_size: Int64,  # Our B
-    seq_len: Int64,  # Our T
     vocab_size_padded: Int64,  # Our Vp
 ) -> None:
     var target_idx = Int(targets_ptr[unsafe_offset=idx])
@@ -78,8 +72,6 @@ def crossentropy_ohe_fwd_cpu[
                 losses_ptr,
                 probs_ptr,
                 targets_ptr,
-                batch_size,
-                seq_len,
                 vocab_size_padded,
             )
 
@@ -103,8 +95,6 @@ def crossentropy_ohe_fwd_gpu[
             losses_ptr,
             probs_ptr,
             targets_ptr,
-            batch_size,
-            seq_len,
             vocab_size_padded,
         )
 
@@ -211,8 +201,6 @@ def _crossentropy_ohe_bwd[
     d_probs_ptr: MutKernelPtr[dtype],
     probs_ptr: ImmutKernelPtr[dtype],
     targets_ptr: ImmutKernelPtr[DType.int32],
-    batch_size: Int64,  # Our B
-    seq_len: Int64,  # Our T
     vocab_size_padded: Int64,  # Our Vp — only used as row stride here
 ) -> None:
     var target_idx = Int(targets_ptr[unsafe_offset=idx])
@@ -249,8 +237,6 @@ def crossentropy_ohe_bwd_cpu[
                 d_probs_ptr,
                 probs_ptr,
                 targets_ptr,
-                batch_size,
-                seq_len,
                 vocab_size_padded,
             )
 
@@ -276,8 +262,6 @@ def crossentropy_ohe_bwd_gpu[
             d_probs_ptr,
             probs_ptr,
             targets_ptr,
-            batch_size,
-            seq_len,
             vocab_size_padded,
         )
 

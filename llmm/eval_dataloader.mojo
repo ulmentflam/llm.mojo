@@ -121,6 +121,17 @@ struct EvalDataLoader:
         self.targets = heap_alloc[Scalar[DType.int32]](batch_size * seq_len)
         self.mask = heap_alloc[Scalar[DType.uint8]](batch_size * seq_len)
         self.label = heap_alloc[Scalar[DType.int32]](self.can_fit_examples)
+        # heap_alloc returns uninitialised memory and _next_example writes
+        # only context + completion positions, so the padding of every row
+        # and the unfilled rows of a partial last batch would otherwise reach
+        # the forward pass as garbage token ids. Token 0 is a valid id; the
+        # mask keeps those positions out of the loss. (llm.c callocs inputs
+        # and targets for the same reason.)
+        for i in range(batch_size * seq_len):
+            self.inputs[unsafe_offset=i] = 0
+            self.targets[unsafe_offset=i] = 0
+        for i in range(self.can_fit_examples):
+            self.label[unsafe_offset=i] = 0
         self.has_allocated = True
 
         self.reset()
@@ -302,7 +313,6 @@ def eval_stat_correct(
 
     Mirrors llm.c's evalloader_stat_losses.
     """
-    var B = loader.batch_size
     var T = loader.seq_len
     var correct = 0
     for i in range(loader.can_fit_examples):

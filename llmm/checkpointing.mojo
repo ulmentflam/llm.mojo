@@ -196,7 +196,7 @@ struct TrainingState(Copyable, Movable):
     var current_sample_idx: Int  # Dataloader intra-shard sample position.
     var optimizer_kind: Int  # 0 = AdamW, 1 = Muon (header slot 40).
     # Sharded Muon (ZeRO>=1, W>1) only; all 0 otherwise, so AdamW and
-    # ZeRO-0/W=1 Muon files stay byte-identical to before S4.
+    # ZeRO-0/W=1 Muon files carry zeros in these slots.
     var zero_stage: Int  # header slot 41 (informational).
     # Slot 42: 0 = no owner payload, 1 = matrix-granular round-robin
     # owner(k, l) = (k*L + l) mod W. A nonzero value means a `muon_m`

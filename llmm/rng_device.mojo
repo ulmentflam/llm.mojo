@@ -33,9 +33,8 @@
 #   2. **Cost.** One draw is 4 rounds of (square + add + swap) on a single
 #      64-bit register, versus Philox's 10 rounds x 4 lanes. This matters
 #      because the AdamW SR seam draws once per parameter element per
-#      optimizer step — a bandwidth-bound kernel (see the
-#      llmmojo-slow-at-long-seqlen parity work; alignment/extra-op cost shows
-#      up directly in step time there).
+#      optimizer step — a bandwidth-bound kernel, where alignment and
+#      extra-op cost show up directly in step time.
 #   3. **Sufficient statistical quality for SR.** Stochastic rounding only
 #      needs an approximately-uniform, decorrelated-across-counter bit
 #      stream — it is diffusing quantization error over many steps, not
@@ -77,8 +76,8 @@
 # math — no `is_gpu[target]()`/`is_cpu[target]()` branching, unlike the
 # fp8/bf16 *kernel* dispatch elsewhere in this tree. There is nothing
 # dtype-exotic here (no fp8, no "cpu" instantiation of a GPU-only kernel
-# body), so the AArch64-codegen-crash landmine
-# (`bf16-build-needs-gpu-only-dispatch`) does not apply: the exact same
+# body), so the AArch64 codegen crash that makes bf16 builds keep their CPU
+# dispatch comptime-guarded does not apply: the exact same
 # function bodies compile and run correctly as ordinary host code *and*
 # inline correctly into a `compile_function`/`enqueue_function` GPU kernel.
 # That is also why there is a single implementation rather than a duplicated
@@ -90,8 +89,30 @@
 # ===----------------------------------------------------------------------=== #
 
 from std.memory import bitcast
+from std.sys import get_defined_int, is_defined
 
 from llmm.rand import FLOAT32_UNIFORM_MASK, FLOAT32_UNIFORM_STEP, U32_BITS
+
+
+# ===----------------------------------------------------------------------=== #
+# Build-wide stochastic-rounding switches, shared by every SR call site in the
+# stream registry above.
+# ===----------------------------------------------------------------------=== #
+
+# One seed for every SR call site; the sites stay decorrelated through their
+# stream ids, not through separate seeds. Fixed by default (not
+# wall-clock-derived) so SR runs are reproducible out of the box; override
+# with `-D LLMM_SR_SEED=<int>` for a different (still deterministic) random
+# stream. This is a 64-bit RNG seed, not a training hyperparameter — it has
+# no relationship to `INIT_RNG_SEED` (train_gpt2.mojo's from-scratch
+# weight-init seed).
+comptime SR_SEED = UInt64(get_defined_int["LLMM_SR_SEED", 1746221221]())
+
+# Opt-in stochastic rounding for the master->low-precision param store
+# (adamw and muon), enabled with `-D LLMM_SR_MASTER=1`. Default OFF: the
+# store uses the plain `param.cast[dtype]()` RNE path. Only valid for a bf16
+# param store; fp8/fp4 encoders are not wired through it.
+comptime SR_MASTER_ENABLED = is_defined["LLMM_SR_MASTER"]()
 
 
 # ===----------------------------------------------------------------------=== #

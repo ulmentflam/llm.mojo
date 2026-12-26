@@ -23,7 +23,6 @@
 # scripts/test_log.py mirrors this for `make test-mojo`, and
 # scripts/train_log.py parses every format back.
 
-from std.math import isinf, isnan
 from std.os import getenv
 from std.time import perf_counter_ns
 

@@ -30,10 +30,10 @@ release/acquire atomics are rejected there (found by C6, confirmed here).
 
 | File | Provides |
 | --- | --- |
-| `target.mojo` | `Device` (`Nvidia` / `Apple` / `Cpu`) chosen by the compilation target, with `WARP`, `MAX_SMEM_BYTES`, `HAS_ASYNC_COPY`, `HAS_MBARRIER`, `HAS_RELEASE_ACQUIRE`. |
+| `target.mojo` | `Device` (`Nvidia` / `Apple` / `Cpu`) chosen by the compilation target, with `WARP` and `HAS_ASYNC_COPY`. |
 | `tile_io.mojo` | `TileIO.load/commit/wait_all/store` (wraps `layout.tile_io`), `TransposeTile` (32x33 padded SMEM tile), `cpu_copy_tile`. |
 | `mma.mojo` | `Mma[in, out, NUM_M, NUM_N, transpose_b]`: `zero`, `mma`, `mma_bounded`, `store`, `store_bounded`, `store_apply[f]`, `acc_apply[f]` (NVIDIA/CPU). Warp tile `16*NUM_M x 16*NUM_N`. |
-| `pipeline.mojo` | `MbarPipeline` (NVIDIA), `CounterPipeline` + `SmemCounterBackend` (portable, release/acquire), `make_mbar_pipeline`, `make_counter_pipeline`, `USE_MBAR`, `DEFAULT_STAGES`. |
+| `pipeline.mojo` | `MbarPipeline` (NVIDIA), `CounterPipeline` + `SmemCounterBackend` (portable, release/acquire), `make_mbar_pipeline`, `make_counter_pipeline`. |
 | `reduce.mojo` | `Reducer` trait with `BlockReducer`, `WarpReducer`, `LaneGroupReducer`, `CpuReducer`; `OnlineSoftmax`; `PartialsReduce` (deterministic two-launch); `atomic_add_per_block`; `fast_exp`. |
 | `launch.mojo` | `DeviceInfo`, `grid_rows`, `grid_elems`, `is_aligned`. |
 | `trace.mojo` | `KernelTrace` (`NullTrace` zero-sized unless `-D LLMM_TRACE_GPU=1`), `trace_event`, `device_time_ns`. |
@@ -45,10 +45,10 @@ release/acquire atomics are rejected there (found by C6, confirmed here).
   backend is picked by `comptime if` on the target inside concrete structs.
 - **Types cannot be aliased on a target condition.** `comptime X = A if
   is_nvidia_gpu() else B` stays unfolded in a generic body, and calling a method
-  on it fails ("value has no attribute"). It only works for values (`Device.NAME`).
+  on it fails ("value has no attribute"). It only works for values (`Device.WARP`).
   So `Mma` is one struct whose bodies branch, with an opaque `MmaAcc` holding both
   the GPU register array (SIMD[out, 8] per 16x16 tile) and the CPU tile;
-  and `Pipeline` is two aliases plus the idiom `comptime if USE_MBAR:`.
+  and `Pipeline` is two aliases plus the idiom `comptime if is_nvidia_gpu():`.
 - **Host code cannot ask `is_nvidia_gpu()`.** It is False on the host. A first
   version of `gemm_threads` used it and launched a 1-thread block; every GPU
   gemm test failed. Host geometry uses `llmm.vendor` or fixed formulas.

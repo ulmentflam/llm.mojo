@@ -2,7 +2,7 @@ from extensibility import register
 
 from extensibility import InputTensor
 from std.sys import simd_width_of, align_of
-from std.math import ceildiv, max
+from std.math import ceildiv
 from max.gpu.host.info import is_cpu, is_gpu
 from extensibility.managed_tensor_slice import (
     _MutableInputTensor as MutableInputTensor,
@@ -105,13 +105,7 @@ def _global_norm_squared_for_range_gpu[
     BLOCK_SIZE: Int,
     width: Int,
     aligned: Bool = True,
-](
-    data_ptr: ImmutKernelPtr[dtype],
-    count: Int,
-    tid: Int,
-) -> Scalar[
-    DType.float32
-]:
+](data_ptr: ImmutKernelPtr[dtype], count: Int,) -> Scalar[DType.float32]:
     # `aligned` (comptime): idx = global_tid*width is always a multiple of
     # width, but data_ptr arrives pre-offset by block_idx.y*stride from the
     # launcher — only when stride % width == 0 (checked on the host) is the
@@ -171,7 +165,7 @@ def global_norm_squared_gpu[
     var tid = Int(thread_idx.x)
     var block_sum = _global_norm_squared_for_range_gpu[
         dtype, BLOCK_SIZE, width, aligned=aligned
-    ](data_ptr.unsafe_offset(Int(block_idx.y) * stride), count, tid)
+    ](data_ptr.unsafe_offset(Int(block_idx.y) * stride), count)
     if tid == 0:
         var out_index = Int(block_idx.y * grid_dim.x + block_idx.x)
         out_ptr[unsafe_offset=out_index] += block_sum

@@ -79,7 +79,7 @@ comptime USE_TF32 = not _DISABLE_TF32
 # ("DeviceContext with target nvptx64-nvidia-cuda cannot be created with api
 # 'cpu'"). Anything that STORES a context (struct field, List, Optional,
 # return type) is parametric on `CT: CompilationTarget` and instantiated with
-# one of these; a plain `ctx: DeviceContext` argument stays generic as before.
+# one of these; a plain `ctx: DeviceContext` argument stays generic.
 comptime CPU_CTX_TARGET = CompilationTarget()
 comptime GPU_CTX_TARGET = DeviceContext[].target
 
@@ -127,7 +127,8 @@ def as_input_tensor[
     var shape = _dense_shape[dtype, rank](t)
     return _LegacyIn[dtype, rank](
         t.to_tile_tensor[dtype]()
-        .ptr.unsafe_mut_cast[True]()
+        .unsafe_ptr()
+        .unsafe_mut_cast[True]()
         .unsafe_origin_cast[MutAnyOrigin](),
         shape,
     )
@@ -139,7 +140,8 @@ def as_mutable_tensor[
     var shape = _dense_shape[dtype, rank](t)
     return _LegacyMutIn[dtype, rank](
         t.to_tile_tensor[dtype]()
-        .ptr.unsafe_mut_cast[True]()
+        .unsafe_ptr()
+        .unsafe_mut_cast[True]()
         .unsafe_origin_cast[MutAnyOrigin](),
         shape,
     )

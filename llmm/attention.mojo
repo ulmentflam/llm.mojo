@@ -10,9 +10,7 @@ from std.sys import simd_width_of, align_of, is_defined, size_of
 from std.atomic import Atomic
 from std.memory import bitcast, stack_allocation
 from std.time import global_perf_counter_ns
-from std.utils.index import Index
 from linalg.matmul import matmul
-from linalg.matmul.vendor import blas
 from _cublas.cublas import (
     ComputeType,
     Algorithm,
@@ -24,20 +22,15 @@ from llmm.cublas_ext import (
 )
 from _cublas.dtype import DataType
 from linalg.matmul.vendor.blas import _get_global_handle
-from layout.tensor_core import TensorCore
 from max.gpu.primitives import warp
 from max.gpu.primitives import block
-from extensibility import InputTensor
 from max.gpu.host import DeviceContext, DeviceBuffer
 from max.gpu.memory import AddressSpace
 from max.gpu.host import DeviceAttribute
 from max.gpu.host.info import is_cpu, is_gpu
-from extensibility.managed_tensor_slice import (
-    _MutableInputTensor as MutableInputTensor,
-)
 from std.runtime import parallelism_level
 from std.algorithm import vectorize
-from std.math import fma, sqrt, ceildiv, exp, log, ldexp, floor, exp2, log2
+from std.math import fma, sqrt, ceildiv, exp, log, exp2, log2
 from max.gpu import (
     block_dim,
     block_idx,
@@ -55,7 +48,7 @@ from llmm.head_layout import null_immut_ptr
 from llmm.hal.gemm import gemm_batched, _slow_load
 from llmm.hal.mma import Mma
 from llmm.hal.tile_io import TileIO
-from llmm.matmul import _matmul_cublaslt, _assert_ctx_matches_target
+from llmm.matmul import _assert_ctx_matches_target
 from llmm.profiler import traced_parallelize
 from llmm.memory import ImmutKernelPtr, MutKernelPtr, heap_alloc
 from llmm.vendor import HAS_CUBLAS, HAS_METAL, USE_TF32
@@ -367,8 +360,8 @@ struct OnlineSoftmaxState[
 
     @always_inline
     def __init__(out self):
-        self.softmax_max_deferred = Scalar[DType.float32].MIN_FINITE
-        self.softmax_max_true = Scalar[DType.float32].MIN_FINITE
+        self.softmax_max_deferred = Scalar[DType.float32].min_finite
+        self.softmax_max_true = Scalar[DType.float32].min_finite
         self.softmax_denominator_true = Scalar[DType.float32](0.0)
         self.output_rescale_factor = Scalar[DType.float32](1.0)
 
@@ -699,7 +692,7 @@ def _attention_forward_query_row[
 
 
 # Shared (threadgroup) pointers must stay SHARED-typed: casting them to
-# AddressSpace.GENERIC is silently mis-compiled by Metal AIR (loads return 0,
+# AddressSpace.generic is silently mis-compiled by Metal AIR (loads return 0,
 # stores go to device memory), so GPU kernels index shared TileTensors via
 # SHARED-typed pointers only.
 # See docs/ai/metal_port_gotchas_and_optimizations.md G3.
@@ -723,8 +716,8 @@ def _attention_copy_rows_dram_to_shared[
     # Metal fix: rebind to MutAnyOrigin+SHARED so writes go to threadgroup memory.
     # address_space_cast[GENERIC] corrupts threadgroup pointers on Metal AIR.
     var shared_ptr = rebind[
-        Pointer[Scalar[dtype], MutAnyOrigin, address_space=AddressSpace.SHARED]
-    ](shared_tensor.ptr)
+        Pointer[Scalar[dtype], MutAnyOrigin, address_space=AddressSpace.shared]
+    ](shared_tensor.unsafe_ptr())
     var thread_id = Int(thread_idx.x)
     var element_count = row_count * head_dim
     var element_index = thread_id
@@ -776,16 +769,18 @@ def _attention_load_online_softmax_state_from_shared[
     local_query_row: Int,
     mut state: OnlineSoftmaxState[use_soft_exp, use_conditional_rescale],
 ) -> None:
-    state.softmax_max_deferred = softmax_max_deferred_shared.ptr[
+    state.softmax_max_deferred = softmax_max_deferred_shared.unsafe_ptr()[
         unsafe_offset=local_query_row
     ].cast[DType.float32]()
-    state.softmax_max_true = softmax_max_true_shared.ptr[
+    state.softmax_max_true = softmax_max_true_shared.unsafe_ptr()[
         unsafe_offset=local_query_row
     ].cast[DType.float32]()
-    state.softmax_denominator_true = softmax_denominator_true_shared.ptr[
-        unsafe_offset=local_query_row
-    ].cast[DType.float32]()
-    state.output_rescale_factor = output_rescale_factor_shared.ptr[
+    state.softmax_denominator_true = (
+        softmax_denominator_true_shared.unsafe_ptr()[
+            unsafe_offset=local_query_row
+        ].cast[DType.float32]()
+    )
+    state.output_rescale_factor = output_rescale_factor_shared.unsafe_ptr()[
         unsafe_offset=local_query_row
     ].cast[DType.float32]()
 
@@ -804,12 +799,18 @@ def _attention_store_online_softmax_state_to_shared[
 ) -> None:
     # Rebind to MutAnyOrigin+SHARED so writes go to threadgroup memory on Metal.
     comptime _F32SharedPtr = Pointer[
-        Scalar[DType.float32], MutAnyOrigin, address_space=AddressSpace.SHARED
+        Scalar[DType.float32], MutAnyOrigin, address_space=AddressSpace.shared
     ]
-    var p_max_def = rebind[_F32SharedPtr](softmax_max_deferred_shared.ptr)
-    var p_max_true = rebind[_F32SharedPtr](softmax_max_true_shared.ptr)
-    var p_denom = rebind[_F32SharedPtr](softmax_denominator_true_shared.ptr)
-    var p_rescale = rebind[_F32SharedPtr](output_rescale_factor_shared.ptr)
+    var p_max_def = rebind[_F32SharedPtr](
+        softmax_max_deferred_shared.unsafe_ptr()
+    )
+    var p_max_true = rebind[_F32SharedPtr](softmax_max_true_shared.unsafe_ptr())
+    var p_denom = rebind[_F32SharedPtr](
+        softmax_denominator_true_shared.unsafe_ptr()
+    )
+    var p_rescale = rebind[_F32SharedPtr](
+        output_rescale_factor_shared.unsafe_ptr()
+    )
     p_max_def[unsafe_offset=local_query_row] = state.softmax_max_deferred
     p_max_true[unsafe_offset=local_query_row] = state.softmax_max_true
     p_denom[unsafe_offset=local_query_row] = state.softmax_denominator_true
@@ -833,12 +834,18 @@ def _attention_init_online_softmax_state_shared[
 ) -> None:
     # Rebind to MutAnyOrigin+SHARED so writes go to threadgroup memory on Metal.
     comptime _F32SharedPtr = Pointer[
-        Scalar[DType.float32], MutAnyOrigin, address_space=AddressSpace.SHARED
+        Scalar[DType.float32], MutAnyOrigin, address_space=AddressSpace.shared
     ]
-    var p_max_def = rebind[_F32SharedPtr](softmax_max_deferred_shared.ptr)
-    var p_max_true = rebind[_F32SharedPtr](softmax_max_true_shared.ptr)
-    var p_denom = rebind[_F32SharedPtr](softmax_denominator_true_shared.ptr)
-    var p_rescale = rebind[_F32SharedPtr](output_rescale_factor_shared.ptr)
+    var p_max_def = rebind[_F32SharedPtr](
+        softmax_max_deferred_shared.unsafe_ptr()
+    )
+    var p_max_true = rebind[_F32SharedPtr](softmax_max_true_shared.unsafe_ptr())
+    var p_denom = rebind[_F32SharedPtr](
+        softmax_denominator_true_shared.unsafe_ptr()
+    )
+    var p_rescale = rebind[_F32SharedPtr](
+        output_rescale_factor_shared.unsafe_ptr()
+    )
     var thread_id = Int(thread_idx.x)
     var row_index = thread_id
     var initial_state = OnlineSoftmaxState[
@@ -1017,9 +1024,9 @@ def _attention_gpu_process_key_value_tile_warp[
                 and (key_index <= query_index)
             )
 
-            # Metal fix: access shared Q/K/V rows directly via .ptr to preserve
-            # AddressSpace.SHARED — the old _attention_shared_memory_row_pointer
-            # path casts to GENERIC which silently returns zeros on Metal AIR.
+            # Metal: access shared Q/K/V rows directly via .unsafe_ptr() to
+            # preserve AddressSpace.shared — casting the row pointer to
+            # generic silently returns zeros on Metal AIR.
             var q_base = local_query_row * MAX_HEAD_DIM
             var k_base = key_column * MAX_HEAD_DIM
             var local_sum = Scalar[DType.float32](0.0)
@@ -1028,12 +1035,12 @@ def _attention_gpu_process_key_value_tile_warp[
                     var idx = d_start + d
                     if idx < head_dim:
                         local_sum += (
-                            query_shared.ptr[unsafe_offset=q_base + idx].cast[
-                                DType.float32
-                            ]()
-                            * key_shared.ptr[unsafe_offset=k_base + idx].cast[
-                                DType.float32
-                            ]()
+                            query_shared.unsafe_ptr()[
+                                unsafe_offset=q_base + idx
+                            ].cast[DType.float32]()
+                            * key_shared.unsafe_ptr()[
+                                unsafe_offset=k_base + idx
+                            ].cast[DType.float32]()
                         )
 
             var S_ij = warp.sum(local_sum) * attention_scale
@@ -1066,7 +1073,7 @@ def _attention_gpu_process_key_value_tile_warp[
                         for d in range(ELEMENTS_PER_THREAD):
                             var idx = d_start + d
                             if idx < head_dim:
-                                var v_val = value_shared.ptr[
+                                var v_val = value_shared.unsafe_ptr()[
                                     unsafe_offset=v_base + idx
                                 ]
                                 var out_val = output_row[unsafe_offset=idx]
@@ -1084,7 +1091,7 @@ def _attention_gpu_process_key_value_tile_warp[
                         for d in range(ELEMENTS_PER_THREAD):
                             var idx = d_start + d
                             if idx < head_dim:
-                                var v_val = value_shared.ptr[
+                                var v_val = value_shared.unsafe_ptr()[
                                     unsafe_offset=v_base + idx
                                 ]
                                 var out_val = output_row[unsafe_offset=idx]
@@ -1104,7 +1111,7 @@ def _attention_gpu_process_key_value_tile_warp[
                     for d in range(ELEMENTS_PER_THREAD):
                         var idx = d_start + d
                         if idx < head_dim:
-                            var v_val = value_shared.ptr[
+                            var v_val = value_shared.unsafe_ptr()[
                                 unsafe_offset=v_base + idx
                             ]
                             var out_val = output_row[unsafe_offset=idx]
@@ -1235,32 +1242,33 @@ def _attention_gpu_forward_query_tile_block[
     var value_head = value_ptr.unsafe_offset(head_offset)
 
     var query_shared = tile_stack_allocation[
-        dtype, address_space=AddressSpace.SHARED
+        dtype, address_space=AddressSpace.shared
     ](row_major[Br, MAX_HEAD_DIM]())
     var key_shared = tile_stack_allocation[
-        dtype, address_space=AddressSpace.SHARED
+        dtype, address_space=AddressSpace.shared
     ](row_major[Bc, MAX_HEAD_DIM]())
     var value_shared = tile_stack_allocation[
-        dtype, address_space=AddressSpace.SHARED
+        dtype, address_space=AddressSpace.shared
     ](row_major[Bc, MAX_HEAD_DIM]())
     var softmax_max_deferred_shared = tile_stack_allocation[
-        DType.float32, address_space=AddressSpace.SHARED
+        DType.float32, address_space=AddressSpace.shared
     ](row_major[Br]())
     var softmax_max_true_shared = tile_stack_allocation[
-        DType.float32, address_space=AddressSpace.SHARED
+        DType.float32, address_space=AddressSpace.shared
     ](row_major[Br]())
     var softmax_denominator_true_shared = tile_stack_allocation[
-        DType.float32, address_space=AddressSpace.SHARED
+        DType.float32, address_space=AddressSpace.shared
     ](row_major[Br]())
     var output_rescale_factor_shared = tile_stack_allocation[
-        DType.float32, address_space=AddressSpace.SHARED
+        DType.float32, address_space=AddressSpace.shared
     ](row_major[Br]())
     var reduction_shared = tile_stack_allocation[
-        DType.float32, address_space=AddressSpace.SHARED
+        DType.float32, address_space=AddressSpace.shared
     ](row_major[BLOCK_SIZE]())
-    # Metal fix: pass the TileTensors directly to helper functions instead of
-    # casting to GENERIC pointers. The old pattern corrupted threadgroup pointers
-    # on Metal AIR; using .ptr[i] on the TileTensor preserves AddressSpace.SHARED.
+    # Metal: pass the TileTensors directly to helper functions instead of
+    # casting to generic pointers, which corrupts threadgroup pointers on
+    # Metal AIR; .unsafe_ptr()[i] on the TileTensor preserves
+    # AddressSpace.shared.
 
     # Load this CTA's query tile once; it is reused across every KV tile.
     _attention_copy_rows_dram_to_shared[dtype, BLOCK_SIZE](
@@ -1454,7 +1462,7 @@ def _attention_softmax_causal_gpu[
         var valid = query_index + 1
         var base = row * seq_len
 
-        var m_thread = Scalar[DType.float32].MIN_FINITE
+        var m_thread = Scalar[DType.float32].min_finite
         var s_thread = Scalar[DType.float32](0.0)
         for tile_base in range(0, valid, BLOCK_SPAN):
             var lane_base = tile_base + tid * width
@@ -1975,8 +1983,8 @@ def _attention_flash_bwd_dq_hal[
                         DType.float32
                     ]()
                 )
-        stat[t] = lse2
-        stat[BR + t] = dsum
+        stat[unsafe_offset=t] = lse2
+        stat[unsafe_offset=BR + t] = dsum
         t += NT
     barrier()
 
@@ -1988,10 +1996,10 @@ def _attention_flash_bwd_dq_hal[
     var colb = lane_rc[1]
     var wrow = warp * 16 + row0
     var qrow0 = q0 + wrow
-    var lse_0 = stat[wrow]
-    var lse_1 = stat[wrow + 8]
-    var d_0 = stat[BR + wrow]
-    var d_1 = stat[BR + wrow + 8]
+    var lse_0 = stat[unsafe_offset=wrow]
+    var lse_1 = stat[unsafe_offset=wrow + 8]
+    var d_0 = stat[unsafe_offset=BR + wrow]
+    var d_1 = stat[unsafe_offset=BR + wrow + 8]
     var sc = attention_scale * _LOG2E
     var q_w = q_s.tile[16, HD](warp, 0)
     var do_w = do_s.tile[16, HD](warp, 0)
@@ -2161,8 +2169,8 @@ def _attention_flash_bwd_dkv_hal[
                             unsafe_offset=head_off + (q0 + t) * HD + d
                         ].cast[DType.float32]()
                     )
-            stat[t] = lse2
-            stat[BQ + t] = dsum
+            stat[unsafe_offset=t] = lse2
+            stat[unsafe_offset=BQ + t] = dsum
             t += NT
         barrier()
 
@@ -2178,8 +2186,8 @@ def _attention_flash_bwd_dkv_hal[
                 var kj = kvrow0 + 8 * slot
                 var p = Scalar[DType.float32](0)
                 if kj <= qi and qi < T and kj < T:
-                    p = exp2(st.g[idx][e] * sc - stat[cl])
-                var ds = p * (dpt.g[idx][e] - stat[BQ + cl])
+                    p = exp2(st.g[idx][e] * sc - stat[unsafe_offset=cl])
+                var ds = p * (dpt.g[idx][e] - stat[unsafe_offset=BQ + cl])
                 pt_w[row0 + 8 * slot, cl] = rebind[pt_w.ElementType](
                     SIMD[dtype, 1](p.cast[dtype]())
                 )
@@ -2707,7 +2715,7 @@ def attention_fwd[
         var device_ctx = ctx
         var query_tiles = ceildiv(Int(seq_len), Br)
         var num_tiles = Int(batch_size * num_heads * Int64(query_tiles))
-        var num_sm = device_ctx.get_attribute(
+        var num_sm = device_ctx.device().get_attribute(
             DeviceAttribute.MULTIPROCESSOR_COUNT
         )
         var num_blocks = max(min(num_tiles, SM_OVERPROVISION * num_sm), 1)
@@ -3046,10 +3054,10 @@ def _attention_copy_tile[
     C: Int,
     is_dram_to_shared: Bool,
 ](dest: TileTensor, src: TileTensor, row_count: Int, head_dim: Int,) -> None:
-    # Contract: DRAM-side tensors are accessed ONLY via .ptr with the real
+    # Contract: DRAM-side tensors are accessed ONLY via .unsafe_ptr() with the real
     # head_dim row stride; their declared MAX_HEAD_DIM shape/length is an upper
     # bound and must not be indexed through the layout.
-    # Metal fix: rebind dest.ptr to the correct MutAnyOrigin+address_space so
+    # Metal fix: rebind dest.unsafe_ptr() to the correct MutAnyOrigin+address_space so
     # writes go to the right memory space. address_space_cast[GENERIC] corrupted
     # threadgroup writes on Metal AIR. src is read-only; no rebind needed.
     var thread_id = Int(thread_idx.x)
@@ -3063,19 +3071,27 @@ def _attention_copy_tile[
                 Pointer[
                     Scalar[dtype],
                     MutAnyOrigin,
-                    address_space=AddressSpace.SHARED,
+                    address_space=AddressSpace.shared,
                 ]
-            ](dest.ptr)
-            dest_ptr[unsafe_offset=local_row * MAX_HEAD_DIM + column] = src.ptr[
+            ](dest.unsafe_ptr())
+            dest_ptr[
+                unsafe_offset=local_row * MAX_HEAD_DIM + column
+            ] = src.unsafe_ptr()[
                 unsafe_offset=local_row * head_dim + column
-            ].cast[dtype]()
+            ].cast[
+                dtype
+            ]()
         else:
             var dest_ptr = rebind[Pointer[Scalar[dtype], MutAnyOrigin]](
-                dest.ptr
+                dest.unsafe_ptr()
             )
-            dest_ptr[unsafe_offset=local_row * head_dim + column] = src.ptr[
+            dest_ptr[
+                unsafe_offset=local_row * head_dim + column
+            ] = src.unsafe_ptr()[
                 unsafe_offset=local_row * MAX_HEAD_DIM + column
-            ].cast[dtype]()
+            ].cast[
+                dtype
+            ]()
         element_index += BLOCK_SIZE
 
 
@@ -3113,31 +3129,31 @@ def _attention_gpu_bwd_dq_tile_block[
     # Shared tiles via .stack_allocation() (Mojo's __shared__). Rows padded to
     # MAX_HEAD_DIM so one binary serves any head_dim <= 128.
     var q_shared = tile_stack_allocation[
-        dtype, address_space=AddressSpace.SHARED
+        dtype, address_space=AddressSpace.shared
     ](row_major[Br, MAX_HEAD_DIM]())
     var do_shared = tile_stack_allocation[
-        dtype, address_space=AddressSpace.SHARED
+        dtype, address_space=AddressSpace.shared
     ](row_major[Br, MAX_HEAD_DIM]())
     var o_shared = tile_stack_allocation[
-        dtype, address_space=AddressSpace.SHARED
+        dtype, address_space=AddressSpace.shared
     ](row_major[Br, MAX_HEAD_DIM]())
     var dq_shared = tile_stack_allocation[
-        dtype, address_space=AddressSpace.SHARED
+        dtype, address_space=AddressSpace.shared
     ](row_major[Br, MAX_HEAD_DIM]())
     var key_shared = tile_stack_allocation[
-        dtype, address_space=AddressSpace.SHARED
+        dtype, address_space=AddressSpace.shared
     ](row_major[Bc, MAX_HEAD_DIM]())
     var val_shared = tile_stack_allocation[
-        dtype, address_space=AddressSpace.SHARED
+        dtype, address_space=AddressSpace.shared
     ](row_major[Bc, MAX_HEAD_DIM]())
 
     var lse_shared = tile_stack_allocation[
-        DType.float32, address_space=AddressSpace.SHARED
+        DType.float32, address_space=AddressSpace.shared
     ](row_major[Br]())
     var D_shared = tile_stack_allocation[
-        DType.float32, address_space=AddressSpace.SHARED
+        DType.float32, address_space=AddressSpace.shared
     ](row_major[Br]())
-    # Metal fix: use lse_shared.ptr / D_shared.ptr directly (no GENERIC cast).
+    # Metal fix: use lse_shared.unsafe_ptr() / D_shared.unsafe_ptr() directly (no GENERIC cast).
 
     # Load Q, dO, O tiles into SRAM once and reuse across every KV inner tile.
     _attention_copy_tile[dtype, BLOCK_SIZE, Br, MAX_HEAD_DIM, True](
@@ -3152,7 +3168,7 @@ def _attention_gpu_bwd_dq_tile_block[
 
     var thread_id = Int(thread_idx.x)
     if thread_id < query_tile_rows:
-        lse_shared.ptr[unsafe_offset=thread_id] = lse_head[
+        lse_shared.unsafe_ptr()[unsafe_offset=thread_id] = lse_head[
             unsafe_offset=query_tile_start + thread_id
         ]
         for d in range(head_dim):
@@ -3160,19 +3176,19 @@ def _attention_gpu_bwd_dq_tile_block[
     barrier()
 
     # Compute row dot products D_i = dO_i · O_i (inline — Metal fix: use
-    # shared .ptr directly to preserve AddressSpace.SHARED on Metal AIR).
+    # shared .unsafe_ptr() directly to preserve AddressSpace.shared on Metal AIR).
     if thread_id < query_tile_rows:
         var d_val: Scalar[DType.float32] = 0.0
         for d in range(head_dim):
             d_val += (
-                do_shared.ptr[unsafe_offset=thread_id * MAX_HEAD_DIM + d].cast[
-                    DType.float32
-                ]()
-                * o_shared.ptr[unsafe_offset=thread_id * MAX_HEAD_DIM + d].cast[
-                    DType.float32
-                ]()
+                do_shared.unsafe_ptr()[
+                    unsafe_offset=thread_id * MAX_HEAD_DIM + d
+                ].cast[DType.float32]()
+                * o_shared.unsafe_ptr()[
+                    unsafe_offset=thread_id * MAX_HEAD_DIM + d
+                ].cast[DType.float32]()
             )
-        D_shared.ptr[unsafe_offset=thread_id] = d_val
+        D_shared.unsafe_ptr()[unsafe_offset=thread_id] = d_val
     barrier()
 
     var local_row = thread_id % Br
@@ -3181,7 +3197,7 @@ def _attention_gpu_bwd_dq_tile_block[
     # 4 threads per query row (Br rows × 4 lanes)
     # merge their private dQ partials before writing dq_shared.
     var reduction_shared = tile_stack_allocation[
-        DType.float32, address_space=AddressSpace.SHARED
+        DType.float32, address_space=AddressSpace.shared
     ](row_major[Br, 4, 8]())
 
     # FA2 inner loop (dQ path): stream KV tiles J over the Br×Bc attention
@@ -3193,18 +3209,18 @@ def _attention_gpu_bwd_dq_tile_block[
         # DRAM tile views below: the declared [R, MAX_HEAD_DIM] shape/length is
         # an UPPER BOUND, not the real extent. Real data has row stride head_dim
         # (<= MAX_HEAD_DIM) and the last tile may have fewer than R valid rows.
-        # Invariant: _attention_copy_tile touches these only through .ptr with
+        # Invariant: _attention_copy_tile touches these only through .unsafe_ptr() with
         # the real head_dim stride, so nothing is read/written out of bounds.
         # Do not index them via the TileTensor layout.
         var k_tile_dram = TileTensor(
-            Span[Scalar[dtype], ImmutAnyOrigin](
+            Span[Scalar[dtype], ImmAnyOrigin](
                 unsafe_ptr=(k_head.unsafe_offset(key_tile_start * head_dim)),
                 length=Bc * MAX_HEAD_DIM,
             ),
             row_major[Bc, MAX_HEAD_DIM](),
         )
         var v_tile_dram = TileTensor(
-            Span[Scalar[dtype], ImmutAnyOrigin](
+            Span[Scalar[dtype], ImmAnyOrigin](
                 unsafe_ptr=(v_head.unsafe_offset(key_tile_start * head_dim)),
                 length=Bc * MAX_HEAD_DIM,
             ),
@@ -3222,17 +3238,17 @@ def _attention_gpu_bwd_dq_tile_block[
         # Per-thread dQ partials live in local memory (registers/spill), not
         # shared SRAM, only this thread reads/writes them before the reduction.
         var private_dq_tensor = tile_stack_allocation[
-            DType.float32, address_space=AddressSpace.GENERIC
+            DType.float32, address_space=AddressSpace.generic
         ](row_major[MAX_HEAD_DIM]())
-        var private_dq = private_dq_tensor.ptr
+        var private_dq = private_dq_tensor.unsafe_ptr()
         for col in range(head_dim):
             private_dq[unsafe_offset=col] = 0.0
 
         if local_row < query_tile_rows:
             var global_i = query_tile_start + local_row
             var q_base = local_row * MAX_HEAD_DIM
-            var L_i = lse_shared.ptr[unsafe_offset=local_row]
-            var D_i = D_shared.ptr[unsafe_offset=local_row]
+            var L_i = lse_shared.unsafe_ptr()[unsafe_offset=local_row]
+            var D_i = D_shared.unsafe_ptr()[unsafe_offset=local_row]
 
             for j in range(thread_row_index, key_tile_rows, 4):
                 var global_j = key_tile_start + j
@@ -3241,30 +3257,30 @@ def _attention_gpu_bwd_dq_tile_block[
 
                 var k_base = j * MAX_HEAD_DIM
 
-                # Metal fix: inline dot products via shared .ptr to preserve
-                # AddressSpace.SHARED — _attention_query_key_dot_product takes
+                # Metal fix: inline dot products via shared .unsafe_ptr() to preserve
+                # AddressSpace.shared — _attention_query_key_dot_product takes
                 # ImmutKernelPtr (GENERIC) which reads device memory on Metal.
                 var S_ij: Scalar[DType.float32] = 0.0
                 for d in range(head_dim):
                     S_ij += (
-                        q_shared.ptr[unsafe_offset=q_base + d].cast[
+                        q_shared.unsafe_ptr()[unsafe_offset=q_base + d].cast[
                             DType.float32
                         ]()
-                        * key_shared.ptr[unsafe_offset=k_base + d].cast[
-                            DType.float32
-                        ]()
+                        * key_shared.unsafe_ptr()[
+                            unsafe_offset=k_base + d
+                        ].cast[DType.float32]()
                     )
                 S_ij *= attention_scale
                 var P_ij = software_emulated_exp[use_soft_exp](S_ij - L_i)
                 var dP_ij: Scalar[DType.float32] = 0.0
                 for d in range(head_dim):
                     dP_ij += (
-                        do_shared.ptr[unsafe_offset=q_base + d].cast[
+                        do_shared.unsafe_ptr()[unsafe_offset=q_base + d].cast[
                             DType.float32
                         ]()
-                        * val_shared.ptr[unsafe_offset=k_base + d].cast[
-                            DType.float32
-                        ]()
+                        * val_shared.unsafe_ptr()[
+                            unsafe_offset=k_base + d
+                        ].cast[DType.float32]()
                     )
                 var dS_ij = P_ij * (dP_ij - D_i)
 
@@ -3274,7 +3290,7 @@ def _attention_gpu_bwd_dq_tile_block[
                     var k_vec = (
                         (
                             (
-                                key_shared.ptr.unsafe_offset(k_base)
+                                key_shared.unsafe_ptr().unsafe_offset(k_base)
                             ).unsafe_offset(d)
                         )
                         .unsafe_load[width=width]()
@@ -3290,9 +3306,9 @@ def _attention_gpu_bwd_dq_tile_block[
                 for tail in range(d, head_dim):
                     private_dq[unsafe_offset=tail] += (
                         factor
-                        * key_shared.ptr[unsafe_offset=k_base + tail].cast[
-                            DType.float32
-                        ]()
+                        * key_shared.unsafe_ptr()[
+                            unsafe_offset=k_base + tail
+                        ].cast[DType.float32]()
                     )
 
         for col_base in range(0, head_dim, 8):
@@ -3360,11 +3376,11 @@ def attention_bwd_dq_gpu[
         # DRAM tile views below: the declared [R, MAX_HEAD_DIM] shape/length is
         # an UPPER BOUND, not the real extent. Real data has row stride head_dim
         # (<= MAX_HEAD_DIM) and the last tile may have fewer than R valid rows.
-        # Invariant: _attention_copy_tile touches these only through .ptr with
+        # Invariant: _attention_copy_tile touches these only through .unsafe_ptr() with
         # the real head_dim stride, so nothing is read/written out of bounds.
         # Do not index them via the TileTensor layout.
         var q_tile_dram = TileTensor(
-            Span[Scalar[dtype], ImmutAnyOrigin](
+            Span[Scalar[dtype], ImmAnyOrigin](
                 unsafe_ptr=(
                     (query_ptr.unsafe_offset(head_offset)).unsafe_offset(
                         query_tile_start * Int(head_dim)
@@ -3375,7 +3391,7 @@ def attention_bwd_dq_gpu[
             row_major[Br, MAX_HEAD_DIM](),
         )
         var do_tile_dram = TileTensor(
-            Span[Scalar[dtype], ImmutAnyOrigin](
+            Span[Scalar[dtype], ImmAnyOrigin](
                 unsafe_ptr=(
                     (d_output_ptr.unsafe_offset(head_offset)).unsafe_offset(
                         query_tile_start * Int(head_dim)
@@ -3386,7 +3402,7 @@ def attention_bwd_dq_gpu[
             row_major[Br, MAX_HEAD_DIM](),
         )
         var o_tile_dram = TileTensor(
-            Span[Scalar[dtype], ImmutAnyOrigin](
+            Span[Scalar[dtype], ImmAnyOrigin](
                 unsafe_ptr=(
                     output_ptr.unsafe_offset(head_offset).unsafe_offset(
                         query_tile_start * Int(head_dim)
@@ -3462,35 +3478,35 @@ def _attention_gpu_bwd_dkv_tile_block[
     # Shared layout mirrors pass 1: K/V/dK/dV are the outer (Bc-row) tiles;
     # Q/dO/O stream inner.
     var key_shared = tile_stack_allocation[
-        dtype, address_space=AddressSpace.SHARED
+        dtype, address_space=AddressSpace.shared
     ](row_major[Bc, MAX_HEAD_DIM]())
     var val_shared = tile_stack_allocation[
-        dtype, address_space=AddressSpace.SHARED
+        dtype, address_space=AddressSpace.shared
     ](row_major[Bc, MAX_HEAD_DIM]())
     var dk_shared = tile_stack_allocation[
-        dtype, address_space=AddressSpace.SHARED
+        dtype, address_space=AddressSpace.shared
     ](row_major[Bc, MAX_HEAD_DIM]())
     var dv_shared = tile_stack_allocation[
-        dtype, address_space=AddressSpace.SHARED
+        dtype, address_space=AddressSpace.shared
     ](row_major[Bc, MAX_HEAD_DIM]())
 
     var q_shared = tile_stack_allocation[
-        dtype, address_space=AddressSpace.SHARED
+        dtype, address_space=AddressSpace.shared
     ](row_major[Br, MAX_HEAD_DIM]())
     var do_shared = tile_stack_allocation[
-        dtype, address_space=AddressSpace.SHARED
+        dtype, address_space=AddressSpace.shared
     ](row_major[Br, MAX_HEAD_DIM]())
     var o_shared = tile_stack_allocation[
-        dtype, address_space=AddressSpace.SHARED
+        dtype, address_space=AddressSpace.shared
     ](row_major[Br, MAX_HEAD_DIM]())
 
     var lse_shared = tile_stack_allocation[
-        DType.float32, address_space=AddressSpace.SHARED
+        DType.float32, address_space=AddressSpace.shared
     ](row_major[Br]())
     var D_shared = tile_stack_allocation[
-        DType.float32, address_space=AddressSpace.SHARED
+        DType.float32, address_space=AddressSpace.shared
     ](row_major[Br]())
-    # Metal fix: use lse_shared.ptr / D_shared.ptr directly (no GENERIC cast).
+    # Metal fix: use lse_shared.unsafe_ptr() / D_shared.unsafe_ptr() directly (no GENERIC cast).
 
     # Load K, V tiles into SRAM once; reused across every query inner tile.
     _attention_copy_tile[dtype, BLOCK_SIZE, Bc, MAX_HEAD_DIM, True](
@@ -3512,10 +3528,10 @@ def _attention_gpu_bwd_dkv_tile_block[
 
     # 4 threads per KV column merge private dK/dV partials before dk/dv_shared.
     var reduction_dk = tile_stack_allocation[
-        DType.float32, address_space=AddressSpace.SHARED
+        DType.float32, address_space=AddressSpace.shared
     ](row_major[Bc, 4, 8]())
     var reduction_dv = tile_stack_allocation[
-        DType.float32, address_space=AddressSpace.SHARED
+        DType.float32, address_space=AddressSpace.shared
     ](row_major[Bc, 4, 8]())
 
     for query_tile_idx in range((key_tile_index * Bc) // Br, query_tiles):
@@ -3525,25 +3541,25 @@ def _attention_gpu_bwd_dkv_tile_block[
         # DRAM tile views below: the declared [R, MAX_HEAD_DIM] shape/length is
         # an UPPER BOUND, not the real extent. Real data has row stride head_dim
         # (<= MAX_HEAD_DIM) and the last tile may have fewer than R valid rows.
-        # Invariant: _attention_copy_tile touches these only through .ptr with
+        # Invariant: _attention_copy_tile touches these only through .unsafe_ptr() with
         # the real head_dim stride, so nothing is read/written out of bounds.
         # Do not index them via the TileTensor layout.
         var q_tile_dram = TileTensor(
-            Span[Scalar[dtype], ImmutAnyOrigin](
+            Span[Scalar[dtype], ImmAnyOrigin](
                 unsafe_ptr=(q_head.unsafe_offset(query_tile_start * head_dim)),
                 length=Br * MAX_HEAD_DIM,
             ),
             row_major[Br, MAX_HEAD_DIM](),
         )
         var do_tile_dram = TileTensor(
-            Span[Scalar[dtype], ImmutAnyOrigin](
+            Span[Scalar[dtype], ImmAnyOrigin](
                 unsafe_ptr=(do_head.unsafe_offset(query_tile_start * head_dim)),
                 length=Br * MAX_HEAD_DIM,
             ),
             row_major[Br, MAX_HEAD_DIM](),
         )
         var o_tile_dram = TileTensor(
-            Span[Scalar[dtype], ImmutAnyOrigin](
+            Span[Scalar[dtype], ImmAnyOrigin](
                 unsafe_ptr=(o_head.unsafe_offset(query_tile_start * head_dim)),
                 length=Br * MAX_HEAD_DIM,
             ),
@@ -3561,35 +3577,35 @@ def _attention_gpu_bwd_dkv_tile_block[
         )
 
         if thread_id < query_tile_rows:
-            lse_shared.ptr[unsafe_offset=thread_id] = lse_head[
+            lse_shared.unsafe_ptr()[unsafe_offset=thread_id] = lse_head[
                 unsafe_offset=query_tile_start + thread_id
             ]
         barrier()
 
-        # Compute D_i = dO_i · O_i (inline — Metal fix: use shared .ptr directly).
+        # Compute D_i = dO_i · O_i (inline — Metal fix: use shared .unsafe_ptr() directly).
         if thread_id < query_tile_rows:
             var d_val: Scalar[DType.float32] = 0.0
             for d in range(head_dim):
                 d_val += (
-                    do_shared.ptr[
+                    do_shared.unsafe_ptr()[
                         unsafe_offset=thread_id * MAX_HEAD_DIM + d
                     ].cast[DType.float32]()
-                    * o_shared.ptr[
+                    * o_shared.unsafe_ptr()[
                         unsafe_offset=thread_id * MAX_HEAD_DIM + d
                     ].cast[DType.float32]()
                 )
-            D_shared.ptr[unsafe_offset=thread_id] = d_val
+            D_shared.unsafe_ptr()[unsafe_offset=thread_id] = d_val
         barrier()
 
         # Per-thread dK/dV partials in local memory, same rationale as dQ pass.
         var private_dk_tensor = tile_stack_allocation[
-            DType.float32, address_space=AddressSpace.GENERIC
+            DType.float32, address_space=AddressSpace.generic
         ](row_major[MAX_HEAD_DIM]())
-        var private_dk = private_dk_tensor.ptr
+        var private_dk = private_dk_tensor.unsafe_ptr()
         var private_dv_tensor = tile_stack_allocation[
-            DType.float32, address_space=AddressSpace.GENERIC
+            DType.float32, address_space=AddressSpace.generic
         ](row_major[MAX_HEAD_DIM]())
-        var private_dv = private_dv_tensor.ptr
+        var private_dv = private_dv_tensor.unsafe_ptr()
         for col in range(head_dim):
             private_dk[unsafe_offset=col] = 0.0
             private_dv[unsafe_offset=col] = 0.0
@@ -3604,33 +3620,33 @@ def _attention_gpu_bwd_dkv_tile_block[
                     continue
 
                 var q_base = i * MAX_HEAD_DIM
-                var L_i = lse_shared.ptr[unsafe_offset=i]
-                var D_i = D_shared.ptr[unsafe_offset=i]
+                var L_i = lse_shared.unsafe_ptr()[unsafe_offset=i]
+                var D_i = D_shared.unsafe_ptr()[unsafe_offset=i]
 
-                # Metal fix: inline dot products via shared .ptr to preserve
-                # AddressSpace.SHARED — _attention_query_key_dot_product takes
+                # Metal fix: inline dot products via shared .unsafe_ptr() to preserve
+                # AddressSpace.shared — _attention_query_key_dot_product takes
                 # ImmutKernelPtr (GENERIC) which reads device memory on Metal.
                 var S_ij: Scalar[DType.float32] = 0.0
                 for d in range(head_dim):
                     S_ij += (
-                        q_shared.ptr[unsafe_offset=q_base + d].cast[
+                        q_shared.unsafe_ptr()[unsafe_offset=q_base + d].cast[
                             DType.float32
                         ]()
-                        * key_shared.ptr[unsafe_offset=k_base + d].cast[
-                            DType.float32
-                        ]()
+                        * key_shared.unsafe_ptr()[
+                            unsafe_offset=k_base + d
+                        ].cast[DType.float32]()
                     )
                 S_ij *= attention_scale
                 var P_ij = software_emulated_exp[use_soft_exp](S_ij - L_i)
                 var dP_ij: Scalar[DType.float32] = 0.0
                 for d in range(head_dim):
                     dP_ij += (
-                        do_shared.ptr[unsafe_offset=q_base + d].cast[
+                        do_shared.unsafe_ptr()[unsafe_offset=q_base + d].cast[
                             DType.float32
                         ]()
-                        * val_shared.ptr[unsafe_offset=k_base + d].cast[
-                            DType.float32
-                        ]()
+                        * val_shared.unsafe_ptr()[
+                            unsafe_offset=k_base + d
+                        ].cast[DType.float32]()
                     )
                 var dS_ij = P_ij * (dP_ij - D_i)
 
@@ -3639,7 +3655,11 @@ def _attention_gpu_bwd_dkv_tile_block[
                 var d = 0
                 while d + width <= head_dim:
                     var q_vec = (
-                        ((q_shared.ptr.unsafe_offset(q_base)).unsafe_offset(d))
+                        (
+                            (
+                                q_shared.unsafe_ptr().unsafe_offset(q_base)
+                            ).unsafe_offset(d)
+                        )
                         .unsafe_load[width=width]()
                         .cast[DType.float32]()
                     )
@@ -3652,7 +3672,11 @@ def _attention_gpu_bwd_dkv_tile_block[
                         )
                     )
                     var do_vec = (
-                        ((do_shared.ptr.unsafe_offset(q_base)).unsafe_offset(d))
+                        (
+                            (
+                                do_shared.unsafe_ptr().unsafe_offset(q_base)
+                            ).unsafe_offset(d)
+                        )
                         .unsafe_load[width=width]()
                         .cast[DType.float32]()
                     )
@@ -3670,15 +3694,15 @@ def _attention_gpu_bwd_dkv_tile_block[
                 for tail in range(d, head_dim):
                     private_dk[unsafe_offset=tail] += (
                         dk_factor
-                        * q_shared.ptr[unsafe_offset=q_base + tail].cast[
-                            DType.float32
-                        ]()
+                        * q_shared.unsafe_ptr()[
+                            unsafe_offset=q_base + tail
+                        ].cast[DType.float32]()
                     )
                     private_dv[unsafe_offset=tail] += (
                         dv_factor
-                        * do_shared.ptr[unsafe_offset=q_base + tail].cast[
-                            DType.float32
-                        ]()
+                        * do_shared.unsafe_ptr()[
+                            unsafe_offset=q_base + tail
+                        ].cast[DType.float32]()
                     )
 
         for col_base in range(0, head_dim, 8):
@@ -3768,7 +3792,7 @@ def attention_bwd_dkv_gpu[
         # DRAM tile views below: the declared [R, MAX_HEAD_DIM] shape/length is
         # an UPPER BOUND, not the real extent. Real data has row stride head_dim
         # (<= MAX_HEAD_DIM) and the last tile may have fewer than R valid rows.
-        # Invariant: _attention_copy_tile touches these only through .ptr with
+        # Invariant: _attention_copy_tile touches these only through .unsafe_ptr() with
         # the real head_dim stride, so nothing is read/written out of bounds.
         # Do not index them via the TileTensor layout.
         var dk_tile_dram = TileTensor(
@@ -3794,7 +3818,7 @@ def attention_bwd_dkv_gpu[
             row_major[Bc, MAX_HEAD_DIM](),
         )
         var k_tile_dram = TileTensor(
-            Span[Scalar[dtype], ImmutAnyOrigin](
+            Span[Scalar[dtype], ImmAnyOrigin](
                 unsafe_ptr=(
                     (key_ptr.unsafe_offset(head_offset)).unsafe_offset(
                         key_tile_start * Int(head_dim)
@@ -3805,7 +3829,7 @@ def attention_bwd_dkv_gpu[
             row_major[Bc, MAX_HEAD_DIM](),
         )
         var v_tile_dram = TileTensor(
-            Span[Scalar[dtype], ImmutAnyOrigin](
+            Span[Scalar[dtype], ImmAnyOrigin](
                 unsafe_ptr=(
                     value_ptr.unsafe_offset(head_offset).unsafe_offset(
                         key_tile_start * Int(head_dim)
@@ -4032,7 +4056,9 @@ def _launch_causal_softmax[
     comptime BLOCK_SIZE = 256
     comptime SM_OVERPROVISION = 32
     var num_rows = BH * T
-    var num_sm = ctx.get_attribute(DeviceAttribute.MULTIPROCESSOR_COUNT)
+    var num_sm = ctx.device().get_attribute(
+        DeviceAttribute.MULTIPROCESSOR_COUNT
+    )
     var num_blocks = max(min(num_rows, SM_OVERPROVISION * num_sm), 1)
     comptime softmax_kernel = _attention_softmax_causal_gpu[
         dtype, BLOCK_SIZE, width
@@ -4310,10 +4336,10 @@ def _attn_headout4_gpu[
     # ty = tid // BN: which "4-row group" this thread belongs to [0, THREADS/BN)
     # tx = tid %  BN: which output column                         [0, BN)
     comptime ROWS_PER_THREAD = BM * BN // (BM * BK)  # = BN // BK = 64 // 16 = 4
-    var a_sh = tile_stack_allocation[dt, address_space=AddressSpace.SHARED](
+    var a_sh = tile_stack_allocation[dt, address_space=AddressSpace.shared](
         row_major[BM, BK + 1]()
     )
-    var b_sh = tile_stack_allocation[dt, address_space=AddressSpace.SHARED](
+    var b_sh = tile_stack_allocation[dt, address_space=AddressSpace.shared](
         row_major[BK, BN + 1]()
     )
 
@@ -4350,7 +4376,7 @@ def _attn_headout4_gpu[
         # production shapes (T=1024, HD=64), so no fast-path change.
         var ra = tid // BK
         var ca = tid % BK
-        a_sh.ptr[unsafe_offset=ra * (BK + 1) + ca] = a_ptr[
+        a_sh.unsafe_ptr()[unsafe_offset=ra * (BK + 1) + ca] = a_ptr[
             unsafe_offset=a_base + ra * K + k + ca
         ] if (m_off + ra < M and k + ca < K) else Scalar[dt](0)
 
@@ -4360,7 +4386,7 @@ def _attn_headout4_gpu[
         # BN cols → 1 cache line per SIMD pair → perfect coalescing.
         var rb = tid // BN
         var cb = tid % BN
-        b_sh.ptr[unsafe_offset=rb * (BN + 1) + cb] = b_ptr[
+        b_sh.unsafe_ptr()[unsafe_offset=rb * (BN + 1) + cb] = b_ptr[
             unsafe_offset=b_base + (k + rb) * N + cb
         ] if (k + rb < K and n_off + cb < N) else Scalar[dt](0)
 
@@ -4372,30 +4398,30 @@ def _attn_headout4_gpu[
         # comptime for forces compile-time unroll: BK=16 iterations, each yields a
         # B-broadcast and 4 FMAs → the Metal shader sees 16 inlined instruction groups.
         comptime for kk in range(BK):
-            var bv = b_sh.ptr[unsafe_offset=kk * (BN + 1) + tx]
+            var bv = b_sh.unsafe_ptr()[unsafe_offset=kk * (BN + 1) + tx]
             acc0 = fma(
-                a_sh.ptr[
+                a_sh.unsafe_ptr()[
                     unsafe_offset=(ty * ROWS_PER_THREAD + 0) * (BK + 1) + kk
                 ],
                 bv,
                 acc0,
             )
             acc1 = fma(
-                a_sh.ptr[
+                a_sh.unsafe_ptr()[
                     unsafe_offset=(ty * ROWS_PER_THREAD + 1) * (BK + 1) + kk
                 ],
                 bv,
                 acc1,
             )
             acc2 = fma(
-                a_sh.ptr[
+                a_sh.unsafe_ptr()[
                     unsafe_offset=(ty * ROWS_PER_THREAD + 2) * (BK + 1) + kk
                 ],
                 bv,
                 acc2,
             )
             acc3 = fma(
-                a_sh.ptr[
+                a_sh.unsafe_ptr()[
                     unsafe_offset=(ty * ROWS_PER_THREAD + 3) * (BK + 1) + kk
                 ],
                 bv,
@@ -4461,7 +4487,7 @@ def _launch_headout4[
 # C[BH,M,N] = A[BH,K,M]ᵀ · B[BH,K,N]   (i.e. C[m,n] = Σ_k A[k,m]·B[k,n])
 #
 # This is the "transpose_a" GEMM that dK = dSᵀ·Q and dV = Pᵀ·dO need. Instead of
-# the old three-pass path (rect-transpose the [T,HD] operand → generic 1-elem/
+# three passes (rect-transpose the [T,HD] operand → generic 1-elem/
 # thread kvgrad GEMM producing dKᵀ/dVᵀ → rect-transpose the result back), it
 # folds the A-transpose into the shared-memory load and reuses headout4's fast
 # register-tiled inner loop, so dK/dV each cost one launch with zero transpose
@@ -4499,10 +4525,10 @@ def _attn_headout4_transA_gpu[
     var b_stride = Int(b_stride_arg)
     var c_stride = Int(c_stride_arg)
     comptime ROWS_PER_THREAD = BM * BN // (BM * BK)  # = BN // BK
-    var a_sh = tile_stack_allocation[dt, address_space=AddressSpace.SHARED](
+    var a_sh = tile_stack_allocation[dt, address_space=AddressSpace.shared](
         row_major[BK, BM + 1]()
     )
-    var b_sh = tile_stack_allocation[dt, address_space=AddressSpace.SHARED](
+    var b_sh = tile_stack_allocation[dt, address_space=AddressSpace.shared](
         row_major[BK, BN + 1]()
     )
 
@@ -4534,14 +4560,14 @@ def _attn_headout4_transA_gpu[
         # otherwise spill garbage into the dK/dV accumulators on Metal.
         var ra = tid // BM  # k-row in tile  [0, BK)
         var ca = tid % BM  # m-col in tile  [0, BM)
-        a_sh.ptr[unsafe_offset=ra * (BM + 1) + ca] = a_ptr[
+        a_sh.unsafe_ptr()[unsafe_offset=ra * (BM + 1) + ca] = a_ptr[
             unsafe_offset=a_base + (k + ra) * M + m_off + ca
         ] if (k + ra < K and m_off + ca < M) else Scalar[dt](0)
 
         # Load B tile [BK, BN] into b_sh[k_local, n_local]: B[k0+k_local, n_off+n].
         var rb = tid // BN
         var cb = tid % BN
-        b_sh.ptr[unsafe_offset=rb * (BN + 1) + cb] = b_ptr[
+        b_sh.unsafe_ptr()[unsafe_offset=rb * (BN + 1) + cb] = b_ptr[
             unsafe_offset=b_base + (k + rb) * N + n_off + cb
         ] if (k + rb < K and n_off + cb < N) else Scalar[dt](0)
 
@@ -4550,30 +4576,30 @@ def _attn_headout4_transA_gpu[
         # 4 FMAs per B-read: A_sh[kk, m] is a per-SIMD broadcast (ty uniform in a
         # SIMD group); b_sh[kk, tx] cycles all banks over tx.
         comptime for kk in range(BK):
-            var bv = b_sh.ptr[unsafe_offset=kk * (BN + 1) + tx]
+            var bv = b_sh.unsafe_ptr()[unsafe_offset=kk * (BN + 1) + tx]
             acc0 = fma(
-                a_sh.ptr[
+                a_sh.unsafe_ptr()[
                     unsafe_offset=kk * (BM + 1) + ty * ROWS_PER_THREAD + 0
                 ],
                 bv,
                 acc0,
             )
             acc1 = fma(
-                a_sh.ptr[
+                a_sh.unsafe_ptr()[
                     unsafe_offset=kk * (BM + 1) + ty * ROWS_PER_THREAD + 1
                 ],
                 bv,
                 acc1,
             )
             acc2 = fma(
-                a_sh.ptr[
+                a_sh.unsafe_ptr()[
                     unsafe_offset=kk * (BM + 1) + ty * ROWS_PER_THREAD + 2
                 ],
                 bv,
                 acc2,
             )
             acc3 = fma(
-                a_sh.ptr[
+                a_sh.unsafe_ptr()[
                     unsafe_offset=kk * (BM + 1) + ty * ROWS_PER_THREAD + 3
                 ],
                 bv,
@@ -4667,10 +4693,10 @@ def _attn_batched_scoreout_gpu[
     var tiles_m = Int(tiles_m_arg)
     var tiles_n = Int(tiles_n_arg)
     # Shared mem: A_sh[BM, BK+1] and B_sh[BN, BK+1] — +1 padding avoids bank conflicts.
-    var a_sh = tile_stack_allocation[dt, address_space=AddressSpace.SHARED](
+    var a_sh = tile_stack_allocation[dt, address_space=AddressSpace.shared](
         row_major[BM, BK + 1]()
     )
-    var b_sh = tile_stack_allocation[dt, address_space=AddressSpace.SHARED](
+    var b_sh = tile_stack_allocation[dt, address_space=AddressSpace.shared](
         row_major[BN, BK + 1]()
     )
 
@@ -4698,36 +4724,36 @@ def _attn_batched_scoreout_gpu[
     #         ia // BK = row ∈ [0, BM//2), ia % BK = col ∈ [0, BK)
     # Pass 2: ia = tid + BM//2 * BK (= tid + THREADS) → row ∈ [BM//2, BM)
     var ia = tid
-    a_sh.ptr[unsafe_offset=ia // BK * (BK + 1) + ia % BK] = a_ptr[
+    a_sh.unsafe_ptr()[unsafe_offset=ia // BK * (BK + 1) + ia % BK] = a_ptr[
         unsafe_offset=a_base + ia // BK * K + ia % BK
     ]
     ia = tid + BM // 2 * BK
-    a_sh.ptr[unsafe_offset=ia // BK * (BK + 1) + ia % BK] = a_ptr[
+    a_sh.unsafe_ptr()[unsafe_offset=ia // BK * (BK + 1) + ia % BK] = a_ptr[
         unsafe_offset=a_base + ia // BK * K + ia % BK
     ]
 
     # Load B tile [BN, BK] = 2*THREADS elements; same pattern as A.
     var ib = tid
-    b_sh.ptr[unsafe_offset=ib // BK * (BK + 1) + ib % BK] = b_ptr[
+    b_sh.unsafe_ptr()[unsafe_offset=ib // BK * (BK + 1) + ib % BK] = b_ptr[
         unsafe_offset=b_base + ib // BK * K + ib % BK
     ]
     ib = tid + BN // 2 * BK
-    b_sh.ptr[unsafe_offset=ib // BK * (BK + 1) + ib % BK] = b_ptr[
+    b_sh.unsafe_ptr()[unsafe_offset=ib // BK * (BK + 1) + ib % BK] = b_ptr[
         unsafe_offset=b_base + ib // BK * K + ib % BK
     ]
 
     barrier()
 
     # Compute: C[ty, tx] = Σ_{kk=0}^{K-1} A_sh[ty, kk] · B_sh[tx, kk]
-    # A_sh read: a_sh.ptr[ty * (BK+1) + kk] — ty is same for all threads in a SIMD group
+    # A_sh read: a_sh.unsafe_ptr()[ty * (BK+1) + kk] — ty is same for all threads in a SIMD group
     #            → BROADCAST (32 threads same location) ✓
-    # B_sh read: b_sh.ptr[tx * (BK+1) + kk] — tx cycles 0..31 within SIMD
+    # B_sh read: b_sh.unsafe_ptr()[tx * (BK+1) + kk] — tx cycles 0..31 within SIMD
     #            bank = (tx * 65 + kk) % 32 = (tx + kk) % 32 → all 32 banks ✓
     var acc = Scalar[dt](0.0)
     for kk in range(K):
         acc = fma(
-            a_sh.ptr[unsafe_offset=ty * (BK + 1) + kk],
-            b_sh.ptr[unsafe_offset=tx * (BK + 1) + kk],
+            a_sh.unsafe_ptr()[unsafe_offset=ty * (BK + 1) + kk],
+            b_sh.unsafe_ptr()[unsafe_offset=tx * (BK + 1) + kk],
             acc,
         )
 
@@ -4825,7 +4851,7 @@ def _attn_gemm_batched_metal[
         )
     for bh in range(BH):
         var a = TileTensor(
-            Span[Scalar[dt], ImmutAnyOrigin](
+            Span[Scalar[dt], ImmAnyOrigin](
                 unsafe_ptr=a_ptr.unsafe_offset(bh * a_stride), length=M * K
             ),
             row_major(M, K),
@@ -4840,7 +4866,7 @@ def _attn_gemm_batched_metal[
         # layout type, hence the two matmul instances).
         if transpose_b:
             var b = TileTensor(
-                Span[Scalar[dt], ImmutAnyOrigin](
+                Span[Scalar[dt], ImmAnyOrigin](
                     unsafe_ptr=b_ptr.unsafe_offset(bh * b_stride), length=N * K
                 ),
                 row_major(N, K),
@@ -4848,7 +4874,7 @@ def _attn_gemm_batched_metal[
             matmul[transpose_b=True](c, a, b, ctx=ctx)
         else:
             var b = TileTensor(
-                Span[Scalar[dt], ImmutAnyOrigin](
+                Span[Scalar[dt], ImmAnyOrigin](
                     unsafe_ptr=b_ptr.unsafe_offset(bh * b_stride), length=K * N
                 ),
                 row_major(K, N),
@@ -5323,7 +5349,9 @@ def attention_bwd_gemm[
 
     comptime BLOCK_SIZE = 256
     comptime SM_OVERPROVISION = 32
-    var num_sm = ctx.get_attribute(DeviceAttribute.MULTIPROCESSOR_COUNT)
+    var num_sm = ctx.device().get_attribute(
+        DeviceAttribute.MULTIPROCESSOR_COUNT
+    )
 
     def _grid(work: Int) {imm} -> Int:
         return max(min(ceildiv(work, BLOCK_SIZE), SM_OVERPROVISION * num_sm), 1)
@@ -5438,11 +5466,11 @@ def attention_bwd_gemm[
         # from the [T,T] plane with ZERO transpose passes. The transposed-A
         # register-tiled kernel reads dS/P as the [K=query, M=key] operand and
         # Q/dO as [K=query, N=head], emitting dK[T,HD]/dV[T,HD] in one launch
-        # each (headout4's 4-FMA-per-B-read efficiency). This replaces the old
+        # each (headout4's 4-FMA-per-B-read efficiency). The alternative is a
         # 6-op path (4 rect-transposes of the small [T,HD] operands + 2 generic
-        # 1-elem/thread kvgrad GEMMs producing dKᵀ/dVᵀ): the generic kvgrad was
-        # ~2.4× slower than headout4 for identical FLOPs, and the 4 transposes
-        # added launch+bandwidth overhead. dS already carries the 1/√d scale.
+        # 1-elem/thread kvgrad GEMMs producing dKᵀ/dVᵀ): the generic kvgrad
+        # measured ~2.4× slower than headout4 for identical FLOPs, and the 4
+        # transposes add launch+bandwidth overhead. dS already carries the 1/√d scale.
         #   dK[T,HD] = dSᵀ · Q   (A=dS[BH,T,T], B=Q[BH,T,HD])
         #   dV[T,HD] = Pᵀ · dO    (A=P [BH,T,T], B=dO[BH,T,HD])
         _launch_headout4_transA[dtype](
@@ -5606,7 +5634,7 @@ def attention_bwd[
         var device_ctx = ctx
         var query_tiles = ceildiv(Int(seq_len), Br)
         var kv_tiles = ceildiv(Int(seq_len), Bc)
-        var num_sm = device_ctx.get_attribute(
+        var num_sm = device_ctx.device().get_attribute(
             DeviceAttribute.MULTIPROCESSOR_COUNT
         )
 

@@ -1,19 +1,20 @@
 from extensibility import register
 from std.algorithm import vectorize
-from extensibility import InputTensor
 from max.gpu.host import DeviceContext
 from llmm.hal.launch import grid_elems
 from std.math import fma, sqrt
-from std.sys import simd_width_of, align_of, is_defined, get_defined_int
+from std.sys import simd_width_of, align_of
 from max.gpu.host.info import is_cpu, is_gpu
-from extensibility.managed_tensor_slice import (
-    _MutableInputTensor as MutableInputTensor,
-)
 from max.gpu import block_dim, block_idx, thread_idx
 
 from llmm.profiler import traced_parallelize
 from llmm.memory import ImmutKernelPtr, MutKernelPtr
-from llmm.rng_device import rng_step_counter, sr_cast_bf16
+from llmm.rng_device import (
+    SR_MASTER_ENABLED,
+    SR_SEED,
+    rng_step_counter,
+    sr_cast_bf16,
+)
 from llmm.vendor import ctx_target_name, as_input_tensor, as_mutable_tensor
 from extensibility import Input, MutableInput, TileTensorable
 
@@ -25,19 +26,11 @@ from extensibility import Input, MutableInput, TileTensorable
 comptime CHUNK_SIZE = 4096
 comptime UNROLL = 4
 
-# Opt-in stochastic rounding for the master->low-precision param store,
-# enabled with `-D LLMM_SR_MASTER=1`. Default OFF: the store falls through
-# to the plain `param.cast[dtype]()` RNE path below. Only valid for a bf16
-# param store (asserted in `_adamw_update`); fp8/fp4 encoders are not wired
-# through here.
-comptime SR_MASTER_ENABLED = is_defined["LLMM_SR_MASTER"]()
-
-# Fixed by default (not wall-clock-derived) so `-D LLMM_SR_MASTER=1` runs are
-# reproducible out of the box; override with `-D LLMM_SR_SEED=<int>` for a
-# different (still deterministic) random stream. This is a 64-bit RNG seed,
-# not a training hyperparameter — it has no relationship to `INIT_RNG_SEED`
-# (train_gpt2.mojo's from-scratch weight-init seed).
-comptime SR_MASTER_SEED = UInt64(get_defined_int["LLMM_SR_SEED", 1746221221]())
+# `SR_MASTER_ENABLED` (`-D LLMM_SR_MASTER=1`, default OFF) swaps the
+# master->low-precision param store from RNE to stochastic rounding; it and
+# the build-wide seed are defined once in llmm/rng_device.mojo. The bf16-only
+# restriction is asserted in `_adamw_update`.
+comptime SR_MASTER_SEED = SR_SEED
 
 # rng_device stream id reserved for this call site so its substream stays
 # independent of any other SR call site sharing LLMM_SR_SEED. See
@@ -193,9 +186,13 @@ def _adamw_update[
         )
         var sr_param = SIMD[DType.bfloat16, width]()
         comptime for lane in range(width):
-            # Unique per (step, element) under a fixed seed, so repeated runs
-            # with the same seed are bit-identical while different
-            # steps/elements never collide (see rng_step_counter).
+            # The counter is (step, idx + lane), with idx relative to
+            # params_ptr: unique per step and per element of THIS call, so
+            # repeated runs with the same seed are bit-identical. It is not
+            # unique across calls: a caller that updates the parameter vector
+            # as several offset slices in one step restarts idx at 0 for each
+            # slice, so element i of every slice draws the same random bits
+            # (see rng_step_counter).
             var counter = rng_step_counter(UInt64(t), UInt64(idx + lane))
             sr_param[lane] = sr_cast_bf16(
                 param[lane], SR_MASTER_SEED, counter, SR_MASTER_STREAM
@@ -271,55 +268,6 @@ def adamw_update_cpu[
     traced_parallelize["adamw_update"](_chunk, num_chunks)
 
 
-def adamw_update_cpu_seq[
-    dtype: DType,
-    width: Int,
-](
-    num_params: Int,
-    params_ptr: MutKernelPtr[dtype],
-    grads_ptr: ImmutKernelPtr[dtype],
-    master_ptr: MutKernelPtr[DType.float32],
-    has_master: Bool,
-    m_ptr: MutKernelPtr[DType.float32],
-    v_ptr: MutKernelPtr[DType.float32],
-    config: AdamWConfig,
-    beta1_correction: Scalar[DType.float32],
-    beta2_correction: Scalar[DType.float32],
-    t: UInt32,
-) -> None:
-    var i = 0
-    while i + width <= num_params:
-        _adamw_update[dtype, width, aligned=False](
-            i,
-            params_ptr,
-            grads_ptr,
-            master_ptr,
-            has_master,
-            m_ptr,
-            v_ptr,
-            config,
-            beta1_correction,
-            beta2_correction,
-            t,
-        )
-        i += width
-    while i < num_params:
-        _adamw_update[dtype, 1, aligned=False](
-            i,
-            params_ptr,
-            grads_ptr,
-            master_ptr,
-            has_master,
-            m_ptr,
-            v_ptr,
-            config,
-            beta1_correction,
-            beta2_correction,
-            t,
-        )
-        i += 1
-
-
 def adamw_update_gpu[
     dtype: DType,
     width: Int = 4,
@@ -390,7 +338,6 @@ def adamw_update[
     dtype: DType,
     target: StaticString,
     width: Int = 8,  # Pinning to 8 — optimal for 32-byte coalesced GPU loads.
-    parallel: Bool = True,
 ](
     num_params: Int,
     params_ptr: MutKernelPtr[dtype],
@@ -413,34 +360,19 @@ def adamw_update[
 
     comptime if is_cpu[target]():
         comptime simd_width = simd_width_of[dtype]()
-        comptime if parallel:
-            adamw_update_cpu[dtype, simd_width](
-                num_params,
-                params_ptr,
-                grads_ptr,
-                master_ptr,
-                has_master,
-                m_ptr,
-                v_ptr,
-                config,
-                beta1_correction,
-                beta2_correction,
-                t,
-            )
-        else:
-            adamw_update_cpu_seq[dtype, simd_width](
-                num_params,
-                params_ptr,
-                grads_ptr,
-                master_ptr,
-                has_master,
-                m_ptr,
-                v_ptr,
-                config,
-                beta1_correction,
-                beta2_correction,
-                t,
-            )
+        adamw_update_cpu[dtype, simd_width](
+            num_params,
+            params_ptr,
+            grads_ptr,
+            master_ptr,
+            has_master,
+            m_ptr,
+            v_ptr,
+            config,
+            beta1_correction,
+            beta2_correction,
+            t,
+        )
     elif is_gpu[target]():
         comptime BLOCK_SIZE = 256
         var dev_ctx = ctx

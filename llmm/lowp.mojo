@@ -163,10 +163,9 @@ struct RoundMode:
 #   and the cuBLAS/PyTorch NVFP4 block-scale convention, gated by
 #   tests/test_nvfp4_quant.mojo.
 #
-# TieMode.AWAY additionally preserves two more probe-lineage behaviors this
-# tie/NaN framing does not otherwise capture (both verified bit-level against
-# the pre-consolidation nvfp4 encoder, and both kept for bit-compatibility
-# with the shipped FP4 training trajectories):
+# TieMode.AWAY additionally has two more behaviors this tie/NaN framing does
+# not otherwise capture (both kept for bit-compatibility with the shipped
+# FP4 training trajectories):
 # - sign comes from a `x < 0` compare (so -0.0 collapses to +0x00), not from
 #   fp32 bit 31 (EVEN keeps bit 31: host cast encodes -0.0 as 0x80);
 # - the subnormal branch reproduces the probe's float arithmetic
@@ -400,9 +399,7 @@ comptime _SR_SEAM_MSG = (
 # llmm/nvfp4_quant.mojo (ties-away, NaN-emitting — see the TieMode block
 # above).
 @always_inline
-def encode_e4m3[
-    mode: Int = RoundMode.RNE
-](x: Float32, rand: UInt32 = 0) -> UInt8:
+def encode_e4m3[mode: Int = RoundMode.RNE](x: Float32) -> UInt8:
     """Encode `x` (fp32) into a `float8_e4m3fn` bit pattern (as a `UInt8`),
     manually (no fp8-typed cast — see module docstring). `mode` selects RNE
     (implemented) or SR (unimplemented seam, comptime error — see
@@ -416,9 +413,7 @@ def encode_e4m3[
 
 
 @always_inline
-def encode_e5m2[
-    mode: Int = RoundMode.RNE
-](x: Float32, rand: UInt32 = 0) -> UInt8:
+def encode_e5m2[mode: Int = RoundMode.RNE](x: Float32) -> UInt8:
     """Encode `x` (fp32) into a `float8_e5m2` bit pattern (as a `UInt8`),
     manually (no fp8-typed cast — see module docstring). `mode` selects RNE
     (implemented) or SR (unimplemented seam, comptime error — see
@@ -446,32 +441,19 @@ def decode_e5m2(b: UInt8) -> Float32:
 @always_inline
 def encode_fp8[
     out_dtype: DType, mode: Int = RoundMode.RNE
-](x: Float32, rand: UInt32 = 0) -> UInt8:
+](x: Float32) -> UInt8:
     """Dtype-generic wrapper over `encode_e4m3`/`encode_e5m2` — the form
     the quantize kernels (below) use so a call site is parameterized by
     `out_dtype` (`spec.fwd_dtype` or `spec.bwd_dtype`), not a hardcoded
     format."""
     comptime if out_dtype == DType.float8_e4m3fn:
-        return encode_e4m3[mode](x, rand)
+        return encode_e4m3[mode](x)
     elif out_dtype == DType.float8_e5m2:
-        return encode_e5m2[mode](x, rand)
+        return encode_e5m2[mode](x)
     else:
         comptime assert (
             False
         ), "encode_fp8: out_dtype must be float8_e4m3fn or float8_e5m2"
-
-
-@always_inline
-def decode_fp8[out_dtype: DType](b: UInt8) -> Float32:
-    """Dtype-generic wrapper over `decode_e4m3`/`decode_e5m2`."""
-    comptime if out_dtype == DType.float8_e4m3fn:
-        return decode_e4m3(b)
-    elif out_dtype == DType.float8_e5m2:
-        return decode_e5m2(b)
-    else:
-        comptime assert (
-            False
-        ), "decode_fp8: out_dtype must be float8_e4m3fn or float8_e5m2"
 
 
 # ===----------------------------------------------------------------------=== #
@@ -822,8 +804,8 @@ def quantize_dual_devscale[
 # path and fp4's fresh-every-call path: one constant scale PER (site, role)
 # -- not per layer, not per step -- shared by every transformer layer and
 # held fixed for the whole run. `llmm/amax.mojo`'s `AmaxState.__init__`
-# grows an optional `static_scale` parameter (default -1.0 == "dynamic",
-# unchanged behavior) that seeds `scale`/`scale_inv` from one of the
+# takes an optional `static_scale` parameter (default -1.0 == "dynamic")
+# that seeds `scale`/`scale_inv` from one of the
 # constants below instead of the placeholder 1.0/1.0; `llmm/matmul.mojo`'s
 # `matmul_fwd_lowp`/`matmul_bwd_lowp` skip `compute_amax` +
 # `update_scale`/`update_scale_pair` ENTIRELY under this flag (comptime-

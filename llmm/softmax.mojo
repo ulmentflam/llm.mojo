@@ -1,14 +1,10 @@
 from extensibility import register
 from llmm.hal.reduce import BlockReducer, OnlineSoftmax
 from llmm.hal.launch import DeviceInfo, grid_rows
-from extensibility import InputTensor
 from max.gpu.host import DeviceContext
 from std.math import fma, ceildiv, exp
 from std.sys import simd_width_of, align_of
 from max.gpu.host.info import is_cpu, is_gpu
-from extensibility.managed_tensor_slice import (
-    _MutableInputTensor as MutableInputTensor,
-)
 from std.runtime import parallelism_level
 from std.algorithm import vectorize
 from max.gpu import block_dim, block_idx, grid_dim, thread_idx
@@ -250,8 +246,7 @@ def _softmax_fwd_gpu[
         # always a multiple of 128 (padded_vocab_size invariant), tile_base is
         # a multiple of BLOCK_SPAN=BLOCK_SIZE*width, and tid*width is a
         # multiple of width — so base is provably width-aligned though the
-        # compiler can't see it (row/tid are runtime). Same proof as the
-        # fused classifier's _softmax_comp_max above.
+        # compiler can't see it (row/tid are runtime).
         comptime align = align_of[SIMD[dtype, width]]()
         for tile_base in range(0, vocab_size, BLOCK_SPAN):
             var lane_base = tile_base + tid * width
@@ -397,8 +392,8 @@ def _softmax_dot[
 ) -> None:
     # `aligned` is opt-in: the CPU caller's unroll_width chunking isn't
     # provably width-aligned, but the GPU caller's idx = row*Vp + tile_base +
-    # tid*width IS (Vp is padded to a multiple of width — same proof as the
-    # classifier's _softmax_comp_max, which already carries this hint).
+    # tid*width IS (Vp is padded to a multiple of width — the same proof as
+    # in the forward GPU kernel above).
     comptime if aligned:
         comptime align = align_of[SIMD[dtype, width]]()
         var d_prob = (

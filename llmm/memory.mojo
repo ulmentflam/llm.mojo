@@ -43,26 +43,12 @@ def rebind_mut_mem[
 
 
 @always_inline
-def rebind_immut_mem[
-    dtype: DType
-](ptr: Pointer[Scalar[dtype], ImmAnyOrigin],) -> ImmutMemPtr[dtype]:
-    return rebind[ImmutMemPtr[dtype]](ptr)
-
-
-@always_inline
 def as_mut_kernel[
     dtype: DType
 ](ptr: MutMemPtr[dtype],) -> MutKernelPtr[dtype]:
     """Explicit MemPtr → KernelPtr bridge for llmm dispatch from owned memory.
     """
     return rebind[MutKernelPtr[dtype]](ptr.as_unsafe_any_origin())
-
-
-@always_inline
-def as_immut_kernel[
-    dtype: DType
-](ptr: ImmutMemPtr[dtype],) -> ImmutKernelPtr[dtype]:
-    return rebind[ImmutKernelPtr[dtype]](ptr.as_unsafe_any_origin())
 
 
 @always_inline
@@ -158,8 +144,8 @@ def stall_cpu_queue(ctx: DeviceContext) raises:
     The duration is a comptime constant and the closure captures nothing, on
     purpose. `enqueue_cpu_range` keeps a reference to `func` for a task that
     runs after this function has returned. A closure with captured state
-    would read it from a dead stack frame. The first version captured a
-    runtime `stall_ns`, read garbage, and spun forever.
+    would read it from a dead stack frame: capturing a runtime `stall_ns`
+    reads garbage and spins forever.
     """
 
     def _spin(i: Int) {}:

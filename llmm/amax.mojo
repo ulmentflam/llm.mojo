@@ -141,7 +141,7 @@ def _amax_partial_gpu[
     # transient, not a fixed-shape buffer this file controls), and asserting
     # an alignment the compiler can't prove is exactly the
     # CUDA_ERROR_MISALIGNED_ADDRESS landmine documented in
-    # docs/ai/gpt2-bf16-generation-misaligned-address (memory). Correctness
+    # docs/ai/bf16_generation_misaligned_address_bug.md. Correctness
     # over peak bandwidth here — this kernel runs once per site per step on
     # activation-sized tensors, not in the GEMM inner loop.
     var index = (block_idx.x * block_dim.x + thread_idx.x) * width
@@ -255,7 +255,9 @@ def compute_amax[
         comptime RESIDENT_THREADS = 2048
         comptime width = simd_width_of[in_dtype]()
 
-        var num_sm = ctx.get_attribute(DeviceAttribute.MULTIPROCESSOR_COUNT)
+        var num_sm = ctx.device().get_attribute(
+            DeviceAttribute.MULTIPROCESSOR_COUNT
+        )
         var max_grid = (num_sm * RESIDENT_THREADS) // BLOCK_SIZE
         var needed_grid = ceildiv(size, BLOCK_SIZE * width)
         var grid_size = max(1, min(max_grid, needed_grid))
@@ -479,8 +481,7 @@ struct AmaxState[spec: PrecisionSpec](Movable):
     synthesized move is correct (verified empirically: an un-annotated
     struct with the same field shapes fails `List[Foo]()`'s constraint with
     "has 'Movable' type, but value has type 'AnyStruct[Foo]'"; adding
-    `(Movable)` alone, no `__moveinit__`, fixes it). No behavior change to
-    any existing call site.
+    `(Movable)` alone, no `__moveinit__`, fixes it).
     """
 
     var history: DeviceBuffer[DType.float32]
@@ -491,11 +492,10 @@ struct AmaxState[spec: PrecisionSpec](Movable):
     def __init__(
         out self, ctx: DeviceContext, static_scale: Float32 = Float32(-1.0)
     ) raises:
-        """`static_scale` (A1, default -1.0 == dynamic/unchanged): when >0,
-        seeds `scale`/`scale_inv` from this calibrated constant instead of
-        the placeholder 1.0/1.0 — see `_amax_state_init_gpu`'s docstring.
-        Every existing call site (all of them omit this argument) is
-        byte-identical to before this parameter was added."""
+        """`static_scale` (default -1.0 == dynamic): when >0, seeds
+        `scale`/`scale_inv` from this calibrated constant instead of the
+        placeholder 1.0/1.0 — see `_amax_state_init_gpu`'s docstring.
+        train_gpt2.mojo passes it under `-D LLMM_FP8_STATIC_SCALES=1`."""
         comptime if Self.spec.scaling == ScalingKind.PerTensor:
             comptime H = Self.spec.amax_history_len
             self.history = ctx.enqueue_create_buffer[DType.float32](H)

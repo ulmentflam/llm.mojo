@@ -24,8 +24,8 @@
 #       correctness properties the unbiasedness claim in (c) depends on.
 #
 # The flag-off RNE bit-identity gate for llmm/adamw.mojo is *not* re-tested
-# here — see the module docstring in llmm/adamw.mojo (`SR_MASTER_ENABLED`)
-# for why the `-D LLMM_SR_MASTER=1`-off path is provably unchanged code (the
+# here — see `SR_MASTER_ENABLED` in llmm/rng_device.mojo and its use in
+# llmm/adamw.mojo for why the `-D LLMM_SR_MASTER=1`-off path is provably unchanged code (the
 # `else` branch is byte-identical to the original `param.cast[dtype]()`
 # line).
 # ===----------------------------------------------------------------------=== #

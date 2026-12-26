@@ -42,7 +42,7 @@ from max.gpu.memory import (
 )
 from std.memory import Pointer
 
-from .target import Device, Cpu
+from .target import Device
 
 
 struct TileIO:

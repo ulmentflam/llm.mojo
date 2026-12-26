@@ -3,17 +3,13 @@ from layout.layout import row_major
 from layout.tile_tensor import stack_allocation
 from std.math import ceildiv
 from llmm.hal.launch import grid_elems, is_aligned
-from extensibility import InputTensor
 from max.gpu.host import DeviceContext
 from max.gpu.memory import AddressSpace
 from std.sys import simd_width_of, align_of
 from max.gpu.host.info import is_cpu, is_gpu
-from extensibility.managed_tensor_slice import (
-    _MutableInputTensor as MutableInputTensor,
-)
 from std.runtime import parallelism_level
 from std.algorithm import vectorize
-from max.gpu import block_dim, block_idx, grid_dim, thread_idx, WARP_SIZE
+from max.gpu import block_dim, block_idx, thread_idx, WARP_SIZE
 from max.gpu import barrier
 
 from llmm.profiler import traced_parallelize
@@ -27,6 +23,11 @@ from extensibility import Input, MutableInput, TileTensorable
 # ===----------------------------------------------------------------------=== #
 
 
+# Layout contract between the host bucket builder and the wte backward
+# kernels. A bucket record is WTE_BUCKET_IDX_SIZE int32s (start index, size,
+# token, channel group), and one bucket covers WTE_C_PER_WARP channels: one
+# 32-lane warp, WTE_BWD_SIMD_WIDTH channels per lane. The builder slices
+# channels by these and the kernels index with them, so they cannot drift.
 comptime WTE_BUCKET_IDX_SIZE = 4
 comptime WTE_BWD_SIMD_WIDTH = 4
 comptime WTE_C_PER_WARP = 32 * WTE_BWD_SIMD_WIDTH
@@ -205,7 +206,6 @@ def encoder_fwd_gpu_kernel[
 
 def encoder_fwd_gpu[
     dtype: DType,
-    BLOCK_SIZE: Int,
     width: Int = 4,
     aligned: Bool = True,
     use_wpe: Bool = True,
@@ -265,7 +265,7 @@ def encoder_fwd[
         if is_aligned[dtype, width](channels):
             var grid_y = grid_elems(channels, BLOCK_SIZE, width)
             comptime gpu_kernel = encoder_fwd_gpu[
-                dtype, BLOCK_SIZE, width, aligned=True, use_wpe=use_wpe
+                dtype, width, aligned=True, use_wpe=use_wpe
             ]
             var compiled = device_ctx.compile_function[gpu_kernel]()
             device_ctx.enqueue_function(
@@ -282,7 +282,7 @@ def encoder_fwd[
         else:
             var grid_y_u = grid_elems(channels, BLOCK_SIZE)
             comptime gpu_kernel_u = encoder_fwd_gpu[
-                dtype, BLOCK_SIZE, width, aligned=False, use_wpe=use_wpe
+                dtype, width, aligned=False, use_wpe=use_wpe
             ]
             var compiled_u = device_ctx.compile_function[gpu_kernel_u]()
             device_ctx.enqueue_function(
@@ -349,9 +349,11 @@ struct EncoderFwd:
 # never has to materialize the dense tensor.
 #
 # The row set MUST be identical on every rank: `allgather_ranges` and
-# `reducescatter_buckets` are barrier-synchronized and index peers' buffers at
-# shared offsets, so divergent range lists deadlock (and would corrupt the
-# reduction if they did not). Ranks see different tokens, so the caller unions
+# `reducescatter_buckets` index peers' buffers at offsets taken from the
+# caller's own range list. Divergent lists do not hang (the barrier counts
+# still match); each rank silently reads the wrong rows of its peers, giving
+# wrong gradients, which is why zero.mojo hashes the lists across ranks and
+# raises on a mismatch. Ranks see different tokens, so the caller unions
 # the per-rank presence bitmaps before calling `build_row_runs` — every
 # function below is a pure, deterministic function of the *union* bitmap, which
 # is what makes all ranks agree without further communication.
@@ -663,7 +665,7 @@ def _write_dwte_accumulation[
 def wte_backward_cpu[
     dtype: DType,
     width: Int,
-    BUCKET_IDX_SIZE: Int = 4,
+    BUCKET_IDX_SIZE: Int = WTE_BUCKET_IDX_SIZE,
 ](
     dwte_ptr: MutKernelPtr[dtype],
     bucket_info_ptr: ImmutKernelPtr[DType.int32],
@@ -816,11 +818,18 @@ def wte_backward_gpu_kernel[
     var tid = Int(thread_idx.x)
     var warp_id = tid // WARP_SIZE
     var lane_id = tid % WARP_SIZE
-    var c_per_warp = WARP_SIZE * width
+    # The host builder grouped channels by WTE_C_PER_WARP (32 lanes x
+    # WTE_BWD_SIMD_WIDTH); a kernel built at another width would read the
+    # buckets with the wrong channel span.
+    comptime assert width == WTE_BWD_SIMD_WIDTH, (
+        "wte_backward_gpu_kernel: width must equal WTE_BWD_SIMD_WIDTH (the"
+        " bucket builder's channel-group size is WTE_C_PER_WARP)"
+    )
+    var c_per_warp = WTE_C_PER_WARP
 
-    var info = (bucket_info_ptr.unsafe_offset(bucket * 4)).unsafe_load[
-        width=4
-    ]()
+    var info = (
+        bucket_info_ptr.unsafe_offset(bucket * WTE_BUCKET_IDX_SIZE)
+    ).unsafe_load[width=WTE_BUCKET_IDX_SIZE]()
     var start_idx = Int(info[0])
     var bucket_size = Int(info[1])
     var token_idx = Int(info[2])
@@ -828,15 +837,14 @@ def wte_backward_gpu_kernel[
 
     var c = channel_group * c_per_warp + lane_id * width
     # GOTCHA (Metal): barrier() requires EVERY thread in the threadgroup to
-    # reach it — no thread may exit early. The original code had two early
-    # `return` statements before the barrier (one for c >= channels, one for
-    # warp_id >= bucket_size); on Apple GPU those threads never reached the
-    # barrier, causing wrong results. On Nvidia the warp-scheduler handles
-    # divergent exits before a barrier without issue.
-    # Fix: replace the returns with boolean flags (c_valid, active) that gate
-    # per-thread work but let all threads reach the barrier(). Inactive threads
-    # do a trivial zero-write to their shared-memory slot first; that slot is
-    # not used by the reduction, so the result is bit-identical on both targets.
+    # reach it — no thread may exit early. An early `return` before the
+    # barrier (for c >= channels, or for warp_id >= bucket_size) gives wrong
+    # results on Apple GPU, because those threads never reach the barrier; on
+    # Nvidia the warp scheduler handles divergent exits before a barrier
+    # without issue. So boolean flags (c_valid, active) gate the per-thread
+    # work and every thread reaches the barrier(). Inactive threads do a
+    # trivial zero-write to their shared-memory slot first; that slot is not
+    # used by the reduction, so the result is bit-identical on both targets.
     var c_valid = c < channels
     var num_warps = BLOCK_SIZE // WARP_SIZE
     var active = warp_id < bucket_size
@@ -845,19 +853,20 @@ def wte_backward_gpu_kernel[
     var accum_shared = stack_allocation[
         DType.float32, address_space=AddressSpace.shared
     ](row_major[SMEM_SIZE]())
-    # GOTCHA (Metal): access shared memory via .ptr directly — do NOT cast to
-    # AddressSpace.GENERIC. A cast like
-    #   rebind[MutKernelPtr[...]](accum_shared.ptr.address_space_cast[GENERIC]())
+    # GOTCHA (Metal): access shared memory via .unsafe_ptr() directly — do NOT
+    # cast to AddressSpace.generic. A cast like
+    #   rebind[MutKernelPtr[...]](
+    #       accum_shared.unsafe_ptr().address_space_cast[generic]())
     # silently returns zeros on Apple GPU: Metal's address-space model keeps
-    # threadgroup (shared) memory in a distinct address space and a GENERIC cast
-    # corrupts the pointer. Direct .ptr access keeps the pointer in
+    # threadgroup (shared) memory in a distinct address space and a generic cast
+    # corrupts the pointer. Direct .unsafe_ptr() access keeps the pointer in
     # AddressSpace.shared, which Metal resolves correctly. On Nvidia CUDA
-    # shared memory is addressable as GENERIC, so both patterns compile
+    # shared memory is addressable as generic, so both patterns compile
     # identically there.
 
     # All threads zero their slot first so inactive warps don't leave garbage.
     for k in range(width):
-        accum_shared.ptr[unsafe_offset=tid * width + k] = 0.0
+        accum_shared.unsafe_ptr()[unsafe_offset=tid * width + k] = 0.0
 
     if c_valid and active:
         comptime if aligned:
@@ -875,7 +884,9 @@ def wte_backward_gpu_kernel[
                     step_size=num_warps,
                 )
                 for k in range(width):
-                    accum_shared.ptr[unsafe_offset=tid * width + k] = accum[k]
+                    accum_shared.unsafe_ptr()[
+                        unsafe_offset=tid * width + k
+                    ] = accum[k]
             else:
                 var accum = SIMD[DType.float32, width](0.0)
                 var item = warp_id
@@ -894,7 +905,9 @@ def wte_backward_gpu_kernel[
                         accum[k] += val
                     item += num_warps
                 for k in range(width):
-                    accum_shared.ptr[unsafe_offset=tid * width + k] = accum[k]
+                    accum_shared.unsafe_ptr()[
+                        unsafe_offset=tid * width + k
+                    ] = accum[k]
         else:
             var accum = SIMD[DType.float32, width](0.0)
             var lanes = min(width, channels - c)
@@ -914,7 +927,9 @@ def wte_backward_gpu_kernel[
                     accum[k] += val
                 item += num_warps
             for k in range(width):
-                accum_shared.ptr[unsafe_offset=tid * width + k] = accum[k]
+                accum_shared.unsafe_ptr()[
+                    unsafe_offset=tid * width + k
+                ] = accum[k]
 
     barrier()
 
@@ -925,7 +940,7 @@ def wte_backward_gpu_kernel[
                 var partner_tid = w * WARP_SIZE + lane_id
                 var val = SIMD[DType.float32, width](0.0)
                 for k in range(width):
-                    val[k] = accum_shared.ptr[
+                    val[k] = accum_shared.unsafe_ptr()[
                         unsafe_offset=partner_tid * width + k
                     ]
                 final_accum += val
@@ -1094,7 +1109,9 @@ def encoder_bwd[
             )
     elif is_gpu[target]():
         comptime BLOCK_SIZE = 256
-        comptime width = 4
+        # The wte kernel must run at the bucket builder's width; the wpe
+        # kernel shares it.
+        comptime width = WTE_BWD_SIMD_WIDTH
         var device_ctx = ctx
         # Dispatch aligned vs. scalar-fallback kernels at the host; see
         # wte_backward_gpu_kernel/wpe_backward_gpu_kernel's docstrings.

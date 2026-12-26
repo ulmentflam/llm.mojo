@@ -1,7 +1,7 @@
 # ===----------------------------------------------------------------------=== #
 # Rotary position embeddings (modded-nanogpt "half-truncated" form), opt-in via
 # -D LLMM_ROTARY=1. Design and gates: docs/ai/modded_nanogpt_adoption_plan_
-# 2026-10-30.md (W8) and docs/ai/rotary_embeddings_w8_2026-10-30.md.
+# 2026-10-30.md and docs/ai/rotary_embeddings_w8_2026-10-30.md.
 #
 # The speedrun's Rotary module, per head of size hd (hd % 4 == 0):
 #     angular_freq = (1/1024) ** linspace(0, 1, hd/4)      # n = hd/4 values
@@ -24,7 +24,7 @@
 # The v third is never touched. The table is fp32 [cos | sin], each [T_max, n],
 # built once on the host in float64 and rounded, see `rotary_table_host`.
 #
-# Merging with a per-row q/k norm kernel (W7): the speedrun order is
+# Merging with a per-row q/k norm kernel (qk_norm.mojo): the speedrun order is
 # norm -> rotary, so a fused kernel would load a (b, t) row's q and k head
 # slices, RMS-normalize each head, then apply the rotation pairs below before
 # storing; the backward does the inverse rotation on dq/dk then the norm
