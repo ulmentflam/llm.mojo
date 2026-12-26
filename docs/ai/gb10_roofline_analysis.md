@@ -325,6 +325,6 @@ roofline arithmetic (ridge points, per-site AI, ceilings) is reproduced by the
 scratch scripts described in this session; every table entry is `2·M·K·N` FLOPs
 over the scenario byte model of §2, divided against the §1 MAMF/BW constants.
 
----
+## AI use statement
 
 Written with AI assistance (AI coding tools), directed by Evan Owen.

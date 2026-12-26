@@ -1,3 +1,5 @@
+> **Status: implemented. What was built and measured is in [`structured_kernels_hal.md`](structured_kernels_hal.md) and the per-family reports ([flash attention](structured_kernels_flash_attention.md), [attention GEMM](structured_kernels_attention_gemm.md), [row-wise](structured_kernels_rowwise.md), [low precision](structured_kernels_lowp.md), [cleanup](structured_kernels_cleanup.md)); this design is kept as written.**
+
 # Structured kernels on `llmm/hal/`: design (Swarm C, C0)
 
 Design for Swarm C of the Mojo 1.3 / MAX 26.8 upgrade

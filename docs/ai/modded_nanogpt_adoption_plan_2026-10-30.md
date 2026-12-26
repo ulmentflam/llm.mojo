@@ -1,3 +1,5 @@
+> **Status: executed. Outcome, what merged and the recommended recipe are in [`modded_nanogpt_adoption_results_2026-10-30.md`](modded_nanogpt_adoption_results_2026-10-30.md); this plan is kept as written.**
+
 # modded-nanogpt adoption plan: work items for the Muon track (2026-10-30)
 
 Status at writing: **plan only, nothing implemented.** This is the post-Muon

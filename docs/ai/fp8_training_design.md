@@ -1,3 +1,5 @@
+> **Status: pre-implementation design. FP8 and NVFP4 training have since landed; what was built and what went wrong is in [`low_precision_gotchas.md`](low_precision_gotchas.md). Kept as historical record.**
+
 # FP8 (and FP4-ready) Mixed-Precision Training — Design
 
 Target: GPT-2 training in Mojo (`train_gpt2.mojo` + `llmm/`) on an NVIDIA GB10
@@ -454,6 +456,6 @@ Gate **F** (all must pass):
   (TN-only?) — may force an explicit transpose (Chunk E).
 - **wgrad `beta`-accumulate with fp8** — bf16-scratch fallback if unsupported.
 
----
+## AI use statement
 
 Written with AI assistance (AI coding tools), directed by Evan Owen.

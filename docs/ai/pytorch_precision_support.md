@@ -189,6 +189,6 @@ GPU runs must go through the shared-GPU lock: `flock -w 10800
   through a different call surface (`torch._scaled_mm`/`_scaled_mm_v2`
   instead of hand-written cuBLASLt FFI).
 
----
+## AI use statement
 
 Written with AI assistance (AI coding tools), directed by Evan Owen.

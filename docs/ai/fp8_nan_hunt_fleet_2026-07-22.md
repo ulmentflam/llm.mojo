@@ -305,3 +305,7 @@ satisfies the "count upper-bounds all sites" contract.
    scratch pair as hardening (removes the last enqueue_create_buffer churn
    from the training hot loop; also a small perf win — allocation overhead
    is nonzero at 4 sites × 36 layers × accum 8).
+
+## AI use statement
+
+Written with AI assistance (AI coding tools), directed by Evan Owen.

@@ -1,3 +1,5 @@
+> **Status: the gap analysed here has since been closed. Current numbers are in the README's Single GPU table and [`ai_assisted_optimizations_and_benchmarks.md`](ai_assisted_optimizations_and_benchmarks.md); kept as historical record.**
+
 # fp32 parity profile — where llm.mojo fp32 loses ~120 ms/step vs llm.c fp32
 
 **Date:** 2026-07-10. **Branch:** `goal1/fp32-parity`. **Machine:** NVIDIA GB10

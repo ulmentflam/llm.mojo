@@ -128,6 +128,8 @@ opt-in (`-D LLMM_HAL_ATTN_GEMM=1`). No routing code changed.
   args) was fixed by C1; it builds for `apple-m4-metal4` on the final tree.
 - ldmatrix `.trans` in hal `Mma` would likely close the remaining dK/dV gap.
 
+## AI use statement
+
 Written with AI assistance (AI coding tools), directed by Evan Owen.
 
 Mac batch 2 section written with AI assistance (AI assistant, AI agent Z2), directed by Evan Owen; numbers are the Mac agent's batch 2 report (M4 Max, family 9, Metal 4, commit 875fa7c), not re-run on the dev box.

@@ -12,7 +12,7 @@ block by `scripts/update_readme_results.py`, from the re-trained arms tracked in
 
 ---
 
-**Retracted (2026-07-27): most of these runs trained with some biases frozen, and not the same ones, so the comparison is confounded.** A scratch-buffer overrun in the fused dbias kernel (`llmm/matmul.mojo`, fixed in `e747faf`) wrote past its scratch allocation and, on this box, landed on the kernel's own arrival counters — so no block ever observed the last-arrival condition and `d_bias` was never written. The repo's fixtures could not see it: at their B=4/T=64 shape the out-of-bounds writes deposit `0.0`, which is exactly what the counters should hold. See [`docs/ai/dbias_scratch_overrun_silent_zero_bug.md`](docs/ai/dbias_scratch_overrun_silent_zero_bug.md).
+**Retracted (2026-07-27): most of these runs trained with some biases frozen, and not the same ones, so the comparison is confounded.** A scratch-buffer overrun in the fused dbias kernel (`llmm/matmul.mojo`, fixed in `e747faf`) wrote past its scratch allocation and, on this box, landed on the kernel's own arrival counters — so no block ever observed the last-arrival condition and `d_bias` was never written. The repo's fixtures could not see it: at their B=4/T=64 shape the out-of-bounds writes deposit `0.0`, which is exactly what the counters should hold. See [`docs/ai/dbias_scratch_overrun_silent_zero_bug.md`](dbias_scratch_overrun_silent_zero_bug.md).
 
 The damage is measurable directly from the published checkpoints, with no re-run and no instrumentation: GPT-2 initialises every bias to exactly `0` (`train_gpt2.mojo`), so a bias still bit-exactly zero after 22,345 optimizer steps never received a gradient. Counting non-zero entries per bias tensor:
 

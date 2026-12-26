@@ -280,3 +280,7 @@ the S2 repro pair (flag on/off) as a minimal discriminator.
 - Prior reports: `fp8_nan_hunt_round3_2026-07-22.md` (+2026-07-23
   amendments), `fp8_nan_hunt_round2_2026-07-22.md`,
   `fp8_multirank_race_2026-07-22.md`.
+
+## AI use statement
+
+Written with AI assistance (AI coding tools), directed by Evan Owen.

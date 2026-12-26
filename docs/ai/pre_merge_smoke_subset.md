@@ -332,3 +332,7 @@ costs nothing and a wrong-but-safe number is not worth a gate failure to fix.
 But do not budget 30 minutes for this file either — if it ever genuinely takes
 30 minutes on this box, that is a signal something is wrong, not business as
 usual.
+
+## AI use statement
+
+Written with AI assistance (AI coding tools), directed by Evan Owen.

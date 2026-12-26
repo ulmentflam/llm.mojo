@@ -977,7 +977,7 @@ still require a rebuild check — binary mtime, per AGENTS.md.
 | dump_grads_gpt2.mojo | 0 | 1 (block) | — | 0 |
 | tests/ (12 files) | 10 prints | ~28 | 4 | 6 imports + 1 helper |
 
----
+## AI use statement
 
 _Written with AI assistance (AI assistant / AI agent, five parallel review
 subagents with coordinator verification of load-bearing claims), directed by

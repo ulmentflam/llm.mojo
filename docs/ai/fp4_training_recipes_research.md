@@ -1,3 +1,5 @@
+> **Status: pre-implementation research. FP8 and NVFP4 training have since landed; what was built and what went wrong is in [`low_precision_gotchas.md`](low_precision_gotchas.md). Kept as historical record.**
+
 # Stable FP4 Training of Transformer LMs — Recipes & What llm.mojo Should Adopt
 
 Research snapshot: mid-2026. Scope: **training recipes and numerical stability
@@ -327,6 +329,6 @@ for large scale; S for 124M]**
 - NVFP4 vs MXFP4 guide — <https://www.spheron.network/blog/nvfp4-vs-mxfp4-gpu-cloud-4bit-quantization-guide/>
 - Nemotron 3 (productionized recipe) — arXiv:2512.20856 — <https://arxiv.org/abs/2512.20856>
 
----
+## AI use statement
 
 Written with AI assistance (AI coding tools), directed by Evan Owen.

@@ -1,3 +1,5 @@
+> **Status: pre-implementation research. FP8 and NVFP4 training have since landed; what was built and what went wrong is in [`low_precision_gotchas.md`](low_precision_gotchas.md). Kept as historical record.**
+
 # FP4 on GB10 via Mojo + MAX — support status (research)
 
 Scope: **can llm.mojo run FP4 matmuls on this box (GB10 / DGX Spark, aarch64,
@@ -271,6 +273,6 @@ either — the already-installed cuBLASLt 12.9.2.10 dispatches correctly today.
 - GB10 measured MAMF (BF16 ~99.8, FP8 ~207.7) & 1-PFLOP-FP4-sparse framing:
   <https://forums.developer.nvidia.com/t/detailed-compute-performance-metrics-for-dgx-spark/351993>
 
----
+## AI use statement
 
 Written with AI assistance (AI coding tools), directed by Evan Owen.

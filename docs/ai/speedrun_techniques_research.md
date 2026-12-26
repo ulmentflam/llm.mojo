@@ -369,6 +369,6 @@ right path and matches the speedrun's `transpose_copy` + fused-quantize pattern.
 - DeepWiki speedrun records/hardware —
   <https://deepwiki.com/KellerJordan/modded-nanogpt/8.1-speedrun-records>
 
----
+## AI use statement
 
 Written with AI assistance (AI coding tools), directed by Evan Owen.

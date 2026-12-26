@@ -225,3 +225,7 @@ not the gates.
 - `llmm/amax.mojo` — keep-alives for `partial_max`/`partial_bad` in
   `compute_amax`.
 - This document.
+
+## AI use statement
+
+Written with AI assistance (AI coding tools), directed by Evan Owen.

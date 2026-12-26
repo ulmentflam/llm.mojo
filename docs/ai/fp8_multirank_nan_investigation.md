@@ -521,3 +521,7 @@ upstream filings land).
   keeps the old stash path for reproduction/upstream work. `CUDA_LAUNCH_BLOCKING=1`
   remains the documented env-level defense-in-depth. `uvx ruff` pinned to
   0.15.2 in the Makefile (0.16.0 restyled the tree mid-merge).
+
+## AI use statement
+
+Written with AI assistance (AI coding tools), directed by Evan Owen.

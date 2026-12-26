@@ -1,3 +1,5 @@
+> **Status: the relative gains below landed, but the "below MLX" headline did not hold in the official cold benchmark (M4 Max, 2026-07-13: MLX bf16 is 1.24x faster at T=1024 and 3.5x at T=64). See the README's Apple Silicon section. Kept as historical record.**
+
 # Metal campaign — beat MLX bf16 on Apple Silicon (2026-07-11)
 
 **Machine:** Apple M4 (base, 10 GPU cores), macOS 26.5, Mojo 1.0.0b3.
@@ -190,3 +192,7 @@ regenerated from a **cold** machine (30s inter-arm cooldowns assume a cold start
 they cannot recover a deeply-saturated passive-cooled Air). The relative deltas
 above are thermal-robust (same-window A/B); the absolute headline number is
 pending a cold-start `make benchmark-metal`.
+
+## AI use statement
+
+Written with AI assistance (AI coding tools), directed by Evan Owen.
