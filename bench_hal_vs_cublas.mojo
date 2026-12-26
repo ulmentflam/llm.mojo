@@ -722,7 +722,9 @@ def bench_shape[
         )
         if not isfinite(em[0]):
             raise Error(
-                "arm " + _arm_name(arm) + " produced NaN/inf (or ref did) for "
+                "arm "
+                + _arm_name(arm)
+                + " produced NaN/inf (or ref did) for "
                 + name
             )
 

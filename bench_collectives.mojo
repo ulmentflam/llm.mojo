@@ -364,12 +364,12 @@ def main() raises:
                 rs_in.enqueue_fill(Float32(rank + 1))
                 rs_out.enqueue_fill(Float32(0.0))
                 ctx.synchronize()
-                var rs_in_ptr = rebind[
-                    Pointer[Scalar[DTYPE], MutAnyOrigin]
-                ](rs_in.unsafe_ptr().as_unsafe_any_origin())
-                var rs_out_ptr = rebind[
-                    Pointer[Scalar[DTYPE], MutAnyOrigin]
-                ](rs_out.unsafe_ptr().as_unsafe_any_origin())
+                var rs_in_ptr = rebind[Pointer[Scalar[DTYPE], MutAnyOrigin]](
+                    rs_in.unsafe_ptr().as_unsafe_any_origin()
+                )
+                var rs_out_ptr = rebind[Pointer[Scalar[DTYPE], MutAnyOrigin]](
+                    rs_out.unsafe_ptr().as_unsafe_any_origin()
+                )
 
                 for _ in range(WARMUP_ITERS):
                     z_ctx.reducescatter[DTYPE](rs_in_ptr, rs_out_ptr, shard)
