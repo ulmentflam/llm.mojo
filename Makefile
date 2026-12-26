@@ -1,5 +1,6 @@
 # Source roots only — never `find .` (crawls .pixi and hangs on iCloud).
-MOJO_PATHS := train_gpt2.mojo profile_gpt2.mojo llmm tests
+# Every root-level program (trainer, tools, benches) plus the library and tests.
+MOJO_PATHS := $(wildcard *.mojo) llmm tests
 PYTHON_PATHS := train_gpt2.py profile_gpt2.py llmm_pkg.py max_gpt2_common.py infer_gpt2_max_graph.py \
                 infer_gpt2_max_eager.py scripts tests data
 LATEX_SOURCES := docs/backprop.tex
@@ -55,7 +56,7 @@ PROFILE_BIN_BF16 := build/profile_gpt2_bf16
 # quant-opt all landed; gate: make verify-fp8-grads).
 PROFILE_BIN_FP8 := build/profile_gpt2_fp8
 # fp4 (NVFP4) build (-D LLMM_PRECISION=fp4, docs/ai/fp4_training_recipes_
-# research.md). GPU-only, same policy as bf16/fp8. See build-fp4 above for
+# research.md). GPU-only, same policy as bf16/fp8. See build-fp4 below for
 # what's fp4 vs bf16 in this build (MLP fc/fc_proj of the middle blocks).
 PROFILE_BIN_FP4 := build/profile_gpt2_fp4
 # Separate binary built with -D LLMM_TRACE=1 so the per-thread kernel
@@ -111,8 +112,10 @@ PROFILE_NSYS_FLAGS := --force-overwrite true --trace=cuda,osrt,nvtx --sample=pro
 # separated so the CPU path builds/runs with no CUDA toolchain (e.g. on macOS).
 LLMC_DIR := third_party/llm.c
 LLMC_CPU_BIN := $(LLMC_DIR)/train_gpt2
-LLMC_GPU_BIN := $(LLMC_DIR)/train_gpt2cu          # bf16 CUDA build
-LLMC_FP32_GPU_BIN := $(LLMC_DIR)/train_gpt2fp32cu  # fp32 CUDA build
+# bf16 and fp32 CUDA builds. (No trailing comments on these lines: make keeps
+# the spaces before a `#` as part of the value.)
+LLMC_GPU_BIN := $(LLMC_DIR)/train_gpt2cu
+LLMC_FP32_GPU_BIN := $(LLMC_DIR)/train_gpt2fp32cu
 BENCH_SCRIPT := scripts/benchmark_train.py
 # Benchmark hyperparameters, fed to every config (Mojo, llm.c CPU+CUDA, PyTorch)
 # so the bars stay apples-to-apples. Override on the command line, e.g.
@@ -133,7 +136,6 @@ BENCH_COOLDOWN_S ?= 30
 BENCH_ARGS := --batch-size $(BENCH_B) --seq-len $(BENCH_T)
 HAVE_NVCC := $(shell command -v nvcc 2>/dev/null)
 # Detect Apple Silicon so make benchmark auto-selects the Metal path.
-IS_DARWIN := $(shell uname -s 2>/dev/null)
 IS_APPLE_SILICON := $(shell [ "$$(uname -s)" = "Darwin" ] && [ "$$(uname -m)" = "arm64" ] && echo 1 || echo 0)
 # 1 when this host has an NVIDIA GPU. Mojo resolves has_nvidia_gpu_accelerator(),
 # and with it llmm/vendor.mojo's HAS_CUBLAS, from the build host, so cuBLAS-only
@@ -150,6 +152,9 @@ HAS_NVIDIA_GPU := $(shell \
   else echo 0; fi)
 
 SHELL := /bin/bash
+# A recipe that fails partway (an interrupted download, a build killed mid-link)
+# must not leave a file that the next `make` treats as up to date.
+.DELETE_ON_ERROR:
 
 # Every pixi call in this Makefile goes through $(PIXI) so -q is applied
 # globally. pixi 0.72.2 prints a deprecated-[system-requirements] warning box on
@@ -194,7 +199,7 @@ $(PIXI_STAMP):
         benchmark-collectives \
         stage-llmc profile-llmc-ncu profile-llmc-nsys \
         profile-llmc-fp32-ncu profile-llmc-fp32-nsys \
-        test test-cpu test-cuda test-python test-mojo test-fixtures rotary-reference smoke gate \
+        test test-cpu test-cuda test-python test-python-cuda test-python-metal test-metal test-mojo test-fixtures rotary-reference smoke gate \
         compare-llmc-cpu compare-llmm-cpu \
         verify verify-cpu verify-gpu verify-gpu-tf32 verify-gpu-qknorm-scale verify-init \
         docs docs-clean
@@ -394,7 +399,8 @@ data/.tinyshakespeare/tiny_shakespeare_train.bin:
 	$(PIXI) run python data/tinyshakespeare.py
 
 $(STARTER_PACK_FILES):
-	curl -fL -o $@ "$(STARTER_PACK_URL)/$@?download=true"
+	curl -fL -o $@.part "$(STARTER_PACK_URL)/$@?download=true"
+	mv $@.part $@
 
 # Writes git hook shims (respecting core.hooksPath, whatever it's set to) that
 # run `pixi -q run pre-commit run --hook-stage ...` per .pre-commit-config.yaml.
@@ -499,10 +505,9 @@ $(TRAIN_BIN_BF16): $(TRAIN_MOJO_SRC) $(LLMM_SOURCES)
 
 # fp8 mixed-precision training binary (GPU-only, same policy as bf16 — see the
 # bf16-build-needs-gpu-only-dispatch guard in train_gpt2.mojo, which also
-# gates fp8/fp4 off the CPU target). Chunk A of
-# docs/ai/fp8_training_design.md: -D LLMM_PRECISION=fp8 selects the bf16
-# storage/GEMM path unchanged (inert flag) until Chunks B/D/E wire the actual
-# fp8 GEMM. Reuses the bf16 runner script (BIN= override) — no run-specific
+# gates fp8/fp4 off the CPU target). -D LLMM_PRECISION=fp8 keeps bf16 storage
+# and routes the GEMM operands through fp8 (docs/ai/fp8_training_design.md).
+# Reuses the bf16 runner script (BIN= override) — no run-specific
 # hyperparameters live in the Makefile.
 TRAIN_BIN_FP8 := build/train_gpt2_fp8
 
@@ -604,8 +609,7 @@ $(PROFILE_BIN_BF16): $(PROFILE_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES)
 	@mkdir -p build
 	$(PIXI) run mojo build -D WORLD_SIZE=$(WORLD_SIZE) -D LLMM_BF16=1 $(MOJO_INCLUDES) $(MOJO_LINK_FLAGS) $(MOJO_DEFINES) -o $(PROFILE_BIN_BF16) $(PROFILE_MOJO_SRC)
 
-# fp8 build of the profiling harness (see build-fp8 above for the Chunk A
-# inert-flag caveat).
+# fp8 build of the profiling harness (see build-fp8 above).
 build-profile-fp8: $(PROFILE_BIN_FP8)
 
 $(PROFILE_BIN_FP8): $(PROFILE_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES)
@@ -675,8 +679,7 @@ infer-max-graph: build-mojo
 infer-max-eager: build-mojo
 	$(PIXI) run python infer_gpt2_max_eager.py $(ARGS)
 
-# fp8 build of the inference binary (see build-fp8 above for the Chunk A
-# inert-flag caveat). FP8/FP4 load the bf16 checkpoint (storage stays bf16).
+# fp8 build of the inference binary (see build-fp8 above). FP8/FP4 load the bf16 checkpoint (storage stays bf16).
 build-infer-fp8: $(INFER_BIN_FP8)
 
 $(INFER_BIN_FP8): $(INFER_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES)
@@ -929,7 +932,9 @@ build-llmc-cpu: $(LLMC_DIR)/train_gpt2.c
 	$(MAKE) -C $(LLMC_DIR) train_gpt2
 
 # CUDA reference. Skipped with a notice when no nvcc is present (e.g. macOS).
-# NO_MULTI_GPU=1 drops the NCCL dependency; the sed makes one CUDA-13 API call
+# Builds both precisions: benchmark-gpu and profile-llmc-fp32-* need
+# train_gpt2fp32cu, and the benchmark harness drops an arm whose binary is
+# missing instead of failing. NO_MULTI_GPU=1 drops the NCCL dependency; the sed makes one CUDA-13 API call
 # (cudaMemAdvise, in a dead OOM-fallback path) compile against the newer
 # cudaMemLocation signature without touching the committed submodule history.
 build-llmc-gpu: $(LLMC_DIR)/train_gpt2.c
@@ -940,7 +945,7 @@ else
 		sed -i.bak 's/cudaMemAdviseSetPreferredLocation, cudaCpuDeviceId)/cudaMemAdviseSetPreferredLocation, cudaMemLocation{cudaMemLocationTypeHost, 0})/' \
 			$(LLMC_DIR)/llmc/cuda_utils.cuh && rm -f $(LLMC_DIR)/llmc/cuda_utils.cuh.bak; \
 	fi
-	$(MAKE) -C $(LLMC_DIR) train_gpt2cu NO_MULTI_GPU=1
+	$(MAKE) -C $(LLMC_DIR) train_gpt2cu train_gpt2fp32cu NO_MULTI_GPU=1
 endif
 
 # Build both halves (GPU half self-skips without nvcc).
@@ -1134,7 +1139,7 @@ BENCH_COLL_OUT ?= zero/bench/bench_collectives_world$(BENCH_COLL_WORLD).json
 benchmark-collectives: | $(PIXI_STAMP)
 	@mkdir -p build zero/bench
 	$(PIXI) run mojo build -D WORLD_SIZE=$(BENCH_COLL_WORLD) $(MOJO_INCLUDES) $(MOJO_LINK_FLAGS) -o $(BENCH_COLL_BIN) bench_collectives.mojo
-	@set -e; \
+	@set -eo pipefail; \
 	export LLMM_BENCH_GIT_SHA="$$(git rev-parse HEAD 2>/dev/null || echo unknown)"; \
 	export LLMM_BENCH_HOST="$$(hostname)"; \
 	export LLMM_BENCH_GENERATED="$$(date -u +%Y-%m-%dT%H:%M:%SZ)"; \
@@ -1148,8 +1153,13 @@ benchmark-collectives: | $(PIXI_STAMP)
 		echo "==> $(BENCH_COLL_BIN)  (no BENCH_COLL_GPUS set; using all visible GPUs)"; \
 		$(BENCH_COLL_BIN) | tee $(BENCH_COLL_OUT).log; \
 	fi
-	@grep -o 'BENCH_JSON: .*' $(BENCH_COLL_OUT).log | sed 's/^BENCH_JSON: //' > $(BENCH_COLL_OUT) || true
-	@echo "==> wrote $(BENCH_COLL_OUT)"
+	@grep -o 'BENCH_JSON: .*' $(BENCH_COLL_OUT).log | sed 's/^BENCH_JSON: //' > $(BENCH_COLL_OUT).tmp || true; \
+	if [ -s $(BENCH_COLL_OUT).tmp ]; then \
+		mv $(BENCH_COLL_OUT).tmp $(BENCH_COLL_OUT); echo "==> wrote $(BENCH_COLL_OUT)"; \
+	else \
+		rm -f $(BENCH_COLL_OUT).tmp; \
+		echo "error: the bench printed no BENCH_JSON line; $(BENCH_COLL_OUT) left untouched" >&2; exit 1; \
+	fi
 
 # Apple Silicon Metal GPU benchmark: llm.mojo vs PyTorch MPS vs MLX, fp32+bf16.
 # 6 arms in one graph, mirroring how benchmark-gpu combines fp32+bf16 for NVIDIA.
@@ -1495,10 +1505,8 @@ test-mojo: | $(PIXI_STAMP)
 		echo "No mojo tests found, skipping."; \
 	fi
 
-# Sequential: parallel (-n 6 --dist loadfile) measured only ~10% faster at
-# best and slower under any other load — MAX compiles are already
-# multi-threaded, so workers oversubscribe the cores. Measurements in
-# tests/conftest.py. Compiled models persist in tests/.mef_cache (see
+# Runs under pytest-xdist (-n auto; the choice and its measurements are in
+# tests/conftest.py). Compiled models persist in tests/.mef_cache (see
 # tests/_max_bridge.py): warm runs take seconds, and only a kernel-source
 # change pays compiles again.
 # CPU custom-op execute SIGSEGVs while another MAX process (a trainer) runs on
@@ -1516,7 +1524,7 @@ test-mojo: | $(PIXI_STAMP)
 # tests pass, so each failed retry lowers the bar to its own failure count),
 # and the verdict reports the first run's collected count. Logs: build/test-python/{run1,retry}.log.
 test-python: build-mojo
-	@if pgrep -f 'build/train_gpt2' >/dev/null 2>&1; then \
+	@if pgrep -f 'build/train_gpt[2]' >/dev/null 2>&1; then \
 		echo "WARNING: a train_gpt2 process is running — CPU custom-op tests"; \
 		echo "  will segfault until it exits (docs/ai/max_cpu_custom_op_crash_2026-07-24.md)"; \
 	fi; \
