@@ -130,7 +130,7 @@ def write_datafile(
     print(
         f"Writing {len(tokens):,} tokens to {filename} ({num_bytes:,} bytes) in the {model_desc} format"
     )
-    with open(filename, "wb") as f:
+    with atomic_output(filename, "wb") as f:
         f.write(header.tobytes())
         f.write(tokens_np.tobytes())
     print(f"Wrote {filename}")
@@ -197,7 +197,7 @@ def write_evalfile(filename: str, datum: list[dict[str, Any]]) -> None:
     print(
         f"Writing {len(datum):,} examples to {filename} ({num_bytes:,} bytes) in the eval format"
     )
-    with open(filename, "wb") as f:
+    with atomic_output(filename, "wb") as f:
         f.write(header.tobytes())
         f.write(stream_np.tobytes())
     print(f"Wrote {filename}")
