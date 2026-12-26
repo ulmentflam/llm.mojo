@@ -368,7 +368,7 @@ def main() raises:
     print("")
 
     # M = B*T. 8192 is B=8/T=1024 (the shape Team M measured memory at);
-    # 32768 is B=32/T=1024 (the production shape the campaign targets).
+    # 32768 is B=32/T=1024 (the production shape).
     run_tiles(8192, 1, 5, 20, ctx)
     run_tiles(8192, 2, 5, 20, ctx)
     run_tiles(8192, 4, 5, 20, ctx)

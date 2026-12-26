@@ -19,7 +19,7 @@ from std.sys import argv, exit
 from std.math import sqrt
 
 from max.gpu.host import DeviceContext
-from llmm.vendor import CPU_CTX_TARGET, GPU_CTX_TARGET
+from llmm.vendor import CPU_CTX_TARGET
 
 from train_gpt2 import GPT2, Parameters, ZERO_INIT_PROJ, _parameter_name
 

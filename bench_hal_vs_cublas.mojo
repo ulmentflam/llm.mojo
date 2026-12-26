@@ -59,15 +59,13 @@ Build and run (NVIDIA only; check nvidia-smi for a heavy tenant first):
   -D B1_QUICK=1  one short round per arm, for nsys kernel-name capture
 """
 
-from std.math import ceildiv, isfinite, nan
+from std.math import isfinite, nan
 from std.sys import size_of, is_defined
 from std.time import global_perf_counter_ns
-from std.memory import Pointer
 from layout import TileTensor
 from layout.layout import row_major
 from layout.tile_tensor import stack_allocation as tile_stack_allocation
 from layout.tensor_core import TensorCore, shape_16x8x16, shape_16x8x8
-from layout.tile_io import copy_dram_to_sram_async
 from layout.tile_async_copy import copy_dram_to_sram_async_ldmatrix
 from layout.swizzle import make_ldmatrix_swizzle
 from linalg.matmul import matmul
@@ -185,9 +183,12 @@ def hal_gemm_kernel[
     var smem = tile_stack_allocation[dt, address_space=AddressSpace.shared](
         row_major[SM_ELEMS]()
     )
-    var a_sm = TileTensor(smem.ptr, row_major[STAGES * A_ROWS, A_COLS]())
+    var a_sm = TileTensor(
+        smem.unsafe_ptr(), row_major[STAGES * A_ROWS, A_COLS]()
+    )
     var b_sm = TileTensor(
-        smem.ptr.unsafe_offset(A_ELEMS), row_major[STAGES * B_ROWS, B_COLS]()
+        smem.unsafe_ptr().unsafe_offset(A_ELEMS),
+        row_major[STAGES * B_ROWS, B_COLS](),
     )
 
     comptime MSHAPE = shape_16x8x16 if dt == DType.bfloat16 else shape_16x8x8
@@ -302,9 +303,9 @@ def hal_gemm_kernel[
                                         af, bf, acc.tile[1, CF](idx, 0)
                                     )
                                     comptime for e in range(CF):
-                                        acc.ptr[
+                                        acc.unsafe_ptr()[
                                             unsafe_offset=idx * CF + e
-                                        ] = r.ptr[unsafe_offset=e]
+                                        ] = r.unsafe_ptr()[unsafe_offset=e]
                                 else:
                                     var bf = mma.load_b(
                                         b_st.tile[MMA_K, 8](kk, wn * NI + ni)
@@ -313,9 +314,9 @@ def hal_gemm_kernel[
                                         af, bf, acc.tile[1, CF](idx, 0)
                                     )
                                     comptime for e in range(CF):
-                                        acc.ptr[
+                                        acc.unsafe_ptr()[
                                             unsafe_offset=idx * CF + e
-                                        ] = r.ptr[unsafe_offset=e]
+                                        ] = r.unsafe_ptr()[unsafe_offset=e]
                 else:
                     comptime for kk in range(BK // MMA_K):
                         comptime for mi in range(MI):
@@ -332,9 +333,9 @@ def hal_gemm_kernel[
                                         af, bf, acc.tile[1, CF](idx, 0)
                                     )
                                     comptime for e in range(CF):
-                                        acc.ptr[
+                                        acc.unsafe_ptr()[
                                             unsafe_offset=idx * CF + e
-                                        ] = r.ptr[unsafe_offset=e]
+                                        ] = r.unsafe_ptr()[unsafe_offset=e]
                                 else:
                                     var bf = mma.load_b(
                                         b_st.tile[MMA_K, 8](kk, wn * NI + ni)
@@ -343,9 +344,9 @@ def hal_gemm_kernel[
                                         af, bf, acc.tile[1, CF](idx, 0)
                                     )
                                     comptime for e in range(CF):
-                                        acc.ptr[
+                                        acc.unsafe_ptr()[
                                             unsafe_offset=idx * CF + e
-                                        ] = r.ptr[unsafe_offset=e]
+                                        ] = r.unsafe_ptr()[unsafe_offset=e]
             barrier()
 
     # Epilogue. The m16n8 accumulator layout gives lane l rows l/4 and l/4+8,
@@ -362,15 +363,15 @@ def hal_gemm_kernel[
         comptime for ni in range(NI):
             comptime idx = (mi + ni * MI) if FRAG_API else (mi * NI + ni)
             var lo = SIMD[DType.float32, 2](
-                acc.ptr[unsafe_offset=idx * CF],
-                acc.ptr[unsafe_offset=idx * CF + 1],
+                acc.unsafe_ptr()[unsafe_offset=idx * CF],
+                acc.unsafe_ptr()[unsafe_offset=idx * CF + 1],
             ).cast[dt]()
             var hi = SIMD[DType.float32, 2](
-                acc.ptr[unsafe_offset=idx * CF + 2],
-                acc.ptr[unsafe_offset=idx * CF + 3],
+                acc.unsafe_ptr()[unsafe_offset=idx * CF + 2],
+                acc.unsafe_ptr()[unsafe_offset=idx * CF + 3],
             ).cast[dt]()
             comptime if STAGED_EPI:
-                var q = smem.ptr.unsafe_offset(
+                var q = smem.unsafe_ptr().unsafe_offset(
                     (lr + mi * 16) * CS_LD + lc + ni * 8
                 )
                 q.unsafe_store[width=2](lo)
@@ -389,7 +390,9 @@ def hal_gemm_kernel[
             var r = e // BN
             var col = e % BN
             gbase.unsafe_offset(r * N + col).unsafe_store[width=VEC](
-                smem.ptr.unsafe_offset(r * CS_LD + col).unsafe_load[width=VEC]()
+                smem.unsafe_ptr()
+                .unsafe_offset(r * CS_LD + col)
+                .unsafe_load[width=VEC]()
             )
             e += NTHREADS * VEC
 
@@ -484,7 +487,7 @@ def linalg_matmul_static[
     b: ImmutKernelPtr[dt],
     ctx: DeviceContext,
 ) raises:
-    """linalg.matmul[transpose_b=True] on compile-time-shaped tensors."""
+    """Run linalg.matmul[transpose_b=True] on compile-time-shaped tensors."""
     matmul[transpose_b=True](
         TileTensor(c, row_major[SM, SN]()),
         TileTensor(a, row_major[SM, SK]()),
@@ -628,13 +631,13 @@ def bench_shape[
                     row_major(M, N),
                 )
                 var aa = TileTensor(
-                    Span[Scalar[dt], ImmutAnyOrigin](
+                    Span[Scalar[dt], ImmAnyOrigin](
                         unsafe_ptr=ap.unsafe_offset(h * sa), length=sa
                     ),
                     row_major(K if TA else M, M if TA else K),
                 )
                 var bb = TileTensor(
-                    Span[Scalar[dt], ImmutAnyOrigin](
+                    Span[Scalar[dt], ImmAnyOrigin](
                         unsafe_ptr=bp.unsafe_offset(h * sb), length=sb
                     ),
                     row_major(N if TB else K, K if TB else N),
@@ -659,11 +662,11 @@ def bench_shape[
                 row_major(nb, M, N),
             )
             var aa = TileTensor(
-                Span[Scalar[dt], ImmutAnyOrigin](unsafe_ptr=ap, length=nb * sa),
+                Span[Scalar[dt], ImmAnyOrigin](unsafe_ptr=ap, length=nb * sa),
                 row_major(nb, K if TA else M, M if TA else K),
             )
             var bb = TileTensor(
-                Span[Scalar[dt], ImmutAnyOrigin](unsafe_ptr=bp, length=nb * sb),
+                Span[Scalar[dt], ImmAnyOrigin](unsafe_ptr=bp, length=nb * sb),
                 row_major(nb, N if TB else K, K if TB else N),
             )
             batched_matmul[transpose_b=TB](cc, aa, bb, context=ctx)

@@ -1,6 +1,6 @@
 from std.collections import Array, List
 from std.time import perf_counter_ns
-from std.sys import exit, argv, has_accelerator, get_defined_int
+from std.sys import exit, argv, has_accelerator
 from std.os import getenv
 from std.sys.info import size_of
 
@@ -22,18 +22,16 @@ from train_gpt2 import (
     ROTARY,
     ParameterTensors,
     QK_NORM,
+    UNTIED_HEAD,
     _ffmt,
 )
 
-# Untied LM head (docs/ai/untied_lm_head_design_2026-10-30.md, slice S1/S2):
+# Untied LM head (docs/ai/untied_lm_head_design_2026-10-30.md):
 # -D LLMM_UNTIED_HEAD=1 compares 17 tensors (the 17th is `lm_head`, [V_p, C])
 # against the untied reference files written by `GPT2_UNTIED=1 train_gpt2.py`.
-# Redeclared here (same define as train_gpt2.mojo) so the default 16-tensor path
-# is textually untouched. The untied path needs slice S0 (17-tensor layout, the
-# version-13 model reader) to run; the 17th check itself is by buffer offset.
-# Only the plain untied build has a reference: untied + rotary / relu2 / QK-norm
-# is refused at compile time inside run_test.
-comptime UNTIED_HEAD = get_defined_int["LLMM_UNTIED_HEAD", 0]() != 0
+# The 17th check is by buffer offset (the head is the tail of the 17-tensor
+# layout). Only the plain untied build has a reference: untied + rotary /
+# relu2 / QK-norm is refused at compile time inside run_test.
 comptime NUM_CHECKED_TENSORS = 17 if UNTIED_HEAD else 16
 comptime MODEL_FILE = "gpt2_124M_untied.bin" if UNTIED_HEAD else "gpt2_124M.bin"
 
@@ -54,7 +52,7 @@ comptime SIZEOF_FLOAT = size_of[DType.float32]()
 # In pretty, the gradient and loss-trajectory counters redraw in place on a
 # terminal. A failing check always prints its full detail; LLMM_LOG_LEVEL=
 # verbose adds a line per tensor and per trajectory step, and debug adds the
-# element dumps and first logits this gate used to print unconditionally.
+# element dumps and first logits.
 def _row(log: Log, label: String, body: String) -> String:
     return "  " + log.style.dim(pad_right(label, 11)) + body
 
@@ -531,23 +529,17 @@ def run_test[
     # 5.2700086). The generator asserts this and refuses to emit a list if it
     # ever stops holding.
     #
-    # The previous list (step 0 = 5.2678394) came from train_gpt2.py while its
-    # LayerNorm used the unbiased (N-1) variance, which puts PyTorch ~2e-3 off
-    # GPT-2 (and off llmm, which uses the population variance). The 0.02-0.3
-    # per-step misses `make verify` used to print were a second problem: a
-    # debug state left by an older train_gpt2.py held a different first batch
-    # (stored loss 5.354448) than the one the list was generated on. With the
-    # LayerNorm fixed and the state regenerated, PyTorch and this trainer agree
-    # to ~2e-4 per step.
+    # Two things must hold for the list to match. train_gpt2.py's LayerNorm
+    # must use the population variance, as GPT-2 and llmm do: the unbiased
+    # (N-1) variance puts PyTorch ~2e-3 off (step 0 = 5.2678394). And the debug
+    # state must be the one the list was generated on: a state holding a
+    # different first batch (stored loss 5.354448) misses by 0.02-0.3 per
+    # step. With both right, PyTorch and this trainer agree to ~2e-4 per step.
     #
     # These numbers come from PyTorch and must ONLY ever come from PyTorch.
     # Regenerating them from this trainer's own output would make the check
     # compare the implementation against itself -- green forever, testing
-    # nothing. The previous list was produced by a script at a /Users/... path
-    # that was never in this repo; it claimed step 0 was 5.354 while the
-    # reference file said 5.2678394, so every one of these ten steps reported
-    # LOSS MISMATCH on every commit, and `make verify-gpu` exited 1 for
-    # everyone. See scripts/gen_expected_losses.py for the full story.
+    # nothing. See scripts/gen_expected_losses.py for how they are produced.
     var expected_losses: List[Float32]
     comptime if ROTARY and QK_NORM:
         # QK-norm + rotary (norm first, then rotary, as modded-nanogpt), from
@@ -583,7 +575,7 @@ def run_test[
             3.0682621002197266,
         ]
     elif QK_NORM:
-        # W7: the QK-norm reference model (default attention scale), from
+        # The QK-norm reference model (default attention scale), from
         # scripts/gen_expected_losses.py run with GPT2_QK_NORM=1.
         expected_losses = [
             5.722967147827148,
@@ -1064,8 +1056,8 @@ def run_test[
                 # lm_head is the LAST tensor (index 16, design section 3.3), so
                 # its gradient is the tail of the contiguous buffers. Addressed
                 # by offset so this file needs no `Parameters.lm_head` field and
-                # the tied build compiles unchanged. Requires S0 to make
-                # model.num_parameters count the head (it does by construction).
+                # the tied build compiles unchanged. model.num_parameters
+                # counts the head in the untied build.
                 var head_off = model.num_parameters - V_p * C
                 gradoks[16] = check_tensor(
                     ctx,

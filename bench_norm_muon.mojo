@@ -21,7 +21,7 @@ from bench_rowwise import (
     WARM,
 )
 from llmm.global_norm import global_norm_squared_gpu, global_norm_aggregate_gpu
-from llmm.muon import muon_momentum_gpu, muon_zero_gpu
+from llmm.muon import muon_momentum_gpu
 
 
 def gn_once[

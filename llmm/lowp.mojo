@@ -922,8 +922,8 @@ def fp8_static_scale[site: StaticString, role: StaticString]() -> Float32:
     the same site tags `train_gpt2.mojo`'s `Fp8State`/`matmul_fwd_lowp`/
     `matmul_bwd_lowp` call sites already use. Comptime-resolved (both
     `site`/`role` are compile-time `StaticString`s at every call site, since
-    they come from `Fp8State.__init__`'s unrolled per-site `comptime if
-    LOWP_ENABLED:` loop body over a fixed set of literal site names) so this
+    they come from `Fp8State.__init__`'s unrolled per-site
+    `comptime if` loop body over a fixed set of literal site names) so this
     compiles down to a single constant, not a runtime string-compare chain.
     """
 

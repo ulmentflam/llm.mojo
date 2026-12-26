@@ -1,7 +1,7 @@
 # ===----------------------------------------------------------------------=== #
 # amax.mojo — GPU amax reduction + delayed per-tensor (fp8) scaling state.
 #
-# GPU-only, unconditionally. Callers gate on LOWP_ENABLED and
+# GPU-only, unconditionally. Callers gate on the build precision and
 # is_gpu[target]() (AArch64 codegen crashes if any cpu target is
 # instantiated under low precision). Do not add a CPU path here — the gate
 # is the caller's.
