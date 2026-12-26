@@ -132,7 +132,6 @@ def main():
             "FAIL: untied file size", len(ub), "!= tied", len(tb), "+ head", head_bytes
         )
         ok = False
-    body = ub[1024 : len(tb)]
     if ub[: len(tb)][1024:] != tb[1024:]:
         print("FAIL: 16-tensor prefix of the model file differs")
         ok = False
@@ -141,7 +140,6 @@ def main():
     if ub[len(tb) :] != tb[1024 : 1024 + head_bytes]:
         print("FAIL: idle head block is not a copy of the trained wte")
         ok = False
-    del body
 
     # State: header (1024 B) + m + v; compare the 16-tensor prefix of each.
     tsb = open(os.path.join(work, "tied", f"state_{STEPS}_0.bin"), "rb").read()

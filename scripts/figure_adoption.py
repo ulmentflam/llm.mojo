@@ -50,11 +50,11 @@ PREFIX = "adoption_"
 BASE = "w1_base"
 NOISE = 0.02  # single-seed, 300-step val noise band (plan doc section 1)
 QK_CAP = 8.0
-# Arms whose ms/step the coordinator knows were measured while another job shared
+# Arms whose ms/step is known to have been measured while another job shared
 # the GPU. Empty unless the ledger says so; the script also flags unstable step
 # times from the log itself (see unstable()).
 # The plan doc's section 6 records that w7_qknorm and w8_rotary shared the GPU
-# with a verifier compile for part of their runs.
+# with a compile job for part of their runs.
 CONTAMINATED: set[str] = {"w7_qknorm", "w8_rotary"}
 
 # stem -> (item, label, flags, note). Item key is also the colour/marker key.

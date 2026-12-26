@@ -41,6 +41,7 @@ from scripts.benchmark_train import (  # noqa: E402
     GRID_COLOR,
     TEXT_GRAY,
     TEXT_INK,
+    _slug,
 )
 
 FIGURES = os.path.join(ROOT, "figures")
@@ -52,12 +53,6 @@ SRC = os.path.join(
 # point falls on. Blue = vocab-parallel moves less; orange = it moves more.
 COLOR_WIN = "#2a78d6"
 COLOR_LOSE = "#eb6834"
-
-
-def _slug(s):
-    import re
-
-    return re.sub(r"[^A-Za-z0-9.]+", "-", s).strip("-") or "x"
 
 
 def load():

@@ -3,13 +3,13 @@
 
 Usage: compare_grad_dumps.py <dir_test> <dir_ref> [--csv out.csv]
 
-Implements the coordinator-ACCEPTED recalibrated gradient gate from Chunk E's
-compounding investigation (docs/ai/low_precision_gotchas.md, section E5) --
+Implements the recalibrated gradient gate from the compounding investigation
+(docs/ai/low_precision_gotchas.md, section E5) --
 NOT the original flat `cos>0.99 && relL2<0.1` per-tensor gate, which is
 structurally unsatisfiable for a real fp8 training step whose gradients
-traverse up to ~12 fp8 GEMMs (see MEMORY.md `weak-gates-overrule-nothing`).
+traverse up to ~12 fp8 GEMMs.
 
-Four criteria, ALL must pass for the overall gate to PASS:
+Five criteria, ALL must pass for the overall gate to PASS:
   (a) per-tensor cosine floor > 0.93 for EVERY tensor -- catches gradient-
       direction reversal, the true optimizer-health failure a real bug causes.
   (b) relL2 envelope (aggregate, not per-tensor pass/fail): median < 0.20,

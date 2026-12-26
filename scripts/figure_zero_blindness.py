@@ -22,7 +22,7 @@ includes and the in-process accounting does not cancels exactly in the
 difference, so the two instruments become directly comparable and every
 `nvidia-smi` bar lands exactly on a 256 MiB gridline.
 
-Data: Team M's pre-change world-2 baseline (`LLMM_MEM_REPORT`), measured on
+Data: the pre-change world-2 baseline (`LLMM_MEM_REPORT`), measured on
 workstation-max. This script only renders; it runs nothing.
 
 Usage:
@@ -42,6 +42,7 @@ from scripts.benchmark_train import (  # noqa: E402
     GRID_COLOR,
     TEXT_GRAY,
     TEXT_INK,
+    _slug,
 )
 
 FIGURES = os.path.join(ROOT, "figures")
@@ -52,7 +53,7 @@ FIGURES = os.path.join(ROOT, "figures")
 COLOR_EXACT = "#2a78d6"  # blue  -- the trainer's own byte-exact accounting
 COLOR_SMI = "#eb6834"  # orange -- nvidia-smi
 
-# The CUDA caching allocator's commit granularity, in MiB. Team M observed
+# The CUDA caching allocator's commit granularity, in MiB. We observed
 # every one of the 16 driver readings in this baseline to be an exact
 # integer multiple of this -- not one fell off the grid.
 COMMIT_MIB = 256
@@ -66,12 +67,6 @@ STAGE_LABELS = {
 
 SRC_SMALL = os.path.join(ROOT, "zero", "bench", "bench_zero_world2.json")
 SRC_LARGE = os.path.join(ROOT, "zero", "bench", "bench_zero_world2_b8t1024.json")
-
-
-def _slug(s):
-    import re
-
-    return re.sub(r"[^A-Za-z0-9.]+", "-", s).strip("-") or "x"
 
 
 def _gpu_token(name):

@@ -4,7 +4,7 @@ reference debug state, with test_gpt2.mojo's per-tensor criterion
 (maxdiff <= atol + rtol*ref_maxabs, and the L2 norm within a factor of 3)
 plus a relative L2 error bound, global and per vocab row.
 
-Usage: check_dump_lm_head.py <dump_dir> [debug_state.bin]
+Usage: check_dump_lm_head.py <dump_dir> [debug_state.bin [n_grad_floats]]
 Pure stdlib (no numpy): the system python is enough.
 """
 

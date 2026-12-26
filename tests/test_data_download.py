@@ -9,8 +9,8 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "data"))
 
-import hellaswag  # noqa: E402
-import utils  # noqa: E402
+import hellaswag
+import utils
 
 
 class _FakeResponse:
