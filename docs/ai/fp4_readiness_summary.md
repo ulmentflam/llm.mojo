@@ -1,3 +1,5 @@
+> **Status: pre-implementation research. FP8 and NVFP4 training have since landed; what was built and what went wrong is in [`low_precision_gotchas.md`](low_precision_gotchas.md). Kept as historical record.**
+
 # FP4 Training Readiness for llm.mojo — Executive Summary
 
 This document synthesizes the FP4 research campaign into a go/no-go decision framework for the maintainer. Two companion documents provide depth: [`fp4_modular_support_research.md`](fp4_modular_support_research.md) covers toolchain and hardware support; [`fp4_training_recipes_research.md`](fp4_training_recipes_research.md) covers stabilization numerics and recipe. **Do not build FP4 without reading the small-model caveats in §4 and the mandatory recipes in §3.**
@@ -134,6 +136,6 @@ The empirical dispatch probe has **completed with a CONFIRMED verdict**: cuBLASL
 
 **FP4 training build campaign is now underway** on branch `goal3b/fp4-training`, starting with Hadamard + NVFP4 quantize kernels. The campaign rides on the FP8 shared dtype-generic scaling infrastructure currently being built on branch `goal2/fp8-training`. Key dependency: device-side stochastic rounding RNG and per-layer precision routing must coordinate with FP8 pipeline infrastructure.
 
----
+## AI use statement
 
 Written with AI assistance (Claude Code / Haiku agent), directed by Evan Owen.

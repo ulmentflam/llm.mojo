@@ -1,3 +1,5 @@
+> **Status: implemented. The design below is kept as written; the later sections of this document record what landed and how it was verified.**
+
 # Untied LM head (W9): design + slice plan (2026-10-30)
 
 Work item W9 of [`modded_nanogpt_adoption_plan_2026-10-30.md`](modded_nanogpt_adoption_plan_2026-10-30.md):

@@ -329,3 +329,7 @@ Key source anchors: `llmm/matmul.mojo:39-57` (broken lock), `:3494-3647`
 (`matmul_bwd_lowp`), `:3604` (E5M2 quantize site), `:1402-1427` (DGELU),
 `llmm/amax.mojo:536-550`, `llmm/lowp.mojo:722-831`, `llmm/memory.mojo:73-111`,
 `train_gpt2.mojo:4965` (pre-step-1 barrier), `:5395-5404` (rank spawn).
+
+## AI use statement
+
+Written with AI assistance (Claude Code), directed by Evan Owen.

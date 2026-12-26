@@ -1,3 +1,5 @@
+> **Status: the gap analysed here has since been closed. Current numbers are in the README's Single GPU table and [`ai_assisted_optimizations_and_benchmarks.md`](ai_assisted_optimizations_and_benchmarks.md); kept as historical record.**
+
 # fp32-parity static gap analysis (2026-07-10)
 
 Read-only source analysis of why `llm.mojo` fp32 (417.72 ms/step, B=4 T=1024,
@@ -225,6 +227,6 @@ dbias reduction, memset elimination, LN-backward fusion, dead-alloc removal)
 was confirmed dtype-generic by static reading and already benefits the fp32
 build today.
 
----
+## AI use statement
 
 Written with AI assistance (Claude Code / Sonnet agent), directed by Evan Owen.

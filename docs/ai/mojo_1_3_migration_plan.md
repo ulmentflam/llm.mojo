@@ -1,3 +1,5 @@
+> **Status: executed. Outcome and evidence are in [`mojo_1_3_migration.md`](mojo_1_3_migration.md) and the `structured_kernels_*.md` reports; this plan is kept as written, with bracketed corrections.**
+
 # Mojo 1.3.0 / MAX 26.8 + structured kernels: migration plan
 
 Plan for moving `llm.mojo` from Mojo 1.2.0 / MAX 26.7 to **Mojo 1.3.0 / MAX

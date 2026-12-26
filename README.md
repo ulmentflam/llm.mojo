@@ -61,9 +61,9 @@ curl -fsSL https://pixi.sh/install.sh | sh
 ### Step 3: Install Dependencies and Git Hooks
 
 Quick setup: pixi environment + git `pre-commit`/`pre-push` hooks (which run
-`make lint` and `make check` respectively; see `make install-hooks`; requires
-[pre-commit](https://pre-commit.com/) to already be on your `PATH`, and is
-skipped, not fatal, if not found):
+`make lint` and `make check` respectively; see `make install-hooks`.
+[pre-commit](https://pre-commit.com/) comes from the pixi environment, so
+nothing extra needs to be on your `PATH`):
 
 ```bash
 make install
@@ -190,7 +190,7 @@ Val loss vs step for the three arms (left: 600 steps x 3 seeds; middle: 2000 ste
 
 The follow-up campaign ranked nine modded-nanogpt ideas on the tuned-Muon recipe at 300 steps (single seed, so differences under about 0.02 are noise): a zero-warmup linear-cooldown (WSD) schedule is the largest gain, rotary embeddings are second, QK-norm helps and bounds the attention logit, the AdamW-range learning rate has to stay at the shared rate, and the rest sit inside the noise band. Nothing becomes a default without three seeds. Details in [`docs/ai/modded_nanogpt_adoption_results_2026-10-30.md`](docs/ai/modded_nanogpt_adoption_results_2026-10-30.md); reproduce with `make figure-adoption`.
 
-Three-seed confirmation of the recommended recipe (WSD cooldown, momentum ramp, rotary, QK-norm; 600 steps, init seeds 42/1/2, same setup as the table above but with `-c 0.1 -gc 1.0`): val loss at step 600 is 4.346 for the campaign base and 4.095 for the combined recipe, a gain of 0.250 (per seed 0.246 to 0.256) against seed spreads of 0.010 (base) and 0.003 (combined). The gain is smaller than the sum of the 300-step single-item gains, and the recipe costs about 6% step time measured interleaved with the base before the row passes were fused (fusing saves about 1.7% on an idle GPU; still no fresh idle base in the same session). Reproduce with `make figure-adoption-seeds`; details and per-seed table in the [results doc](docs/ai/modded_nanogpt_adoption_results_2026-10-30.md).
+Three-seed confirmation of the recommended recipe (WSD cooldown, momentum ramp, rotary, QK-norm; 600 steps, init seeds 42/1/2, same setup as the table above but with `-c 0.1 -gc 1.0`): val loss at step 600 is 4.346 for the base recipe and 4.095 for the combined recipe, a gain of 0.250 (per seed 0.246 to 0.256) against seed spreads of 0.010 (base) and 0.003 (combined). The gain is smaller than the sum of the 300-step single-item gains, and the recipe costs about 6% step time measured interleaved with the base before the row passes were fused (fusing saves about 1.7% on an idle GPU; still no fresh idle base in the same session). Reproduce with `make figure-adoption-seeds`; details and per-seed table in the [results doc](docs/ai/modded_nanogpt_adoption_results_2026-10-30.md).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="figures/modded_nanogpt_adoption_seeds_2026-10-31_dark.png">
@@ -206,7 +206,7 @@ Headline run: the same recipe at the full 524,288 tokens/step (one seed, `-x 570
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="figures/modded_nanogpt_adoption_2026-10-30_dark.png">
-  <img alt="modded-nanogpt adoption campaign: val loss per arm, delta vs base, W1 ladder, QK-norm logit, loss vs step time" src="figures/modded_nanogpt_adoption_2026-10-30.png">
+  <img alt="modded-nanogpt adoption campaign: val loss per arm, delta vs base, schedule ladder, QK-norm logit, loss vs step time" src="figures/modded_nanogpt_adoption_2026-10-30.png">
 </picture>
 
 Step time is within a few percent across arms (median 3.88-4.01 s/step over all twelve runs; at
@@ -252,6 +252,24 @@ repo's `.autosentry/autosentry.yaml`, `scripts/run_train_gpt2_bf16.sh`, and
 [`docs/ai/gpt2_124m_fineweb_training_run.md`](docs/ai/gpt2_124m_fineweb_training_run.md)
 for a full worked example.
 
+## Repository layout
+
+| Path | What it is |
+|---|---|
+| `train_gpt2.mojo` | The trainer: model, forward, backward, optimizer step, ZeRO, CLI (`./build/train_gpt2 -h`) |
+| `test_gpt2.mojo` | `make verify`: activations, 16 gradient tensors and a 10-step loss trajectory against the PyTorch reference |
+| `infer_gpt2.mojo` | Generation, HellaSwag eval (`make eval`) and `--loss` from a `.bin`, a `.safetensors` or the Hub |
+| `train_gpt2.py` | PyTorch reference; writes the debug-state files `make verify` compares against |
+| `llmm/` | One module per layer or kernel family (`attention`, `matmul`, `layernorm`, `softmax`, `adamw`, `muon`, ...), plus `zero.mojo` (multi-GPU collectives), `lowp.mojo` / `nvfp4_quant.mojo` (FP8 / NVFP4), `log.mojo` / `term.mojo` (run output) |
+| `llmm/hal/` | hal (hardware abstraction layer): tile I/O, MMA, pipelines, reducers, launch geometry, tracing and a tile GEMM, written once for NVIDIA, Metal and CPU. Flash attention is built on it |
+| `tests/` | `test_*.mojo` (`make test-mojo`) and `test_*.py` (`make test-python`, kernel-by-kernel equivalence against PyTorch); `tests/mac/` is the Apple probe pack (`make mac-probes`) |
+| `bench_*.mojo`, `profile_gpt2.*` | Micro-benchmarks and profiling harnesses (compiled by `make compile-rest`) |
+| `scripts/` | Benchmark, figure, export and log tooling (`train_log.py` reads any run log) |
+| `zero/` | ZeRO stage configs and benchmark output ([`zero/README.md`](zero/README.md)) |
+| `data/` | Dataset download and tokenization scripts |
+| `docs/ai/` | Campaign reports and bug write-ups for the AI-assisted work ([index](docs/ai/README.md)) |
+| `third_party/llm.c` | Karpathy's llm.c (git submodule), the benchmark baseline |
+
 ## Benchmarks
 
 Benchmark Results: (NVIDIA DGX Spark)
@@ -276,6 +294,8 @@ Official run on the GB10 (B=4, T=1024, 40 steps with the first 5 dropped as warm
 > **TF32 note**: llm.mojo's fp32 GPU GEMMs now use TF32 tensor cores by default (`CUBLAS_COMPUTE_32F_FAST_TF32`), matching llm.c's fp32 behavior: its fp32 build auto-enables TF32 on any compute-capability-8.0+ GPU, so the fp32 rows above are TF32-vs-TF32. Build with `-D LLMM_NO_TF32=1` to restore strict IEEE fp32 math (that is also what `make verify-gpu` gates on; the default TF32 path has its own gate, `make verify-gpu-tf32`).
 
 > **Backward-kernel note**: the fp32 result above rests on two backward-pass optimizations layered on top of TF32: a redesigned fused LN-backward (one register-accumulating kernel plus a block-per-channel finalize, replacing 4 launches per invocation; −6.9 ms fp32 / −3.1 ms bf16 kernel-family time) and a fused, 128-bit-vectorized matmul dbias reduction (−1.5 ms fp32 / −1.0 ms bf16). Both are gated by the full verify battery above.
+
+> **Flash attention note**: the table above predates flash attention. On the GB10 the default attention is now a FlashAttention-2 forward and backward built on `llmm/hal/` (no `[B, nh, T, T]` probability tensor is stored); in paired, interleaved runs on a shared GPU the trainer step is 0.718× (bf16) and 0.712× (fp32) of the cuBLAS GEMM-attention route the table measured. The official six-arm table has not been re-run on an idle GPU since, so the absolute numbers above are the GEMM route's. sm_120 and Metal keep the GEMM route (hal measured slower on an M4 Max); `-D LLMM_GEMM_ATTENTION=1` restores it on the GB10. See [`docs/ai/structured_kernels_flash_attention.md`](docs/ai/structured_kernels_flash_attention.md) and [`docs/ai/structured_kernels_hal.md`](docs/ai/structured_kernels_hal.md).
 
 ### Multi-GPU (ZeRO stages 0-3)
 
@@ -309,7 +329,7 @@ Step-time measurement (B=4, T=1024, checkpoint-init tinyshakespeare, 2 rounds wi
 | FP8 (e4m3/e5m2) | 146.6 | 1.09× slower | median 0.57% | `make build-fp8` |
 | NVFP4 (e2m1) | 154.3 | 1.14× slower | median 0.89% | `make build-fp4` |
 
-The 2026-07-10/11 optimization campaign (coalesced/fused quantize-transpose kernels, persistent fp8 weight-transpose caching, dual-output quantize, fused tiled RHT-prep for NVFP4) cut FP8 from 150.5 to 146.6 ms and NVFP4 from 184.2 to 154.3 ms at this scale. It pays off harder at width: at the 774M-class `d36` config FP8 is now ~12% *faster* than bf16 (0.878×), and NVFP4 reaches parity (1.002×). An optional calibrated static-scales mode (`-D LLMM_FP8_STATIC_SCALES=1`, default off) removes the per-step amax/scale-update kernels entirely. It shaves a further ~1.5% at 124M and ~3% at `d36` (0.853×), at the cost of per-config offline calibration. See the A1 writeup and the final campaign scoreboard in `docs/ai/ai_assisted_optimizations_and_benchmarks.md`.
+The 2026-07-10/11 optimization campaign (coalesced/fused quantize-transpose kernels, persistent fp8 weight-transpose caching, dual-output quantize, fused tiled RHT-prep for NVFP4) cut FP8 from 150.5 to 146.6 ms and NVFP4 from 184.2 to 154.3 ms at this scale. It pays off harder at width: at the 774M-class `d36` config FP8 is now ~12% *faster* than bf16 (0.878×), and NVFP4 reaches parity (1.002×). An optional calibrated static-scales mode (`-D LLMM_FP8_STATIC_SCALES=1`, default off) removes the per-step amax/scale-update kernels entirely. It shaves a further ~1.5% at 124M and ~3% at `d36` (0.853×), at the cost of per-config offline calibration. See the static-scales writeup ("Speedrun A1/A5/A6") and the final campaign scoreboard in `docs/ai/ai_assisted_optimizations_and_benchmarks.md`.
 
 At 124M params these are numerics/research configs, not throughput wins. The quantized GEMMs themselves are measurably faster than bf16's — fp8 and fp4 both cut raw GEMM compute time — but at this scale that saving is swamped by the quantize/amax/scale overhead (plus the Hadamard transform for NVFP4) around small per-block GEMMs. **Width, not batch, is what closes the gap:** an on-box scaling sweep found FP8 slower than bf16 at every batch size tested (B up to 64) at 124M, while the 774M-class `d36` config crosses over decisively, as the numbers above show. Published FP4/FP8 throughput wins likewise start around ~1B+ parameters, where the GEMMs are large enough to amortize that fixed overhead. See `docs/ai/lowp_scaling_sweep_2026-07-10.md`, plus the quant-opt and transpose-coalescing writeups and the FP8/FP4 gotcha catalogs in `docs/ai/ai_assisted_optimizations_and_benchmarks.md`.
 
@@ -356,7 +376,7 @@ At the short benchmark length T=64 (same machine, same session), llm.mojo stays 
 
 On Apple Silicon, llm.mojo runs faster than PyTorch's Metal (MPS) path at both sequence lengths, while Apple's own MLX is faster than both. The difference is almost entirely the matmul, which is about 70% of a training step: on Metal, MAX's `linalg.matmul` runs bf16 at only about 1.1× its fp32 speed, while MLX's bf16 uses tensor cores for roughly 2× (see `bench_gemm.mojo` and [`docs/ai/metal_beat_mlx_campaign_2026-07-11.md`](docs/ai/metal_beat_mlx_campaign_2026-07-11.md)).
 
-Run `make benchmark-metal` to reproduce (add `BENCH_T=64` for the short-sequence table). It runs all six arms in one shot (llm.mojo fp32/bf16, PyTorch MPS fp32/bf16, MLX fp32/bf16) with 30 s cooldowns between them (the M4 throttles after about 8 s of sustained GPU load, so these cooldowns are mandatory). Correctness is gated by `make test`, which checks 16 gradient tensors plus the 10-step loss trajectory against PyTorch. The full gotcha catalog (address-space bugs, in-order queue semantics, threadgroup limits, the correctness campaign) is in [`docs/ai/metal_port_gotchas_and_optimizations.md`](docs/ai/metal_port_gotchas_and_optimizations.md), and the benchmarking setup is in `docs/ai/ai_assisted_optimizations_and_benchmarks.md`.
+Run `make benchmark-metal` to reproduce (add `BENCH_T=64` for the short-sequence table). It runs all six arms in one shot (llm.mojo fp32/bf16, PyTorch MPS fp32/bf16, MLX fp32/bf16) with 30 s cooldowns between them (the M4 throttles after about 8 s of sustained GPU load, so these cooldowns are mandatory). Correctness is gated by `make verify`, which checks 16 gradient tensors plus the 10-step loss trajectory against PyTorch. The full gotcha catalog (address-space bugs, in-order queue semantics, threadgroup limits, the correctness campaign) is in [`docs/ai/metal_port_gotchas_and_optimizations.md`](docs/ai/metal_port_gotchas_and_optimizations.md), and the benchmarking setup is in `docs/ai/ai_assisted_optimizations_and_benchmarks.md`.
 
 ## Evaluation
 
@@ -405,7 +425,7 @@ Reproduce with `make figure-precision` (or `make figures` for every data-derived
 
 We ported `test_gpt2.c` from the original repository to validate our port. A full verification suite is also available via make.
 
-> **Note**: `make test` checks activations as well as gradients, so it needs reference files regenerated by the PyTorch script (`pixi run python train_gpt2.py`), a one-time step on a fresh clone. The starter-pack debug state downloaded by `make data` is llm.c's activation-free format and is not sufficient. `make train` works with the downloaded starter pack directly.
+> **Note**: `make verify` checks activations as well as gradients, so it needs reference files regenerated by the PyTorch script (`pixi run python train_gpt2.py`), a one-time step on a fresh clone. The starter-pack debug state downloaded by `make data` is llm.c's activation-free format and is not sufficient. `make train` works with the downloaded starter pack directly.
 
 ### Run Tests
 
@@ -422,7 +442,7 @@ make verify
 ## Development Roadmap
 Future development includes:
 
-1. `att_probs` (superseded on the GB10 default: the hal (hardware abstraction layer, `llmm/hal/`) flash attention stores no probabilities and `acts.att_probs` is not allocated there, 1152 MiB less in bf16 at B=4, T=1024; what follows still describes the GEMM-attention routes: sm_120, Metal, `-D LLMM_NO_TF32=1`, `-D LLMM_GEMM_ATTENTION=1`), formerly the largest tensor on the card by a wide margin (~18 GiB at B=32, T=1024, growing as T² — **24×** the logits tensor once cross-entropy is chunked). Its own code comment names the trigger condition for switching the store to the per-layer QKᵀ-recompute path already implemented behind `kv_cache.att_probs_addr = 0`, and this box now meets it — but the +3.5% cost figure behind the current default was measured on Metal at an 8× smaller batch, so it needs re-measuring on CUDA at production shape before flipping
+1. `att_probs` (superseded on the GB10 default: the hal (hardware abstraction layer, `llmm/hal/`) flash attention stores no probabilities and `acts.att_probs` is not allocated there, 1152 MiB less in bf16 at B=4, T=1024; what follows still describes the GEMM-attention routes: sm_120, Metal, `-D LLMM_NO_TF32=1`, `-D LLMM_GEMM_ATTENTION=1`), formerly the largest tensor on the card by a wide margin (~18 GiB at B=32, T=1024, growing as T² — **24×** the logits tensor once cross-entropy is chunked). Its own code comment names the trigger condition for switching the store to the per-layer QKᵀ-recompute path already implemented behind `GPT2._att_probs_addr()` returning 0, and this box now meets it — but the +3.5% cost figure behind the current default was measured on Metal at an 8× smaller batch, so it needs re-measuring on CUDA at production shape before flipping
 2. Drop the chunked cross-entropy's remaining 196.5 MiB floor, which exists only because generation reads `acts.logits + row·V_p` when it wants a single row; removing it also decouples the saving from `max_seq_len`
 3. Mamba1/Mamba2/Mamba3 architecture and MoE
 

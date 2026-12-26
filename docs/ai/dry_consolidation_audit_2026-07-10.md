@@ -404,6 +404,6 @@ doc is also edited by `goal2/fp8-training`'s pending `b98ce9f` (`low_precision_g
 - Benchmark-hygiene checklist (gotchas TF3) vs the incident log it distills
   (`ai_assisted_optimizations_and_benchmarks.md`) — useful checklist↔log split; cross-ref only.
 
----
+## AI use statement
 
-_Written with AI assistance (Claude Code / Opus agent), directed by Evan Owen._
+Written with AI assistance (Claude Code / Opus agent), directed by Evan Owen.

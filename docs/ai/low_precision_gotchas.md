@@ -1238,5 +1238,7 @@ implemented then reverted, git-clean at commit time).
 
 ## Footer
 
+## AI use statement
+
 Written with AI assistance (Claude Code / Haiku agent), directed by Evan Owen. Final editorial sweep
 (numbering consolidation, cross-reference verification, gotchas from daily entries) on 2026-07-10.

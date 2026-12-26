@@ -448,3 +448,7 @@ write, (b) before wgrad consumption, (c) on the wgrad output, layers 27 and
 bad-(b) => struck while dormant => spatial/driver story (candidate iii);
 good-(b)/bad-(c) => rerun under EXEC_MUTEX for the kill shot either way.
 Secondary: -D LLMM_FP8_FWD_SYNC_ONLY (forward-side drain) x10.
+
+## AI use statement
+
+Written with AI assistance (Claude Code), directed by Evan Owen.
