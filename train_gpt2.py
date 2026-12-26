@@ -1427,7 +1427,7 @@ def _read_header(f) -> int:
 
 
 def _peek_data_shard(filename: str) -> int:
-    # Reads the header, returns the data
+    # Reads and validates the header, returns the number of tokens in the shard
 
     with open(filename, "rb") as f:
         ntok = _read_header(f)
@@ -1993,7 +1993,7 @@ if __name__ == "__main__":
     # Args Error Handling and convenience variables
     B, T = args.batch_size, args.sequence_length
     assert 1 <= T <= 1024, "sequence length must be between 1 and 1024"
-    assert args.dtype in {"float32", "float16", "bfloat16", "float8"}, "invalid dtype"
+    assert args.dtype in {"float32", "float16", "bfloat16"}, "invalid dtype"
     _PRECISION_MODES = ("fp32", "tf32", "bf16", "fp16", "fp8", "nvfp4")
     assert args.precision == "" or args.precision in _PRECISION_MODES, (
         f"invalid --precision {args.precision!r}, expected '' (legacy "
@@ -2117,7 +2117,6 @@ if __name__ == "__main__":
             "float32": torch.float32,
             "float16": torch.float16,
             "bfloat16": torch.bfloat16,
-            # "float8": torch.float8,
         }[args.dtype]
         # On MPS, torch.amp.autocast does not support float32 (warns and disables itself).
         # Use nullcontext for float32 on MPS to avoid noise; use proper MPS autocast for fp16/bf16.
@@ -2343,9 +2342,9 @@ if __name__ == "__main__":
         with open(logfile, "w") as f:
             pass
 
-    if device == "cuda":
+    if device_type == "cuda":
         torch.cuda.reset_peak_memory_stats()
-    if device == "mps":
+    if device_type == "mps":
         getattr(torch.mps, "reset_peak_memory_stats", lambda: None)()
 
     timings = []
@@ -2437,7 +2436,7 @@ if __name__ == "__main__":
                     loss.backward()
 
         if ddp:
-            dist.all_reduce(lossf, op=dist.ReduceOp.SUM)
+            dist.all_reduce(lossf, op=dist.ReduceOp.AVG)
 
         # `scaler` is only non-None on the unified --precision path (see its
         # construction above); it is a real GradScaler there, but only
@@ -2466,15 +2465,14 @@ if __name__ == "__main__":
         """
 
         # Wait on the CPU for all device work to end so we get an accurate per-iteration timing
-        if device == "cuda":
+        if device_type == "cuda":
             torch.cuda.synchronize()
-        if device == "mps":
+        if device_type == "mps":
             torch.mps.synchronize()
 
         # Time and Print
         t_1 = time.time()
 
-        # The 0th interation is often an outlier (much slower) => skip logging it
         tokens_per_second = grad_accum_steps * ddp_world_size * B * T / (t_1 - t_0)
         print_zero_rank(
             f"step {step + 1:4d}/{args.num_iterations} | train loss {lossf.item():.6f} | norm {norm:.4f} | lr {lr:.2e} | ({(t_1 - t_0) * 1000:.2f} ms | {tokens_per_second:.0f} tok/s)"
@@ -2487,7 +2485,7 @@ if __name__ == "__main__":
 
         # Keep track of smooth timings last 20 iterations
         if step > 0 and step > num_iters - 20:
-            timings.append(t_1 - t_0)
+            timings.append((t_1 - t_0) * 1000)
 
     # Print the average of the last 20 timings to get somting smooth-esque
     timings = timings[-20:]
