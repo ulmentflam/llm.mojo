@@ -30,7 +30,8 @@ log=sweeps/muon_${tag}.jsonl
 rm -f "$log"
 common="-e d12 -i 'data/.fineweb10B/fineweb_train_*.bin' -j 'data/.fineweb10B/fineweb_val_*.bin' -b 32 -t 1024 -d 131072 -u 50 -q 0.0 -gc 1.0 -x ${SWEEP_STEPS:-300} -v ${SWEEP_VAL:-100} -m 20 -s 0 -qk_clip 0"
 nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv | tee "$jobs_dir/${tag}.gpu_before"
-LLMM_LOG_LEVEL=verbose LLMM_LOG_FILE="$log" make train-bf16 ARGS="$common $*" >"$jobs_dir/${tag}.log" 2>&1
-rc=$?
+# `|| rc=$?`: under set -e a bare failing make would exit here and skip the report below.
+rc=0
+LLMM_LOG_LEVEL=verbose LLMM_LOG_FILE="$log" make train-bf16 ARGS="$common $*" >"$jobs_dir/${tag}.log" 2>&1 || rc=$?
 echo "exit=$rc"; tail -n 2 "$jobs_dir/${tag}.log"
 exit $rc
