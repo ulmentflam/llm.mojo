@@ -16,6 +16,7 @@ outcome, the older one says so in its first lines.
 - [tiletensor_migration.md](tiletensor_migration.md): Mojo 1.2.0 / MAX 26.7 and `LayoutTensor` to `TileTensor`
 - [mojo_1_3_migration_plan.md](mojo_1_3_migration_plan.md): plan for Mojo 1.3.0 / MAX 26.8 and structured kernels (outcome: next entry)
 - [mojo_1_3_migration.md](mojo_1_3_migration.md): Mojo 1.3.0 / MAX 26.8: what broke, what was adopted, what was verified
+- [cleanup_pass_2026-12-26.md](cleanup_pass_2026-12-26.md): repo-wide cleanup after the Mojo 1.3 move: what was removed, fixed and left for the owner
 
 ## Structured kernels (`llmm/hal/`)
 
