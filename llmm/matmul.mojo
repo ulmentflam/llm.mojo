@@ -7,15 +7,10 @@ from linalg.matmul import matmul
 from std.sys import simd_width_of, get_defined_int, is_defined
 from max.gpu.primitives import block
 from linalg.matmul.vendor import blas
-from std.utils.index import IndexList
-from extensibility import InputTensor
 from linalg.transpose import transpose
 from layout.layout import row_major
 from llmm.hal.tile_io import TransposeTile
 from max.gpu.host.info import is_cpu, is_gpu
-from extensibility.managed_tensor_slice import (
-    _MutableInputTensor as MutableInputTensor,
-)
 from std.runtime import parallelism_level
 from std.algorithm import vectorize
 from max.gpu.host import DeviceContext
@@ -40,8 +35,8 @@ comptime FP8_BWD_MUTEX = is_defined["LLMM_FP8_BWD_MUTEX"]()
 # held until a `ctx.synchronize()` at the end of `matmul_bwd_lowp`
 # COMPLETES — i.e. every fp8 backward kernel this call enqueued has
 # finished EXECUTING on the GPU before any other rank may enqueue its own.
-# Round-3 probe: submission-only serialization still failed 3/10 at ws2,
-# so the remaining hypothesis is execution-level cross-device concurrency
+# Submission-only serialization (LLMM_FP8_BWD_MUTEX) still failed 3/10 at
+# WORLD_SIZE=2; this probe tests execution-level cross-device concurrency
 # (fp8 backward kernels physically co-executing on different GPUs, with
 # peer access + UVA mappings live). DIAGNOSTIC ONLY — this serializes real
 # GPU work across ranks (~WORLD_SIZE x the fp8 backward-bundle time, plus
@@ -50,8 +45,8 @@ comptime FP8_BWD_EXEC_MUTEX = is_defined["LLMM_FP8_BWD_EXEC_MUTEX"]()
 # -D LLMM_FP8_BWD_SYNC_ONLY=1: the `ctx.synchronize()` at the end of
 # `matmul_bwd_lowp` WITHOUT any cross-rank lock. Bounds this rank's async
 # launch run-ahead to one fp8-backward site bundle (~7 kernels) while leaving
-# cross-rank submission AND cross-GPU execution fully concurrent. Round-3
-# discriminator between "cross-GPU execution overlap corrupts" (predicts this
+# cross-rank submission AND cross-GPU execution fully concurrent. It
+# discriminates between "cross-GPU execution overlap corrupts" (predicts this
 # still fails) and "per-rank deep-async-queue run-ahead race" (predicts this
 # cures, like CUDA_LAUNCH_BLOCKING=1 10/10 and MODULAR_DEBUG=device-sync-mode
 # 4/4 — both per-rank-only synchronizers that leave cross-GPU overlap intact).
@@ -208,18 +203,15 @@ comptime _CUBLASLT_WS_BYTES = 32 * 1024 * 1024
 # inefficient for fused GELU on Ada/Ampere" (llmc/matmul.cuh:235) — i.e. by
 # default llm.c runs the FC forward GEMM with a plain BIAS epilogue + a
 # separate `gelu_forward` kernel, and the d_input backward GEMM with no DGELU
-# epilogue + a separate `gelu_backward_inplace` kernel. This flag lets us A/B
-# that choice on our own hardware: True = always fuse GELU into the cuBLASLt
-# epilogue (GELU_AUX_BIAS forward / DGELU backward, our long-standing
-# default); False = llm.c's unfused default (plain GEMM + standalone
-# elementwise GELU kernel, both directions). See docs/benchmarks.md item 2
-# (GELU fusion A/B) for the measured verdict on this GPU.
-# The cuBLASLt GELU/DGELU epilogues are GELU-specific: with -D LLMM_MLP_ACT=relu2
-# the unfused branch (plain GEMM + standalone elementwise kernel) is the one
-# that runs; with the default gelu this is True exactly as before.
+# epilogue + a separate `gelu_backward_inplace` kernel. Here the choice
+# follows the MLP activation: True = fuse GELU into the cuBLASLt epilogue
+# (GELU_AUX_BIAS forward / DGELU backward); False = the unfused shape (plain
+# GEMM + standalone elementwise kernel, both directions). The cuBLASLt
+# GELU/DGELU epilogues are GELU-specific, so the default gelu build fuses and
+# a -D LLMM_MLP_ACT=relu2 build runs the unfused branches. On this GPU the
+# two shapes measured tied for GELU (fused 152.16 vs unfused 152.36 ms per
+# step, docs/ai/ai_assisted_optimizations_and_benchmarks.md).
 comptime USE_GELU_FUSION = not MLP_RELU2
-# Hand-edit A/B knob (not a -D flag); the not-fused branches below are
-# unreachable unless this is flipped.
 
 
 # ===----------------------------------------------------------------------=== #
@@ -436,7 +428,8 @@ def _matmul_cublaslt[
 ) raises:
     # alpha/beta/c_ptr (Muon Newton-Schulz): D = alpha*op(A)op(B) + beta*C with
     # a separate C operand (same layout as D) and a single fp32 epilogue.
-    # Defaults (beta=None -> accumulate, c_ptr=None -> C=D) are the old path.
+    # Defaults (beta=None -> accumulate, c_ptr=None -> C=D) give the plain
+    # GEMM every non-Muon caller uses.
     # General cuBLASLt matmul with fused epilogue, replicating llm.c's
     # matmul_cublaslt. Column-major D[m,n]=op(A)·op(B); the bias (epilogue&4) is
     # per-m and the aux/gelu (epilogue&128) uses ld=m. Descriptors are created/
@@ -991,7 +984,6 @@ def _matmul_cublaslt_fp4[
     m: Int,
     n: Int,
     k: Int,
-    accumulate: Bool,
     ctx: DeviceContext,
 ) raises -> None:
     """Raw cuBLASLt NVFP4 GEMM: `D[m,n] = op(A)*op(B)` (fp32 compute, bf16
@@ -1109,7 +1101,9 @@ def _matmul_cublaslt_fp4[
 
     var ws = _cublaslt_workspace(ctx)
     var alpha = Float32(1.0)
-    var beta = Float32(1.0) if accumulate else Float32(0.0)
+    # Always beta=0: a beta=1 accumulate would rescale the existing value by
+    # this call's tensor scales (see the post-scale comment below).
+    var beta = Float32(0.0)
     check_cublas_error(
         cublasLtMatmul(
             lt,
@@ -1382,7 +1376,6 @@ def lowp_gemm_fp4[
         m,
         n,
         k,
-        False,
         ctx,
     )
 
@@ -1439,11 +1432,10 @@ def _launch_gelu_fwd_gpu[
     num_params: Int,
     ctx: DeviceContext,
 ) raises -> None:
-    # Hand-edit A/B knob (not a -D flag); this helper is currently dead code
-    # kept for that A/B, unreachable unless USE_GELU_FUSION is flipped.
-    # USE_GELU_FUSION=False forward path: standalone elementwise GELU kernel
-    # applied to the pre-activation buffer a plain-BIAS GEMM just wrote —
-    # llm.c's `gelu_forward` (gelu_fusion<1 branch of matmul_forward_cublaslt).
+    # USE_GELU_FUSION=False forward path (live under -D LLMM_MLP_ACT=relu2):
+    # standalone elementwise activation kernel applied to the pre-activation
+    # buffer a plain-BIAS GEMM just wrote — llm.c's `gelu_forward`
+    # (gelu_fusion<1 branch of matmul_forward_cublaslt).
     comptime width = simd_width_of[dtype]()
     comptime BLOCK_SIZE = 256
     var num_threads = ceildiv(num_params, width)
@@ -1530,13 +1522,13 @@ def matmul_fwd[
         row_major(rows, out_channels),
     )
     var a = TileTensor(
-        Span[Scalar[dtype], ImmutAnyOrigin](
+        Span[Scalar[dtype], ImmAnyOrigin](
             unsafe_ptr=input_ptr, length=rows * in_channels
         ),
         row_major(rows, in_channels),
     )
     var b = TileTensor(
-        Span[Scalar[dtype], ImmutAnyOrigin](
+        Span[Scalar[dtype], ImmAnyOrigin](
             unsafe_ptr=weight_ptr, length=out_channels * in_channels
         ),
         row_major(out_channels, in_channels),
@@ -1601,8 +1593,8 @@ def matmul_fwd[
         ctx.synchronize()
 
     # Fused epilogue on cuBLASLt; split GEMM+bias_gelu elsewhere — Metal's
-    # elementwise_lambda_fn epilogue produces scrambled output on Metal AIR (G2).
-    # See docs/ai/metal_port_gotchas_and_optimizations.md G2.
+    # elementwise_lambda_fn epilogue produces scrambled output on Metal AIR.
+    # See docs/ai/metal_port_gotchas_and_optimizations.md, gotcha G2.
     comptime if is_gpu[target]():
         comptime if HAS_CUBLAS:
             comptime if use_gelu and not USE_GELU_FUSION:
@@ -2121,19 +2113,17 @@ def matmul_fwd_fp4[
 #
 # The fused kernel indexes scratch as `by * out_channels + col` with
 # `by < row_blocks`, so the requirement is exactly `row_blocks *
-# out_channels` fp32 elements. HISTORY — this constant used to be a
-# hand-computed `1 << 20`, justified in a comment as "128 row-blocks *
-# 3072 = 393,216, >2x headroom". That arithmetic assumed `width == 8`
-# ("one 128-bit transaction"), but `matmul_bias_bwd` picks the width with
-# `simd_width_of[dtype]()`, which is evaluated for the HOST target, and on
-# a 512-bit-vector (AVX-512) host `simd_width_of[bfloat16]()` is 32 — so
-# the real row-block count is `ROW_BLOCKS * 32 == 512`, and the real
-# requirement for the 4C=3072 MLP bias is 1,572,864 elements, 1.5x OVER
-# the old cap. The overrun stored past the end of DBIAS_SCRATCH into the
-# neighbouring DBIAS_COUNTERS allocation, corrupting the arrival counters
-# so that no block ever satisfied the finalize condition and `d_bias` was
-# silently never written. Hence: derive the bound from the same quantities
-# the launch uses, and enforce it (see the guard in `matmul_bias_bwd`).
+# out_channels` fp32 elements. `row_blocks` is `ROW_BLOCKS * width`, and
+# `matmul_bias_bwd` picks the width with `simd_width_of[dtype]()`, which is
+# evaluated for the HOST target, not the GPU: on a 512-bit-vector (AVX-512)
+# host `simd_width_of[bfloat16]()` is 32, so the row-block count is
+# `ROW_BLOCKS * 32 == 512` and the 4C=3072 MLP bias alone needs 1,572,864
+# elements (a bound computed for width 8, "one 128-bit transaction", is 4x
+# too small there). An overrun stores past the end of DBIAS_SCRATCH into the
+# neighbouring DBIAS_COUNTERS allocation, corrupting the arrival counters so
+# that no block ever satisfies the finalize condition and `d_bias` is
+# silently never written. So the bound is derived from the same quantities
+# the launch uses, and enforced (see the guard in `matmul_bias_bwd`).
 #
 #   ROW_BLOCKS (16)
 #   * 32   max host vector lanes for bf16 (a 512-bit host vector)
@@ -2145,8 +2135,9 @@ comptime DBIAS_SCRATCH_CAP = 16 * 32 * 8192
 def _dbias_scratch(ctx: DeviceContext) raises -> MutKernelPtr[DType.float32]:
     # Persistent fp32 accumulator for the dbias reduction (allocate-once,
     # heap-held via a process global keyed by device id; big enough for any
-    # bias width). Zeroed on allocation; the finalize kernel re-zeros it after
-    # each use so successive calls start clean. Capacity and the reasoning
+    # bias width). Zeroed on allocation. No re-zeroing between calls is
+    # needed: every element a call reads is overwritten (`=`, not `+=`) by the
+    # partials pass of that same call first. Capacity and the reasoning
     # behind it: see `DBIAS_SCRATCH_CAP` above.
     return persistent_device_buffer[DType.float32](
         ctx, "DBIAS_SCRATCH", DBIAS_SCRATCH_CAP, zero=True
@@ -2266,8 +2257,8 @@ def _dbias_fused_gpu[
     # lanes, NOT the 8 that llm.c's 128-bit `x128` load uses. The access
     # pattern is still correct and still fully coalesced at any width, but
     # do not read "128-bit transaction" into this constant: `row_blocks`
-    # scales with it, and sizing anything against an assumed width of 8 is
-    # what previously overran the scratch (see `DBIAS_SCRATCH_CAP`).
+    # scales with it, and sizing anything against an assumed width of 8
+    # overruns the scratch (see `DBIAS_SCRATCH_CAP`).
     # Adjacent threads own adjacent runs, so a warp's row-load lands
     # in one contiguous, fully-coalesced stretch of `d_output` — matching
     # llm.c's `x128 packed_dout = load128(dout + global_oc + idx*OC)` in
@@ -2281,8 +2272,7 @@ def _dbias_fused_gpu[
     # fully packed (no idle threads from `width`-ing the column dimension)
     # and to keep total block count high enough to fill the GPU's SMs
     # despite grid.x shrinking by ~`width`× — see the comment there. Launch
-    # count itself (one launch per `matmul_bias_bwd` call, 48/step) is
-    # unchanged from the scalar fused kernel this replaces.
+    # count is one per `matmul_bias_bwd` call, 48/step.
     #
     # RAGGED OC: out_channels need not be a multiple of `width`. The caller
     # rounds the column-group count up (`ceildiv(oc, width)`), so the single
@@ -2353,7 +2343,7 @@ def _dbias_fused_gpu[
     barrier()
 
     var flag = stack_allocation[
-        1, DType.int32, address_space=AddressSpace.SHARED
+        1, DType.int32, address_space=AddressSpace.shared
     ]()
     if Int(thread_idx.x) == 0:
         var arrived = Atomic[Int32].fetch_add(counters.unsafe_offset(bx), 1)
@@ -2489,16 +2479,13 @@ def matmul_bias_bwd[
     elif is_gpu[target]():
         # Coalesced, row-parallel dbias: one thread per column, grid.y row-blocks
         # split the row reduction into per-row-block partials in an fp32
-        # scratch. Replaces the uncoalesced row-strided block-reduction (was
-        # ~2.6× slower per call than llm.c's).
+        # scratch. (An uncoalesced row-strided block reduction measured ~2.6×
+        # slower per call than llm.c's.)
         comptime BLOCK_SIZE = 256
         comptime ROW_BLOCKS = 16
-        var device_ctx = ctx
         var oc = Int(output_channels)
         var rows = Int(batch_size * seq_len)
-        var row_tile = ceildiv(rows, ROW_BLOCKS)
-        var col_blocks = max(ceildiv(oc, BLOCK_SIZE), 1)
-        var scratch = _dbias_scratch(device_ctx)
+        var scratch = _dbias_scratch(ctx)
 
         comptime if HAS_CUBLAS:
             # matmul_backward_bias_kernel9-style single launch: last row-block
@@ -2508,10 +2495,10 @@ def matmul_bias_bwd[
             # (kernel9's x128/f128 access pattern): `width` = 4 fp32 lanes /
             # 8 bf16 lanes, same idiom as every other GPU elementwise kernel
             # in this file (`_launch_gelu_fwd_gpu` etc). Two grid-shape
-            # adjustments beyond "each thread now loads `width` columns
-            # instead of 1", both load-bearing and both found empirically
-            # (a naive port that just widened per-thread loads 1:1 was 2x
-            # SLOWER, not faster):
+            # adjustments beyond "each thread loads `width` columns instead
+            # of 1", both load-bearing and both found empirically (widening
+            # the per-thread loads 1:1 with nothing else changed measured 2x
+            # SLOWER than the scalar kernel, not faster):
             #
             # 1. Column-block granularity: widening the per-thread column
             #    count shrinks the natural column-block count (grid.x) by
@@ -2570,10 +2557,10 @@ def matmul_bias_bwd[
                     + String(DBIAS_SCRATCH_CAP)
                     + " -- raise DBIAS_SCRATCH_CAP in llmm/matmul.mojo"
                 )
-            var counters = _dbias_counters(device_ctx)
+            var counters = _dbias_counters(ctx)
             comptime fused_k = _dbias_fused_gpu[dtype, accumulate, width]
-            var fused_c = device_ctx.compile_function[fused_k]()
-            device_ctx.enqueue_function(
+            var fused_c = ctx.compile_function[fused_k]()
+            ctx.enqueue_function(
                 fused_c,
                 d_bias_ptr,
                 scratch,
@@ -2588,11 +2575,14 @@ def matmul_bias_bwd[
             )
         else:
             # Portable (Apple Metal) path: two launches — contention-free
-            # per-row-block partials, then a separate finalize pass writes
-            # d_bias (and re-zeros the scratch for the next call).
+            # per-row-block partials, then a separate finalize pass sums them
+            # into d_bias. The scratch needs no re-zeroing: the partials pass
+            # overwrites every element the finalize reads.
+            var row_tile = ceildiv(rows, ROW_BLOCKS)
+            var col_blocks = max(ceildiv(oc, BLOCK_SIZE), 1)
             comptime accum_k = _dbias_accum_gpu[dtype]
-            var accum_c = device_ctx.compile_function[accum_k]()
-            device_ctx.enqueue_function(
+            var accum_c = ctx.compile_function[accum_k]()
+            ctx.enqueue_function(
                 accum_c,
                 scratch,
                 d_output_ptr,
@@ -2603,8 +2593,8 @@ def matmul_bias_bwd[
                 block_dim=(BLOCK_SIZE,),
             )
             comptime fin_k = _dbias_finalize_gpu[dtype, accumulate]
-            var fin_c = device_ctx.compile_function[fin_k]()
-            device_ctx.enqueue_function(
+            var fin_c = ctx.compile_function[fin_k]()
+            ctx.enqueue_function(
                 fin_c,
                 d_bias_ptr,
                 scratch,
@@ -2695,13 +2685,13 @@ def matmul_d_input_bwd[
         row_major(rows, in_channels),
     )
     var a_d_output = TileTensor(
-        Span[Scalar[dtype], ImmutAnyOrigin](
+        Span[Scalar[dtype], ImmAnyOrigin](
             unsafe_ptr=d_output_ptr, length=rows * out_channels
         ),
         row_major(rows, out_channels),
     )
     var b_weight = TileTensor(
-        Span[Scalar[dtype], ImmutAnyOrigin](
+        Span[Scalar[dtype], ImmAnyOrigin](
             unsafe_ptr=weight_ptr, length=out_channels * in_channels
         ),
         row_major(out_channels, in_channels),
@@ -2787,9 +2777,10 @@ def matmul_d_input_bwd[
             comptime if HAS_METAL:
                 # Apple Metal path: linalg.matmul's elementwise_lambda_fn epilogue
                 # produces wrong results on Metal (same bug class as the forward
-                # bias epilogue — see probe_matmul_bias.mojo / probe_matmul_bwd.mojo).
-                # Fix: plain GEMM into d_input, then a standalone gelu-grad scaling
-                # kernel. Mirrors the USE_GELU_FUSION=False cuBLAS path above.
+                # bias epilogue — docs/ai/metal_port_gotchas_and_optimizations.md,
+                # gotcha G2). So: plain GEMM into d_input, then a standalone
+                # gelu-grad scaling kernel. Mirrors the USE_GELU_FUSION=False
+                # cuBLAS path above.
                 # Metal: linalg.matmul is stream-ordered; no host fence needed
                 # (same stream-ordering guarantee as _attn_gemm_batched_metal).
                 matmul[transpose_b=False](
@@ -2884,15 +2875,14 @@ def _rht_transpose_tiled_kernel[
     """Coalesced 32x32-shared-memory-tile transpose of `src[rows, cols]`
     (row-major) into `dst[cols, rows]` (row-major) with `llmm/hadamard.mojo`'s
     forward 16-wide RHT (`y = H16 @ (s (*) x)`, unnormalized Sylvester
-    butterfly) FUSED into the write phase along dst's trailing `rows` axis —
-    one kernel replacing `_rht_transpose_prep`'s previous two-pass
-    `_gpu_transpose_kernel` + `hadamard16_fwd_gpu` pipeline (the naive
-    one-thread-one-element transpose has a maximally-strided WRITE,
-    `dst[c*rows+r] = src[idx]`, structurally identical to fp8's original
-    `_quantize_transpose_kernel` before its proven 32x32-tile rewrite — see
-    `llmm/lowp.mojo`'s `_quantize_transpose_kernel` and this file's own
-    `_gpu_transpose_add_into_kernel`; the separate in-place hadamard pass
-    additionally cost a full extra read+write of the whole tensor).
+    butterfly) FUSED into the write phase along dst's trailing `rows` axis.
+    One kernel instead of a transpose followed by an in-place
+    `hadamard16_fwd_gpu`: a one-thread-one-element transpose has a
+    maximally-strided WRITE (`dst[c*rows+r] = src[idx]`), which the 32x32
+    tile avoids (same shape as `llmm/lowp.mojo`'s
+    `_quantize_transpose_kernel_devscale` and this file's own
+    `_gpu_transpose_add_into_kernel`), and a separate hadamard pass costs a
+    full extra read+write of the whole tensor.
 
     Tile shape: each 32x32 tile of `src` is loaded coalesced into shared
     memory (padded to 32x33 to dodge bank conflicts on the transposed read),
@@ -3021,7 +3011,7 @@ def _gpu_transpose_add_into_kernel[
     Metal safety: no early-returns before barrier() — all threads in the
     threadgroup reach each barrier() call. Out-of-bounds guards are placed
     inside the load/store loops so inactive threads still hit the barrier.
-    Metal: hal.TransposeTile keeps the tile pointer in AddressSpace.SHARED
+    Metal: hal.TransposeTile keeps the tile pointer in AddressSpace.shared
     (GENERIC casts corrupt threadgroup pointers on Metal AIR).
 
     accumulate=False: dst[oc*C+c]  = src[c*OC+oc]           (overwrite)
@@ -3116,13 +3106,13 @@ def matmul_d_weight_bwd[
         row_major(out_channels, in_channels),
     )
     var a_d_output = TileTensor(
-        Span[Scalar[dtype], ImmutAnyOrigin](
+        Span[Scalar[dtype], ImmAnyOrigin](
             unsafe_ptr=d_output_ptr, length=rows * out_channels
         ),
         row_major(rows, out_channels),
     )
     var b_input = TileTensor(
-        Span[Scalar[dtype], ImmutAnyOrigin](
+        Span[Scalar[dtype], ImmAnyOrigin](
             unsafe_ptr=input_ptr, length=rows * in_channels
         ),
         row_major(rows, in_channels),
@@ -3191,7 +3181,7 @@ def matmul_d_weight_bwd[
                     )
                     # input_T_ptr holds inputᵀ [C, rows] row-major.
                     var a_input_T = TileTensor(
-                        Span[Scalar[dtype], ImmutAnyOrigin](
+                        Span[Scalar[dtype], ImmAnyOrigin](
                             unsafe_ptr=rebind[ImmutKernelPtr[dtype]](
                                 input_T_ptr
                             ),
@@ -3445,7 +3435,7 @@ def matmul_bwd[
 # with its natural ld == C.
 #
 # None of this is on the path of any other GEMM in the model — the transformer
-# layers keep calling matmul_fwd / matmul_bwd exactly as before.
+# layers call matmul_fwd / matmul_bwd.
 # ===----------------------------------------------------------------------=== #
 
 
@@ -4052,10 +4042,9 @@ def matmul_bwd_lowp[
     copies from a single read, via
     `quantize_dual_devscale` — rather than `matmul_d_input_bwd_lowp` and
     `matmul_d_weight_bwd_lowp` each separately re-reading/re-encoding it
-    from bf16 (they used to call `quantize_devscale`/
-    `quantize_transpose_devscale` on `d_output_ptr` internally; now they
-    take the pre-quantized buffers this function fills). Bit-identical to
-    the old two-separate-calls behavior (same `encode_fp8` per output
+    from bf16 (they take the pre-quantized buffers this function fills).
+    Bit-identical to two separate `quantize_devscale`/
+    `quantize_transpose_devscale` calls (same `encode_fp8` per output
     element at the same scale) — purely a memory-traffic optimization.
     """
     _assert_ctx_matches_target[target](ctx)
@@ -4076,6 +4065,16 @@ def matmul_bwd_lowp[
     # at `Fp8State.__init__` time and never updated — skip the amax
     # reduction + scale-update kernel entirely (comptime-gated).
     comptime if FP8_BWD_MUTEX or FP8_BWD_EXEC_MUTEX:
+        # All three probes share one non-reentrant lock cell. This function
+        # holds it across the dgrad/wgrad calls below, and those reach
+        # `lowp_gemm_devscale`, which under LLMM_FP8_GEMM_MUTEX spins on the
+        # same cell: the rank would wait on itself forever.
+        comptime assert not FP8_GEMM_MUTEX, (
+            "LLMM_FP8_GEMM_MUTEX cannot be combined with LLMM_FP8_BWD_MUTEX"
+            " or LLMM_FP8_BWD_EXEC_MUTEX: matmul_bwd_lowp already holds the"
+            " (non-reentrant) fp8 lock when lowp_gemm_devscale tries to"
+            " take it, so the build would self-deadlock"
+        )
         var lk = _fp8_gemm_lock()
         while True:
             var expected = Scalar[DType.int32](0)
@@ -4207,10 +4206,10 @@ def matmul_bwd_lowp[
 # `[rows, channels]` storage) tensor into a fresh bf16 scratch buffer BEFORE
 # calling the ordinary (unmodified) `nvfp4_quantize` sidesteps this entirely
 # — `nvfp4_compute_tensor_scale` then naturally sees the same RHT'd data the
-# block-quantize step does. Cost: two extra kernel launches per operand
-# (`_gpu_transpose_kernel` + `hadamard16_fwd_gpu`, the latter run in-place)
-# and one extra `rows*channels`-sized bf16 scratch buffer per operand, on top
-# of the quantize scratch `lowp_gemm_fp4` already needs — see
+# block-quantize step does. Cost: one extra kernel launch per operand (the
+# fused transpose + RHT of `_rht_transpose_prep`) and one extra
+# `rows*channels`-sized bf16 scratch buffer per operand, on top of the
+# quantize scratch `lowp_gemm_fp4` already needs — see
 # `_rht_transpose_prep`'s docstring.
 #
 # The RHT-composition contract (`(H@a)^T @ (H@b) == 16 * a^T @ b`, verified

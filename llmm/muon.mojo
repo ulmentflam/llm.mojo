@@ -17,23 +17,25 @@
 # CPU path: naive fp32 reference (correctness only, not a perf target).
 # ===----------------------------------------------------------------------=== #
 
-from extensibility import register, InputTensor
-from extensibility.managed_tensor_slice import (
-    _MutableInputTensor as MutableInputTensor,
-)
+from extensibility import register
 from max.gpu.host import DeviceContext
 from max.gpu.host.info import is_cpu, is_gpu
 from max.gpu import block_idx, thread_idx
 from llmm.hal.reduce import BlockReducer, atomic_add_per_block
 from std.math import sqrt, ceildiv
-from std.sys import is_defined, get_defined_int, align_of
+from std.sys import align_of
 
 from llmm.memory import (
     ImmutKernelPtr,
     MutKernelPtr,
     persistent_device_buffer,
 )
-from llmm.rng_device import rng_step_counter, sr_cast_bf16
+from llmm.rng_device import (
+    SR_MASTER_ENABLED,
+    SR_SEED,
+    rng_step_counter,
+    sr_cast_bf16,
+)
 from llmm.vendor import HAS_CUBLAS
 from llmm.vendor import ctx_target_name, as_input_tensor, as_mutable_tensor
 from extensibility import Input, MutableInput, TileTensorable
@@ -49,10 +51,10 @@ comptime BLOCK = 256
 comptime VEC = 8  # vector width of the elementwise kernels
 
 # Mirrors llmm/adamw.mojo's opt-in stochastic rounding of the low-precision
-# param store (same macros, same seed), but with its own rng_device stream id
-# (registry in llmm/rng_device.mojo) so the substreams are independent.
-comptime SR_MASTER_ENABLED = is_defined["LLMM_SR_MASTER"]()
-comptime SR_MASTER_SEED = UInt64(get_defined_int["LLMM_SR_SEED", 1746221221]())
+# param store (same `SR_MASTER_ENABLED` switch and seed, both defined in
+# llmm/rng_device.mojo), but with its own rng_device stream id (registry in
+# the same file) so the substreams are independent.
+comptime SR_MASTER_SEED = SR_SEED
 comptime SR_MUON_STREAM = UInt64(6)
 
 

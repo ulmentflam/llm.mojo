@@ -99,12 +99,10 @@ struct DataLoader:
     var total_batch_size_bytes: Int
     var local_batch_offset_bytes: Int
     var header_bytes: Int
-    var file_size_bytes: Int
 
     # Datatype metadata.
     var token_size: Int
     var magic: Int32
-    var version: Int32
     var has_allocated: Bool
 
     def __init__(
@@ -155,9 +153,7 @@ struct DataLoader:
         self.should_shuffle = should_shuffle
         self.shuffle_rng = MT19937(UInt32(RNG_SEED + process_rank))
         self.shuffle_draws = 0
-        self.file_size_bytes = 0
         self.magic = 0
-        self.version = 0
         self.token_size = 0
 
         self.total_batch_size_bytes = 0
@@ -243,11 +239,10 @@ struct DataLoader:
         ), "DataLoader error: Invalid magic number in header: " + String(
             self.magic
         )
-        self.version = header_ptr.unsafe_load(1)
         self.current_shard_tokens = Int(header_ptr.unsafe_load(2))
         # Keep the header buffer live past the last header_ptr use; the raw
         # pointer does not own it and ASAP destruction otherwise frees it at
-        # the .unsafe_ptr() call (allocator scribble over magic/version).
+        # the .unsafe_ptr() call (allocator scribble over the header words).
         _ = header_bytes^
 
         # Determine token size and format from magic number.
@@ -285,10 +280,6 @@ struct DataLoader:
                 raise e^
             except:
                 pass
-
-        self.file_size_bytes = (
-            self.header_bytes + self.current_shard_tokens * self.token_size
-        )
 
         # -1 token worth of bytes due to us taking batch_size * seq_len + 1 tokens but moving by batch_size * seq_len.
         self.shard_num_samples = (

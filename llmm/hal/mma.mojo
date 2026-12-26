@@ -50,7 +50,6 @@
 # ===----------------------------------------------------------------------=== #
 
 from layout import TileTensor
-from layout.layout import row_major
 from max.gpu import lane_id
 from max.gpu.compute.arch.mma_apple import _mma_apple_8x8
 from max.gpu.compute.mma import mma as _hw_mma

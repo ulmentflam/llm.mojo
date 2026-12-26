@@ -1,13 +1,9 @@
 from extensibility import register
 from std.sys import simd_width_of
-from extensibility import InputTensor
 from max.gpu.host import DeviceContext
 from max.gpu.host.info import is_cpu, is_gpu
 from std.algorithm import vectorize
 from max.gpu import block_dim, block_idx, grid_dim, thread_idx
-from extensibility.managed_tensor_slice import (
-    _MutableInputTensor as MutableInputTensor,
-)
 
 from llmm.head_layout import (
     head_layout_flat_at_head_dim_zero,

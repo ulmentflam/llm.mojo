@@ -3,14 +3,10 @@ from extensibility import register
 from std.sys import simd_width_of, align_of
 from llmm.hal.reduce import BlockReducer
 from llmm.hal.launch import DeviceInfo, grid_rows, is_aligned
-from extensibility import InputTensor
 from max.gpu.host import DeviceContext
 from std.collections import Array
 from std.math import fma, ceildiv, rsqrt
 from max.gpu.host.info import is_cpu, is_gpu
-from extensibility.managed_tensor_slice import (
-    _MutableInputTensor as MutableInputTensor,
-)
 from std.runtime import parallelism_level
 from std.algorithm import vectorize
 from max.gpu import block_dim, block_idx, grid_dim, thread_idx
@@ -35,6 +31,13 @@ from extensibility import Input, MutableInput, TileTensorable
 # ===----------------------------------------------------------------------=== #
 
 comptime UNROLL = 4
+
+# Channel bound of the fused GPU kernels. The fused forward caches one residual
+# row in shared memory and the fused backward keeps per-block dgamma/dbeta
+# partials at this stride, so both size their buffers with it and both host
+# dispatches raise above it. 2048 covers every GPT-2 config (the widest is
+# C=1600); 2048 fp32 = 8 KB of shared memory per block.
+comptime LN_FUSED_CHANNELS_CAP = 2048
 
 # ===----------------------------------------------------------------------=== #
 # LayerNorm Forward
@@ -669,15 +672,14 @@ def _layernorm_fused_residual_fwd_gpu[
 ) -> None:
     comptime BLOCK_SPAN = BLOCK_SIZE * width
     # Cache the residual row in shared so passes 2 (variance) and 3 (normalize)
-    # read it from SMEM instead of re-reading global. CAP covers GPT-2's C=768;
-    # a block handles ≤ CAP channels per row.
-    comptime LN_CAP = 2048
+    # read it from SMEM instead of re-reading global. A block handles one whole
+    # row, so channels must be <= LN_FUSED_CHANNELS_CAP (checked on the host).
     var s_res = stack_allocation[
         DType.float32, address_space=AddressSpace.shared
-    ](row_major[LN_CAP]())
+    ](row_major[LN_FUSED_CHANNELS_CAP]())
 
     # `aligned` (comptime): True keeps the vectorized fast path with explicit
-    # 16-byte alignment on the global loads/stores (byte-identical to before)
+    # 16-byte alignment on the global loads/stores
     # for the production invariant channels % width == 0, where idx =
     # row*channels + lane_base is provably width-aligned. False (odd channel
     # counts, e.g. the equivalence suite's 767) falls back to a fully scalar
@@ -706,7 +708,7 @@ def _layernorm_fused_residual_fwd_gpu[
                         alignment=align
                     ](sum_val)
                     var sv_f = sum_val.cast[DType.float32]()
-                    (s_res.ptr.unsafe_offset(lane_base)).unsafe_store[
+                    (s_res.unsafe_ptr().unsafe_offset(lane_base)).unsafe_store[
                         width=width
                     ](sv_f)
                     sum_thread += sv_f
@@ -722,7 +724,7 @@ def _layernorm_fused_residual_fwd_gpu[
                         var sum_val = val1 + val2
                         (residual_ptr.unsafe_offset(idx)).unsafe_store(sum_val)
                         var sv_f = sum_val.cast[DType.float32]()
-                        s_res.ptr[unsafe_offset=i] = sv_f[0]
+                        s_res.unsafe_ptr()[unsafe_offset=i] = sv_f[0]
                         sum_tail += sv_f
         else:
             for i in range(tid, channels, BLOCK_SIZE):
@@ -732,7 +734,7 @@ def _layernorm_fused_residual_fwd_gpu[
                 var sum_val = val1 + val2
                 residual_ptr[unsafe_offset=idx] = sum_val
                 var sv_f = sum_val.cast[DType.float32]()
-                s_res.ptr[unsafe_offset=i] = sv_f
+                s_res.unsafe_ptr()[unsafe_offset=i] = sv_f
                 sum_tail += sv_f
         barrier()
 
@@ -747,19 +749,19 @@ def _layernorm_fused_residual_fwd_gpu[
             for tile_base in range(0, channels, BLOCK_SPAN):
                 var lane_base = tile_base + tid * width
                 if lane_base + width <= channels:
-                    var x = (s_res.ptr.unsafe_offset(lane_base)).unsafe_load[
-                        width=width
-                    ]()
+                    var x = (
+                        s_res.unsafe_ptr().unsafe_offset(lane_base)
+                    ).unsafe_load[width=width]()
                     var diff = x - mean_vec
                     var_thread = fma(diff, diff, var_thread)
                 elif lane_base < channels:
                     for i in range(lane_base, channels):
-                        var x = s_res.ptr[unsafe_offset=i]
+                        var x = s_res.unsafe_ptr()[unsafe_offset=i]
                         var diff = x - mean
                         var_tail = fma(diff, diff, var_tail)
         else:
             for i in range(tid, channels, BLOCK_SIZE):
-                var x = s_res.ptr[unsafe_offset=i]
+                var x = s_res.unsafe_ptr()[unsafe_offset=i]
                 var diff = x - mean
                 var_tail = fma(diff, diff, var_tail)
 
@@ -776,9 +778,9 @@ def _layernorm_fused_residual_fwd_gpu[
                 var lane_base = tile_base + tid * width
                 if lane_base + width <= channels:
                     var idx = row * channels + lane_base
-                    var x = (s_res.ptr.unsafe_offset(lane_base)).unsafe_load[
-                        width=width
-                    ]()
+                    var x = (
+                        s_res.unsafe_ptr().unsafe_offset(lane_base)
+                    ).unsafe_load[width=width]()
                     var g = (
                         (gamma_ptr.unsafe_offset(lane_base))
                         .unsafe_load[width=width, alignment=align]()
@@ -797,7 +799,7 @@ def _layernorm_fused_residual_fwd_gpu[
                 elif lane_base < channels:
                     for i in range(lane_base, channels):
                         var idx = row * channels + i
-                        var x = s_res.ptr[unsafe_offset=i]
+                        var x = s_res.unsafe_ptr()[unsafe_offset=i]
                         var g = gamma_ptr[unsafe_offset=i].cast[DType.float32]()
                         var b = beta_ptr[unsafe_offset=i].cast[DType.float32]()
                         var n = rstd * (x - mean)
@@ -808,7 +810,7 @@ def _layernorm_fused_residual_fwd_gpu[
         else:
             for i in range(tid, channels, BLOCK_SIZE):
                 var idx = row * channels + i
-                var x = s_res.ptr[unsafe_offset=i]
+                var x = s_res.unsafe_ptr()[unsafe_offset=i]
                 var g = gamma_ptr[unsafe_offset=i].cast[DType.float32]()
                 var b = beta_ptr[unsafe_offset=i].cast[DType.float32]()
                 var n = rstd * (x - mean)
@@ -902,6 +904,13 @@ def layernorm_fused_residual_fwd[
         comptime BLOCK_SIZE = 256
         comptime width = 4
         var device_ctx = ctx
+        # The kernel's shared-memory row cache holds LN_FUSED_CHANNELS_CAP
+        # elements; a wider row would write past it.
+        if Int(channels) > LN_FUSED_CHANNELS_CAP:
+            raise Error(
+                "layernorm_fused_residual_fwd: channels exceeds the fused"
+                " forward kernel's LN_FUSED_CHANNELS_CAP"
+            )
         var num_rows = Int(batch_size * seq_len)
         var num_blocks = grid_rows(DeviceInfo.get(device_ctx), num_rows)
         # Dispatch aligned vs. scalar-fallback kernels at the host; see
@@ -1171,8 +1180,8 @@ def layernorm_bwd_cpu[
     var num_workers = ceildiv(total, rows_per_worker)
 
     # One private [channels] accumulator per worker for the parameter
-    # gradients. Reducing these once after the join replaces the per-element
-    # atomics: the same cross-row sum, but contention-free and vectorizable.
+    # gradients, reduced once after the join: the same cross-row sum as
+    # per-element atomics would give, but contention-free and vectorizable.
     var dgamma_partial = heap_alloc[Scalar[DType.float32]](num_workers * c)
     var dbeta_partial = heap_alloc[Scalar[DType.float32]](num_workers * c)
 
@@ -1206,8 +1215,7 @@ def layernorm_bwd_cpu[
     traced_parallelize["layernorm_bwd"](_worker, num_workers)
 
     # Reduce the per-worker partials into the parameter gradients. We add into
-    # whatever is already there (the atomic path accumulated the same way), so
-    # callers that accumulate across micro-steps keep that behavior.
+    # whatever is already there, so callers can accumulate across micro-steps.
     for j in range(c):
         var acc_dgamma = Scalar[DType.float32](0.0)
         var acc_dbeta = Scalar[DType.float32](0.0)
@@ -1247,8 +1255,10 @@ def _layernorm_bwd_gpu[
     # d_input only: one block reduces a row's statistics with block.sum and
     # writes that row's (disjoint) d_input slice, so there is nothing to race.
     # The parameter gradients reduce over the opposite axis (all rows) and are
-    # handled by _layernorm_dparam_gpu / the fused backward, which need no
-    # atomics either.
+    # handled elsewhere: _layernorm_dparam_gpu adds each block's per-column
+    # partial into an fp32 scratch with one atomic fetch_add per column
+    # (_ln_dparam_accum_gpu), and the fused backward stores per-block partials
+    # that a finalize kernel sums, with no atomics.
     comptime BLOCK_SPAN = BLOCK_SIZE * width
     # idx = row*channels + i, where i = tile_base + tid*width. tile_base is a
     # multiple of BLOCK_SPAN (= BLOCK_SIZE*width) and, when `aligned` is True,
@@ -1457,10 +1467,10 @@ def _layernorm_bwd_fused_gpu[
     # which has no incoming residual gradient to seed.
     HAS_RESID_IN: Bool = False,
     # Per-block scratch stride / shared-memory bound for dgamma/dbeta.
-    # 2048 covers every channel count this kernel is ever launched with
+    # The default covers every channel count this kernel is launched with
     # (GPT-2 configs top out at 1600; the equivalence suite tops out at 768)
-    # — same bound already assumed by the forward fused kernel's LN_CAP.
-    CHANNELS_CAP: Int = 2048,
+    # and is the bound the fused forward kernel uses too.
+    CHANNELS_CAP: Int = LN_FUSED_CHANNELS_CAP,
 ](
     d_output_ptr: ImmutKernelPtr[dtype],
     input_ptr: ImmutKernelPtr[dtype],
@@ -1791,7 +1801,7 @@ def _ln_dparam_accum_gpu[
     # per channel (adjacent threads → adjacent columns → COALESCED reads of
     # d_output/input), grid.y row-blocks for occupancy; per-block partials are
     # atomically accumulated into the fp32 scratch (dgamma in [0:cap], dbeta in
-    # [cap:]). Replaces the uncoalesced row-strided block.sum reduction.
+    # [cap:]). A row-strided block.sum reduction would read uncoalesced.
     var col = Int(block_idx.x * block_dim.x + thread_idx.x)
     if col >= channels:
         return
@@ -1858,8 +1868,8 @@ def _layernorm_dparam_gpu[
 ) raises:
     # d_gamma/d_beta as a coalesced, row-parallel reduction (one thread per
     # channel, grid.y row-blocks, fp32 atomics into scratch) + a finalize
-    # pass — mirrors the ⑰ dbias fix, replacing the uncoalesced row-strided
-    # block.sum reduction. Shared by both layernorm_bwd and
+    # pass — the same shape as matmul.mojo's dbias reduction, and coalesced
+    # where a row-strided block.sum reduction is not. Shared by both layernorm_bwd and
     # layernorm_fused_residual_bwd's GPU paths (identical dgamma/dbeta work
     # in both cases; only the d_input kernel differs).
     comptime BLOCK_SIZE = 256
@@ -2165,7 +2175,7 @@ def layernorm_fused_residual_bwd[
     # When True, the incoming residual-stream gradient at resid_in_ptr is
     # fused into the same d_inp1/d_inp2 accumulate that the LN input-
     # gradient uses (GPU: inside the single fused kernel; CPU: a broadcast
-    # pass before layernorm_bwd, matching the old call-site order), instead
+    # pass before layernorm_bwd), instead
     # of the caller running a separate `residual_grad_broadcast` launch
     # first. False (the default, used by e.g. the ln_f call site and the
     # registered custom op) means there is no incoming residual gradient to
@@ -2192,8 +2202,7 @@ def layernorm_fused_residual_bwd[
         comptime width = simd_width_of[dtype]()
         # CPU: seed broadcast (if HAS_RESID_IN) then layernorm_bwd then
         # broadcast. The seed call lives here (not at the train_gpt2.mojo
-        # call site) so both targets share one signature; arithmetic and
-        # kernel order are unchanged.
+        # call site) so both targets share one signature.
         comptime if HAS_RESID_IN:
             _layernorm_fused_residual_bwd_broadcast_cpu[dtype, width](
                 d_inp1_ptr,
@@ -2238,7 +2247,7 @@ def layernorm_fused_residual_bwd[
         # flush and the finalize reduction.
         comptime SM_OVERPROVISION = 3
         comptime width = 4
-        comptime CHANNELS_CAP = 2048
+        comptime CHANNELS_CAP = LN_FUSED_CHANNELS_CAP
         comptime FINALIZE_BLOCK = 256
         var device_ctx = ctx
         var num_rows = Int(batch_size * seq_len)
@@ -2265,8 +2274,8 @@ def layernorm_fused_residual_bwd[
         )
 
         # Pass 1 (main): d_input + resid seed + per-block dgamma/dbeta partials.
-        # Same aligned/scalar-fallback dispatch as the kernels this replaces;
-        # see _layernorm_bwd_fused_gpu's docstring.
+        # Aligned/scalar-fallback dispatch as in the other LN kernels; see
+        # _layernorm_bwd_fused_gpu's docstring.
         if is_aligned[dtype, width](ch):
             comptime fused_k = _layernorm_bwd_fused_gpu[
                 dtype,

@@ -37,7 +37,7 @@
 from max.gpu import block_idx, thread_idx
 from max.gpu.primitives import block, warp
 from std.atomic import Atomic
-from std.math import exp, log2
+from std.math import exp
 from std.sys import inlined_assembly
 from std.sys.info import is_nvidia_gpu
 
@@ -287,8 +287,8 @@ def atomic_add_per_block[
 
 
 struct PartialsReduce[dt: DType, op: Int = OP_SUM]:
-    """Deterministic two-launch cross-block reduction (LN dparams, global_norm,
-    amax, nvfp4 amax, dbias).
+    """Deterministic two-launch cross-block reduction. global_norm's
+    aggregate launch is its user in llmm/.
 
     Launch 1 (the recipe's own kernel): block b calls
     `write_partial(scratch, b, cols, col, v)` once per output column.

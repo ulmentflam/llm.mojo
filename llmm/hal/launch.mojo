@@ -1,13 +1,8 @@
 # ===----------------------------------------------------------------------=== #
 # hal.launch: launch geometry shared by every rowwise / elementwise kernel.
 #
-# Host side only. There is no `launch_rows` / `for_target`: Mojo 1.3 cannot
-# forward a `*args` pack into `enqueue_function` together with a kernel
-# *function* parameter, and `is_cpu[target]` / `is_gpu[target]` already is the
-# host dispatch. `llmm/vendor.mojo` stays the host-routing module (HAS_CUBLAS,
+# Host side only. `llmm/vendor.mojo` stays the host-routing module (HAS_CUBLAS,
 # HAS_METAL, USE_TF32, ctx targets) and is not re-exported here.
-# There is no kernel-compile cache either: MAX already caches
-# `compile_function`, and attention's KVCache keeps its own address caching.
 #
 # Why this abstraction. The "grid = min(rows, 32 * SMs)" heuristic was copied
 # 16 times, and the aligned/unaligned kernel choice was repeated across
@@ -15,12 +10,13 @@
 #
 # - Why `DeviceInfo` is built from the context, not from `Device`: this is
 #   host code, where `is_nvidia_gpu()` is False, so it asks the context for
-#   the SM count and uses `llmm.vendor` to tell the vendors apart. The SMEM
-#   figures repeat `target.mojo` for that reason.
+#   the SM count and uses `llmm.vendor` to tell the vendors apart. The per-block
+#   SMEM limits live here for the same reason.
 # - Why not `launch_rows` / `for_target` / `KernelCache`: Mojo 1.3 cannot
 #   forward an `*args` pack into `enqueue_function` together with a kernel
-#   function parameter, `is_cpu[target]` already is the host dispatch, and
-#   MAX already caches `compile_function`.
+#   *function* parameter, `is_cpu[target]` / `is_gpu[target]` already is the
+#   host dispatch, and MAX already caches `compile_function` (attention's
+#   KVCache keeps its own address caching).
 # - Why `vendor.mojo` stays separate: it routes host libraries (cuBLAS or
 #   not), which is a different question from launch geometry.
 # ===----------------------------------------------------------------------=== #

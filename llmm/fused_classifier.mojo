@@ -1,12 +1,8 @@
 from extensibility import register
-from extensibility import InputTensor
 from max.gpu.host import DeviceContext
 from std.math import ceildiv, exp, log
 from std.sys import simd_width_of, align_of
 from max.gpu.host.info import is_cpu, is_gpu
-from extensibility.managed_tensor_slice import (
-    _MutableInputTensor as MutableInputTensor,
-)
 from std.runtime import parallelism_level
 from std.algorithm import vectorize
 from max.gpu import block_idx, grid_dim, thread_idx
@@ -409,12 +405,12 @@ def chunked_ce_pass1_cpu[
         var count = min(rows_per_worker, num_rows - lo)
         for local in range(count):
             var row = lo + local
-            # Scalar. NOT `softmax_phase_1_and_2_cpu`, tempting as that is:
-            # its wide loads are issued with SIMD-width alignment, which holds
-            # for a full row of the [rows, V_p] logits matrix (V_p is a multiple
-            # of the width in every real config) but NOT for a tile, whose
-            # leading dimension is an arbitrary runtime value. An aligned load
-            # off a misaligned base faults.
+            # Scalar online max/sum recurrence over the tile's valid columns,
+            # one element at a time in column order. (`softmax_phase_1_and_2_cpu`
+            # would also be legal on a tile: its vector loads carry only
+            # element alignment, so an arbitrary runtime leading dimension is
+            # fine. It accumulates per SIMD lane and merges the lanes, so it
+            # sums in a different order than this loop.)
             var base = row * tile_ld
             var m_tile = Scalar[DType.float32].min_finite
             var s_tile = Scalar[DType.float32](0)

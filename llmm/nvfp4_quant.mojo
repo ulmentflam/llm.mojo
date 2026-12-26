@@ -43,10 +43,11 @@ arithmetic and `bitcast` (a same-bit-width *reinterpret*, not a narrowing
 
 ## Rounding
 
-`encode_e2m1`/`encode_e4m3` implement round-to-nearest (ties-away-from-zero,
-matching `roundf()`/the probe's nearest-candidate search — see their
-docstrings for the exact tie-breaking rule). This is the `ROUND_MODE_RNE`
-path.
+`encode_e2m1`/`encode_e4m3` implement round-to-nearest; this is the
+`ROUND_MODE_RNE` path. They break ties differently: `encode_e4m3` rounds
+ties away from zero (matching `roundf()`), while `encode_e2m1`'s threshold
+ladder uses `<=`, so a value exactly halfway between two grid points takes
+the smaller magnitude (0.25 -> 0, 2.5 -> 2). See their docstrings.
 
 `ROUND_MODE_STOCHASTIC` (`encode_e2m1` only — `encode_e4m3` block scales stay
 RNE always, per the recipe) is wired on top of `llmm/rng_device.mojo`'s
@@ -101,15 +102,18 @@ derivation). `nvfp4_quantize_transpose` below is the FP4 analogue of
 `llmm/lowp.mojo`'s `quantize_transpose_devscale` (fp8): a fused pass reading
 the SOURCE tensor transposed and writes a normally-laid-out (packed e2m1 +
 swizzled e4m3 + fp32 tensor scale) NVFP4 quantization of that transpose — no
-separate bf16 transpose scratch buffer/pass. It shares `_nvfp4_quantize_gpu`'s
-kernel body via a comptime `TRANSPOSE` flag that only changes the SOURCE READ
-address formula (`x_ptr[kidx * rows + r]` instead of `x_ptr[r * k + kidx]` —
-i.e. read column `r` of the `[src_rows, src_k]` source instead of row `r` of
-a `[rows, k]` source); every other step (block-amax reduction, e4m3 encode,
+separate bf16 transpose scratch buffer/pass. The only difference from the
+natural-layout quantize is the SOURCE READ address formula
+(`x_ptr[kidx * rows + r]` instead of `x_ptr[r * k + kidx]` — i.e. read
+column `r` of the `[src_rows, src_k]` source instead of row `r` of a
+`[rows, k]` source); every other step (block-amax reduction, e4m3 encode,
 e2m1 encode/pack, swizzled scale write) is identical, since those operate on
 the LOGICAL (already-transposed) element identity, not the source's physical
-layout. The two-pass tensor-scale computation (`nvfp4_compute_tensor_scale`)
-needs NO transpose-aware variant: amax over all elements is transpose-
+layout. `_nvfp4_quantize_gpu` expresses that as a comptime `TRANSPOSE` flag,
+but the dispatch launches it only with `TRANSPOSE=False`: the transposed
+case goes to `_nvfp4_quantize_transpose_coalesced_gpu`, which produces the
+same bits with coalesced reads (a strided transpose read is ~3x slower). The
+two-pass tensor-scale computation (`nvfp4_compute_tensor_scale`) needs NO transpose-aware variant: amax over all elements is transpose-
 invariant (it is a plain linear reduction over the flat buffer, independent
 of which axis is "rows" vs "k").
 
@@ -125,7 +129,6 @@ descriptive-only.
 
 from std.collections import Array
 from std.math import ceildiv
-from std.sys import get_defined_int
 from max.gpu.host import DeviceContext
 from max.gpu.host.info import is_gpu
 from max.gpu.primitives import block
@@ -143,7 +146,7 @@ from llmm.lowp import (
     _fp8_decode,
     _fp8_encode,
 )
-from llmm.rng_device import rng_step_counter, rng_uniform01
+from llmm.rng_device import SR_SEED, rng_step_counter, rng_uniform01
 
 
 # ===----------------------------------------------------------------------=== #
@@ -153,7 +156,7 @@ from llmm.rng_device import rng_step_counter, rng_uniform01
 comptime NVFP4_BLOCK = 16  # elements per scale, along K (both 1D and 2D)
 comptime E2M1_MAX = Float32(6.0)  # largest representable e2m1 magnitude
 # E4M3_MAX (448.0, largest representable e4m3 magnitude) is imported from
-# llmm/lowp.mojo — one definition since the DRY pass F1.
+# llmm/lowp.mojo, the one definition.
 
 
 # Rounding-mode seam for `encode_e2m1`. Both modes are implemented (see module
@@ -165,11 +168,11 @@ comptime ROUND_MODE_RNE = 0
 comptime ROUND_MODE_STOCHASTIC = 1
 
 # SR seed/stream defaults for `nvfp4_quantize`'s `ROUND_MODE_STOCHASTIC` path
-# (llmm/rng_device.mojo's `(seed, counter, stream)` contract). Same
-# `-D LLMM_SR_SEED=<int>` override and default literal as
-# `llmm/adamw.mojo`'s `SR_MASTER_SEED` (one build-wide SR seed, deterministic
-# by default) — the two call sites stay decorrelated via `stream`, not seed.
-comptime NVFP4_SR_SEED = UInt64(get_defined_int["LLMM_SR_SEED", 1746221221]())
+# (llmm/rng_device.mojo's `(seed, counter, stream)` contract). The seed is
+# the build-wide `SR_SEED` (`-D LLMM_SR_SEED=<int>`, deterministic by
+# default) that `llmm/adamw.mojo`'s `SR_MASTER_SEED` also uses — the call
+# sites stay decorrelated via `stream`, not seed.
+comptime NVFP4_SR_SEED = SR_SEED
 # `llmm/adamw.mojo` reserves stream=1 (`SR_MASTER_STREAM`). This module's
 # base stream is 2; `llmm/matmul.mojo`'s `lowp_gemm_fp4` (which quantizes two
 # operands, A and B, per GEMM call) uses `NVFP4_SR_STREAM` and
@@ -206,8 +209,9 @@ def encode_e2m1[
     """Encode a fp32 value to a 4-bit e2m1 code (0..15: bit3=sign,
     bits2:0=magnitude index). Values are implicitly saturated to +/-6.0.
 
-    `round_mode == ROUND_MODE_RNE` (default): round-to-nearest,
-    ties-away-from-zero (`rand` unused). `round_mode ==
+    `round_mode == ROUND_MODE_RNE` (default): round-to-nearest, a tie
+    (exactly halfway between two grid points) going to the smaller magnitude
+    since the thresholds compare with `<=` (`rand` unused). `round_mode ==
     ROUND_MODE_STOCHASTIC`: `rand` must be an already-drawn uniform value in
     `[0, 1)` (e.g. from `llmm.rng_device.rng_uniform01`) — the value rounds
     UP to the higher of the two bracketing grid points with probability
@@ -334,9 +338,9 @@ def unpack_e2m1x2_hi(byte: UInt8) -> UInt8:
 # 0x7F/0xFF reserved for NaN). These are thin wrappers over the shared codec
 # core in `llmm/lowp.mojo`:
 #
-# - decode is bit-for-bit the same math both modules independently carried
-#   (subnormal `m/512`, normal `(1 + m/8)*2^(e-7)` by direct exponent-field
-#   construction) — unified outright into `_fp8_decode[4, 3, 7]`.
+# - decode is the same math in both modules (subnormal `m/512`, normal
+#   `(1 + m/8)*2^(e-7)` by direct exponent-field construction), so both use
+#   `_fp8_decode[4, 3, 7]`.
 # - encode DELIBERATELY diverges from `llmm/lowp.mojo`'s own `encode_e4m3`:
 #   this one is round-to-nearest ties-AWAY-from-zero with NaN -> 0x7F
 #   (matching tests/probe_fp4/probe_fp4.cu's `roundf` reference and the
@@ -456,16 +460,14 @@ def nvfp4_scale_buffer_size(rows: Int, k: Int, BLOCK_ROWS: Int) -> Int:
     REPLICATING that value across all 16 physical scale-buffer rows the
     tile covers (`_nvfp4_quantize_gpu`), not by shrinking the buffer.
 
-    An earlier version of this function returned a `rows/BLOCK_ROWS`-sized
-    buffer for the 2D case, which is wrong for cuBLASLt consumption (though
-    self-consistent with — and therefore undetected by — this file's own
-    `nvfp4_dequant_reference`, which merely mirrors whatever layout the
-    quantize kernel wrote): caught by
+    A `rows/BLOCK_ROWS`-sized buffer for the 2D case is wrong for cuBLASLt
+    consumption (the GEMM returns NaN), yet self-consistent with this file's
+    own `nvfp4_dequant_reference`, which mirrors whatever layout the
+    quantize kernel wrote. A pure-software roundtrip test using the same
+    convention on both sides therefore cannot catch it; only feeding the
+    buffer to the actual vendor GEMM can, which is what
     `tests/test_lowp_gemm_fp4.mojo`'s real-cuBLASLt MLP-shape GEMM tests
-    (`b_block_rows=16`), which produced NaN outputs — a pure-software
-    roundtrip test using the SAME (buggy) convention on both sides could
-    never have caught this; only feeding the buffer to the actual vendor
-    GEMM call could.
+    (`b_block_rows=16`) do.
     """
     var k_blocks = k // NVFP4_BLOCK
     return nvfp4_swizzled_scale_buffer_size(rows, k_blocks)
@@ -799,7 +801,7 @@ def _nvfp4_quantize_transpose_coalesced_gpu[
 
     # Per-thread-amax exchange buffer for the BLOCK_ROWS=16 group reduction.
     var amax_sh = stack_allocation[
-        DType.float32, address_space=AddressSpace.SHARED
+        DType.float32, address_space=AddressSpace.shared
     ](row_major[BLOCK_SIZE]())
 
     # 1. Coalesced register load + thread-local amax. `k` is always a
@@ -827,12 +829,12 @@ def _nvfp4_quantize_transpose_coalesced_gpu[
     comptime if BLOCK_ROWS == 1:
         amax = local_amax
     else:
-        amax_sh.ptr[unsafe_offset=Int(thread_idx.x)] = local_amax
+        amax_sh.unsafe_ptr()[unsafe_offset=Int(thread_idx.x)] = local_amax
         barrier()
         var g0 = (Int(thread_idx.x) // BLOCK_ROWS) * BLOCK_ROWS
         var m = Float32(0.0)
         for i in range(BLOCK_ROWS):
-            var v = amax_sh.ptr[unsafe_offset=g0 + i]
+            var v = amax_sh.unsafe_ptr()[unsafe_offset=g0 + i]
             if v > m:
                 m = v
         amax = m
@@ -905,9 +907,11 @@ def _nvfp4_quantize_impl[
 ) raises -> None:
     """Shared body of `nvfp4_quantize`/`nvfp4_quantize_transpose` — see their
     docstrings. `rows`/`k` are always the LOGICAL output tensor's shape (the
-    transpose, when `TRANSPOSE=True`); only `_nvfp4_quantize_gpu`'s SOURCE
-    READ address formula (`_nvfp4_src_addr`) differs between the two modes,
-    everything else (buffer sizing, grid, tensor-scale pass) is identical.
+    transpose, when `TRANSPOSE=True`). The two modes share buffer sizing and
+    the tensor-scale pass and write the same output layout; they differ in
+    which kernel reads the source: `_nvfp4_quantize_gpu` for the natural
+    layout, `_nvfp4_quantize_transpose_coalesced_gpu` for the transpose (see
+    the dispatch comment below).
     """
     comptime assert (
         BLOCK_ROWS == 1 or BLOCK_ROWS == NVFP4_BLOCK

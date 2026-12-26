@@ -2,11 +2,11 @@
 # QK-norm and fixed attention scale (modded-nanogpt record 5 / record 20).
 #
 # `qk_rows_fwd` / `qk_rows_bwd` are the ONE self-contained "apply an op to every
-# q and k row" kernel pair (W7). They run on the head-layout q and k buffers
+# q and k row" kernel pair. They run on the head-layout q and k buffers
 # [B, NH, T, hd] that `attention_fwd` produces by splitting the qkv activation,
 # and on the matching gradient buffers d_q / d_k before they are merged back
 # into d_qkv. Row r of either buffer is (b * NH + h) * T + t, so a later op that
-# needs the token position (rotary, W8) has t = r % T available here.
+# needs the token position (rotary) has t = r % T available here.
 #
 #   forward   q <- q_mul * rmsnorm(q)        k <- rmsnorm(k)        (do_norm)
 #             q <- q_mul * q                 k unchanged            (not do_norm)
@@ -24,10 +24,7 @@
 # ===----------------------------------------------------------------------=== #
 
 from std.math import rsqrt
-from extensibility import register, InputTensor
-from extensibility.managed_tensor_slice import (
-    _MutableInputTensor as MutableInputTensor,
-)
+from extensibility import register
 from max.gpu import block_dim, block_idx, thread_idx, WARP_SIZE
 from max.gpu.host import DeviceContext
 from max.gpu.host.info import is_cpu, is_gpu

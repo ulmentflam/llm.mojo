@@ -15,7 +15,7 @@
 # for, so it cannot serve device code that is cross-compiled to PTX and AIR
 # from one source.
 #
-# - Why a trait of constants (`WARP`, `MAX_SMEM_BYTES`, `HAS_*`): recipes ask
+# - Why a trait of constants (`WARP`, `HAS_ASYNC_COPY`): recipes ask
 #   for a capability ("is there an async copy to overlap with?") instead of
 #   naming a vendor, so a new backend is one more struct, not an edit to
 #   every recipe.
@@ -26,43 +26,27 @@
 # - Not covered: zero.mojo's NVIDIA-only collectives stay outside the hal.
 # ===----------------------------------------------------------------------=== #
 
-from std.sys.info import is_nvidia_gpu, is_apple_gpu, is_gpu
+from std.sys.info import is_nvidia_gpu, is_apple_gpu
 
 
 trait HalTarget(TrivialRegisterPassable):
-    comptime NAME: StaticString
     comptime WARP: Int  # 32 on NVIDIA and Apple, 1 on CPU
-    comptime MAX_SMEM_BYTES: Int  # 99 KB sm_120/121 opt-in, 32 KB Metal, 0 CPU
     comptime HAS_ASYNC_COPY: Bool  # cp.async (NVIDIA only)
-    comptime HAS_MBARRIER: Bool  # mbarrier (NVIDIA only)
-    comptime HAS_RELEASE_ACQUIRE: Bool  # release/acquire atomics usable (NVIDIA; Metal 4)
 
 
 struct Nvidia(HalTarget):
-    comptime NAME: StaticString = "nvidia"
     comptime WARP = 32
-    comptime MAX_SMEM_BYTES = 99 * 1024
     comptime HAS_ASYNC_COPY = True
-    comptime HAS_MBARRIER = True
-    comptime HAS_RELEASE_ACQUIRE = True
 
 
 struct Apple(HalTarget):
-    comptime NAME: StaticString = "apple"
     comptime WARP = 32
-    comptime MAX_SMEM_BYTES = 32 * 1024
     comptime HAS_ASYNC_COPY = False
-    comptime HAS_MBARRIER = False
-    comptime HAS_RELEASE_ACQUIRE = True  # Metal 4 deployment target
 
 
 struct Cpu(HalTarget):
-    comptime NAME: StaticString = "cpu"
     comptime WARP = 1
-    comptime MAX_SMEM_BYTES = 0
     comptime HAS_ASYNC_COPY = False
-    comptime HAS_MBARRIER = False
-    comptime HAS_RELEASE_ACQUIRE = False
 
 
 comptime Device = Nvidia if is_nvidia_gpu() else (

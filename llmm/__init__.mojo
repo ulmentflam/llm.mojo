@@ -55,15 +55,13 @@ from .memory import (
     ImmutMemPtr,
     MutKernelPtr,
     MutMemPtr,
-    as_immut_kernel,
     as_immut_kernel_from_mut,
     as_mut_kernel,
-    rebind_immut_mem,
     rebind_mut_mem,
 )
 from .merge import MergeFwd, MergeBwd, merge_fwd, merge_bwd
 from .profiler import TraceProfiler
-from .sampler import sample_softmax, random_u32, random_f32, random_permutation
+from .sampler import sample_softmax, random_u32, random_f32
 from .scheduler import LearningRateScheduler
 from .softmax import SoftmaxFwd, SoftmaxBwd, softmax_fwd, softmax_bwd
 from .split import SplitFwd, SplitBwd, split_fwd, split_bwd

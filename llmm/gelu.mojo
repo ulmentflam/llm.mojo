@@ -2,14 +2,14 @@ from extensibility import register
 from extensibility import InputTensor
 from max.gpu.host import DeviceContext
 from std.sys import simd_width_of, align_of, get_defined_string
-from std.math import sqrt, ceildiv, tanh, pi
+from std.math import ceildiv, tanh
 from max.gpu.host.info import is_cpu, is_gpu
 from extensibility.managed_tensor_slice import (
     _MutableInputTensor as MutableInputTensor,
 )
 from std.runtime import parallelism_level
 from std.algorithm import vectorize
-from max.gpu import block_dim, block_idx, grid_dim, thread_idx
+from max.gpu import block_dim, block_idx, thread_idx
 
 from llmm.profiler import traced_parallelize
 from llmm.memory import ImmutKernelPtr, MutKernelPtr

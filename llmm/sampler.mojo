@@ -42,15 +42,6 @@ def random_f32(mut state: UInt64) -> Float32:
     return Float32(random_u32(state) >> F32_DISCARD_BITS) / F32_UNIT_SCALE
 
 
-def random_permutation(mut arr: List[Int], mut state: UInt64):
-    var n = len(arr)
-    for i in range(n - 1, 0, -1):
-        var r = Int(random_u32(state) % UInt32(i + 1))
-        var tmp = arr[i]
-        arr[i] = arr[r]
-        arr[r] = tmp
-
-
 # ===----------------------------------------------------------------------=== #
 # Sampling Functions
 # ===----------------------------------------------------------------------=== #

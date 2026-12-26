@@ -16,8 +16,8 @@
 # consumer phase = lap.
 #
 # Metal has no forward-progress guarantee between simdgroups, and no async
-# copy to overlap, so recipes keep stages=1 + barrier() there by default
-# (`DEFAULT_STAGES`). The counter backend stays available for experiments.
+# copy to overlap, so recipes keep stages=1 + barrier() there. The counter
+# backend stays available for experiments.
 #
 # Why this abstraction. A producer/consumer ring is how NVIDIA overlaps
 # cp.async loads with `mma.sync`, and the bookkeeping (stage index, phase
@@ -47,14 +47,12 @@
 
 from max.gpu.memory import AddressSpace
 from std.atomic import Atomic, Ordering
-from std.sys.info import is_apple_gpu, is_nvidia_gpu
 from structured_kernels.pipeline import ProducerConsumerPipeline
 from structured_kernels.pipeline_backend import (
     NvidiaMbarBackend,
     PipelineBackend,
 )
 
-from .target import Device
 
 # Memory ordering of the SMEM-counter protocol (Metal backend): release/acquire.
 # Apple needs a Metal 4 deployment target for that, which the compile gate
@@ -65,10 +63,6 @@ comptime WAIT_ORD = Ordering.acquire
 comptime CtrPtr = Pointer[
     Int32, MutUntrackedOrigin, address_space=AddressSpace.shared
 ]
-
-# Stages a recipe should use by default: >1 only where there is an async copy
-# to overlap with the MMA (NVIDIA).
-comptime DEFAULT_STAGES = 2 if is_nvidia_gpu() else 1
 
 
 struct SmemCounterBackend[producer_arrivals: Int32, consumer_arrivals: Int32](
@@ -160,14 +154,13 @@ comptime MbarPipeline[stages: Int] = ProducerConsumerPipeline[
 ]
 """NVIDIA-only pipeline (mbarrier). Does not compile for Metal."""
 
-comptime USE_MBAR = is_nvidia_gpu()
-"""True where the mbarrier pipeline exists. Mojo cannot alias a *type* on a
-target condition and still call methods on it (the alias stays unfolded until
-instantiation), so a recipe that wants both writes
-`comptime if USE_MBAR: <body with MbarPipeline> else: <body with CounterPipeline>`,
-or is written once, generic over `B: PipelineBackend`, and called with either
-backend from that `comptime if`. Recipes that are happy with the portable
-backend use `CounterPipeline` alone."""
+# Mojo cannot alias a *type* on a target condition and still call methods on
+# it (the alias stays unfolded until instantiation), so a recipe that wants
+# both pipelines writes `comptime if is_nvidia_gpu():` <body with
+# MbarPipeline> `else:` <body with CounterPipeline>, or is written once,
+# generic over `B: PipelineBackend`, and called with either backend from that
+# `comptime if`. Recipes that are happy with the portable backend use
+# `CounterPipeline` alone.
 
 
 @always_inline
