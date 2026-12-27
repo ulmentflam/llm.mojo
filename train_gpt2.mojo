@@ -109,6 +109,7 @@ from llmm.global_norm import (
     global_norm_aggregate_gpu,
 )
 from llmm.adamw import adamw_update, AdamWConfig
+from llmm.rng_device import SR_MASTER_ENABLED, SR_MAX_PARAMETERS
 from llmm.muon import muon_update, muon_momentum_at, MuonConfig, MuonGroup
 from llmm.fused_classifier import (
     fused_classifier,
@@ -2607,6 +2608,19 @@ struct GPT2[
         for i in range(NUM_PARAMETER_TENSORS):
             num_parameters += self.param_sizes[i]
         self.num_parameters = num_parameters
+        # Stochastic rounding keys each draw by (step, flat parameter index)
+        # packed as step << 32 | index (llmm/rng_device.mojo's
+        # rng_step_counter). Past 2^32 parameters the index would spill into
+        # the step bits and elements i and i + 2^32 would share a draw, so a
+        # model that large (gpt3:c4096 and up) is refused instead.
+        comptime if SR_MASTER_ENABLED:
+            if num_parameters > SR_MAX_PARAMETERS:
+                raise Error(
+                    "LLMM_SR_MASTER supports at most 2^32 parameters (the"
+                    " stochastic-rounding counter holds the parameter index"
+                    " in 32 bits); this model has "
+                    + String(num_parameters)
+                )
 
         # Calculate optimizer sharding parameters
         comptime if Self.WORLD_SIZE > 1:
@@ -6756,8 +6770,9 @@ struct GPT2[
     ) raises:
         """One AdamW call over `n` elements of the flat parameter vector
         starting at flat index `flat_lo`; p/g/master/m/v already point at that
-        slice. Tied build: exactly the single whole-slice `adamw_update` the
-        five update() sites always made. Untied build: the slice is cut at the
+        slice (`flat_lo` also keys the stochastic-rounding stream, see
+        `adamw_update`'s `sr_offset`). Tied build: exactly the single
+        whole-slice `adamw_update` the five update() sites always made. Untied build: the slice is cut at the
         head offset: the body part uses `config`, the head part (unless the
         head is tied/idle) uses `_head_config(config)`."""
         var n_use = n
@@ -6780,11 +6795,22 @@ struct GPT2[
                     self._head_adam_step(t),
                     self._head_config(config),
                     self.ctx,
+                    sr_offset=flat_lo + head_skip,
                 )
         if n_use <= 0:
             return
         adamw_update[GPT2_DTYPE, Self.target](
-            n_use, p, g, master, USE_BF16, m, v, t, config, self.ctx
+            n_use,
+            p,
+            g,
+            master,
+            USE_BF16,
+            m,
+            v,
+            t,
+            config,
+            self.ctx,
+            sr_offset=flat_lo,
         )
 
     def _update_hybrid(
@@ -6825,6 +6851,7 @@ struct GPT2[
                 range_t,
                 range_config,
                 self.ctx,
+                sr_offset=start,
             )
         var muon_config = MuonConfig(
             learning_rate=config.learning_rate,
@@ -6943,6 +6970,10 @@ struct GPT2[
                     seg_t,
                     seg_config,
                     self.ctx,
+                    # The pointers use shard-relative and compact offsets;
+                    # the stochastic-rounding stream is keyed by the flat
+                    # index, so each rank draws its own parameters' bits.
+                    sr_offset=sg.flat_start,
                 )
             if len(self.muon_owned_groups) > 0:
                 muon_update[GPT2_DTYPE, Self.target](

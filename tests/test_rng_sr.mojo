@@ -22,6 +22,12 @@
 #   (e) NaN/Inf passthrough + "exact value has zero rounding variance" +
 #       "output is always one of the two representable neighbors" — the
 #       correctness properties the unbiasedness claim in (c) depends on.
+#   (f) AdamW's SR counter is the flat parameter index: one adamw_update call
+#       over a vector equals the same vector updated as two offset slices,
+#       bit for bit, on CPU and GPU. The stochastic half of (f) needs a
+#       stochastic-rounding build:
+#         make test-mojo TEST_MOJO_FILES=tests/test_rng_sr.mojo \
+#           TEST_DEFINES="-D LLMM_SR_MASTER=1"
 #
 # The flag-off RNE bit-identity gate for llmm/adamw.mojo is *not* re-tested
 # here — see `SR_MASTER_ENABLED` in llmm/rng_device.mojo and its use in
@@ -37,8 +43,12 @@ from llmm.vendor import (
     has_apple_gpu_accelerator,
 )
 from std.testing import TestSuite, assert_true, assert_equal
+from max.gpu.host.info import is_gpu
 
+from llmm.adamw import adamw_update, AdamWConfig
+from llmm.memory import MutKernelPtr, ImmutKernelPtr
 from llmm.rng_device import (
+    SR_MASTER_ENABLED,
     BF16_DROPPED_MASK,
     BF16_KEPT_MASK,
     BF16_ULP_IN_F32_BITS,
@@ -50,7 +60,12 @@ from llmm.rng_device import (
     sr_cast_bf16,
 )
 from _rng_sr_gpu_kernels import rng_u32_kernel, sr_cast_kernel
-from _gpu_test_common import HAS_TEST_GPU, shared_gpu_ctx
+from _gpu_test_common import (
+    HAS_TEST_GPU,
+    imm_kernel_ptr,
+    mut_kernel_ptr,
+    shared_gpu_ctx,
+)
 
 
 # ===----------------------------------------------------------------------=== #
@@ -485,6 +500,295 @@ def test_sr_cast_device_matches_host_and_is_deterministic() raises:
         print(
             "SKIP tests/test_rng_sr.mojo::test_sr_cast_device_matches_host_and_is_deterministic:"
             " needs an NVIDIA or Apple GPU"
+        )
+
+
+# ===----------------------------------------------------------------------=== #
+# (f) AdamW stochastic rounding is keyed by the flat parameter index.
+#
+# The trainer rarely updates the parameter vector in one adamw_update call:
+# Muon leaves AdamW several disjoint ranges, a ZeRO rank owns one shard, the
+# untied head is its own slice. `sr_offset` tells each call where its slice
+# starts in the flat vector, so the (step, flat index) counter gives every
+# parameter its own draw however the vector is cut up. These tests cut one
+# vector in two and check both halves of that claim.
+# ===----------------------------------------------------------------------=== #
+
+# Element count: more than one 4096-element CPU chunk, and not a multiple of
+# the GPU kernel's 8-wide vectors, so the one-element-at-a-time tail runs too.
+comptime ADAMW_SR_N = 10003
+# Where the vector is cut. A multiple of 8 (the GPU kernel's loads are
+# aligned to its vector width) that is not a multiple of the CPU chunk size.
+comptime ADAMW_SR_SPLIT = 4104
+comptime ADAMW_SR_STEPS = 2
+
+
+def _lcg_normal(n: Int, seed: UInt64, scale: Float32) -> List[Float32]:
+    """Approximately normal (sum of 12 uniforms) from an LCG; deterministic."""
+    var out = List[Float32](length=n, fill=Float32(0))
+    var s = seed * 6364136223846793005 + 1442695040888963407
+    for i in range(n):
+        var acc = Float32(0)
+        for _ in range(12):
+            s = s * 6364136223846793005 + 1442695040888963407
+            acc += Float32(Int((s >> 40) & 0xFFFFFF)) / Float32(16777216.0)
+        out[i] = (acc - 6.0) * scale
+    return out^
+
+
+struct _AdamWState(Movable):
+    """Bit patterns of everything one adamw_update writes."""
+
+    var params: List[UInt16]  # bf16
+    var master: List[UInt32]  # fp32
+    var m: List[UInt32]  # fp32
+    var v: List[UInt32]  # fp32
+
+    def __init__(out self, n: Int):
+        self.params = List[UInt16](length=n, fill=UInt16(0))
+        self.master = List[UInt32](length=n, fill=UInt32(0))
+        self.m = List[UInt32](length=n, fill=UInt32(0))
+        self.v = List[UInt32](length=n, fill=UInt32(0))
+
+
+def _adamw_sr_run[
+    target: StaticString
+](
+    master0: List[Float32], grads: List[Float32], slices: List[Int]
+) raises -> _AdamWState:
+    """ADAMW_SR_STEPS AdamW steps over a fresh bf16-params / fp32-master
+    vector, each step issued as the given slices. `slices` is a flat list of
+    (start, length, sr_offset) triples; every pointer is offset by `start`.
+    """
+    var ctx = shared_gpu_ctx()
+    var n = len(master0)
+    var h_p = ctx.enqueue_create_host_buffer[DType.bfloat16](n)
+    var h_g = ctx.enqueue_create_host_buffer[DType.bfloat16](n)
+    var h_master = ctx.enqueue_create_host_buffer[DType.float32](n)
+    var h_m = ctx.enqueue_create_host_buffer[DType.float32](n)
+    var h_v = ctx.enqueue_create_host_buffer[DType.float32](n)
+    for i in range(n):
+        # bf16 is the top 16 bits of the fp32 pattern, so truncating the bits
+        # builds a bf16 value without any host bf16 arithmetic.
+        h_p.unsafe_ptr()[unsafe_offset=i] = bitcast[DType.bfloat16](
+            UInt16(_f32_bits(master0[i]) >> 16)
+        )
+        h_g.unsafe_ptr()[unsafe_offset=i] = bitcast[DType.bfloat16](
+            UInt16(_f32_bits(grads[i]) >> 16)
+        )
+        h_master.unsafe_ptr()[unsafe_offset=i] = master0[i]
+        h_m.unsafe_ptr()[unsafe_offset=i] = 0.0
+        h_v.unsafe_ptr()[unsafe_offset=i] = 0.0
+    ctx.synchronize()
+
+    var p_ptr = rebind[MutKernelPtr[DType.bfloat16]](
+        h_p.unsafe_ptr().as_unsafe_any_origin()
+    )
+    var g_ptr = rebind[ImmutKernelPtr[DType.bfloat16]](
+        h_g.unsafe_ptr().as_unsafe_any_origin()
+    )
+    var master_ptr = rebind[MutKernelPtr[DType.float32]](
+        h_master.unsafe_ptr().as_unsafe_any_origin()
+    )
+    var m_ptr = rebind[MutKernelPtr[DType.float32]](
+        h_m.unsafe_ptr().as_unsafe_any_origin()
+    )
+    var v_ptr = rebind[MutKernelPtr[DType.float32]](
+        h_v.unsafe_ptr().as_unsafe_any_origin()
+    )
+    # The GPU run works on device copies; the CPU run updates the host
+    # buffers in place. The device buffers must outlive the kernel launches,
+    # so they are created in both builds of this function.
+    var d_p = ctx.enqueue_create_buffer[DType.bfloat16](n)
+    var d_g = ctx.enqueue_create_buffer[DType.bfloat16](n)
+    var d_master = ctx.enqueue_create_buffer[DType.float32](n)
+    var d_m = ctx.enqueue_create_buffer[DType.float32](n)
+    var d_v = ctx.enqueue_create_buffer[DType.float32](n)
+    comptime if is_gpu[target]():
+        d_p.enqueue_copy_from(h_p)
+        d_g.enqueue_copy_from(h_g)
+        d_master.enqueue_copy_from(h_master)
+        d_m.enqueue_copy_from(h_m)
+        d_v.enqueue_copy_from(h_v)
+        p_ptr = mut_kernel_ptr(d_p)
+        g_ptr = imm_kernel_ptr(d_g)
+        master_ptr = mut_kernel_ptr(d_master)
+        m_ptr = mut_kernel_ptr(d_m)
+        v_ptr = mut_kernel_ptr(d_v)
+
+    var config = AdamWConfig(
+        learning_rate=1e-3,
+        beta1=0.9,
+        beta2=0.999,
+        eps=1e-8,
+        weight_decay=0.1,
+        grad_scale=1.0,
+    )
+    for step in range(ADAMW_SR_STEPS):
+        for k in range(len(slices) // 3):
+            var start = slices[3 * k]
+            adamw_update[DType.bfloat16, target](
+                slices[3 * k + 1],
+                p_ptr.unsafe_offset(start),
+                g_ptr.unsafe_offset(start),
+                master_ptr.unsafe_offset(start),
+                True,
+                m_ptr.unsafe_offset(start),
+                v_ptr.unsafe_offset(start),
+                UInt32(step + 1),
+                config,
+                ctx,
+                sr_offset=slices[3 * k + 2],
+            )
+    comptime if is_gpu[target]():
+        d_p.enqueue_copy_to(h_p)
+        d_master.enqueue_copy_to(h_master)
+        d_m.enqueue_copy_to(h_m)
+        d_v.enqueue_copy_to(h_v)
+    ctx.synchronize()
+
+    var out = _AdamWState(n)
+    for i in range(n):
+        out.params[i] = _bf16_bits(h_p.unsafe_ptr()[unsafe_offset=i])
+        out.master[i] = _f32_bits(h_master.unsafe_ptr()[unsafe_offset=i])
+        out.m[i] = _f32_bits(h_m.unsafe_ptr()[unsafe_offset=i])
+        out.v[i] = _f32_bits(h_v.unsafe_ptr()[unsafe_offset=i])
+    return out^
+
+
+def _count_param_diffs(
+    a: _AdamWState, a_start: Int, b: _AdamWState, b_start: Int, n: Int
+) -> Int:
+    """How many of `n` bf16 params differ between a[a_start:] and b[b_start:].
+    """
+    var diffs = 0
+    for i in range(n):
+        if a.params[a_start + i] != b.params[b_start + i]:
+            diffs += 1
+    return diffs
+
+
+def _body_adamw_sr_slicing_invariant[target: StaticString]() raises:
+    """One call over the whole vector == two offset slices that each pass
+    their flat start as `sr_offset`, bit for bit, in every buffer the update
+    writes. Holds for a round-to-nearest build too (nothing reads sr_offset
+    there), so this half runs in every build."""
+    var n = ADAMW_SR_N
+    var split = ADAMW_SR_SPLIT
+    var master0 = _lcg_normal(n, 101, 0.05)
+    var grads = _lcg_normal(n, 202, 0.01)
+    var whole = _adamw_sr_run[target](master0, grads, [0, n, 0])
+    var sliced = _adamw_sr_run[target](
+        master0, grads, [0, split, 0, split, n - split, split]
+    )
+    assert_equal(_count_param_diffs(whole, 0, sliced, 0, n), 0)
+    var fp32_diffs = 0
+    var changed = 0
+    for i in range(n):
+        if (
+            whole.master[i] != sliced.master[i]
+            or whole.m[i] != sliced.m[i]
+            or whole.v[i] != sliced.v[i]
+        ):
+            fp32_diffs += 1
+        if whole.master[i] != _f32_bits(master0[i]):
+            changed += 1
+    assert_equal(fp32_diffs, 0)
+    # The update really ran: it moved (nearly) every master weight.
+    assert_true(changed > n // 2)
+
+    comptime if SR_MASTER_ENABLED:
+        # A second slice that restarts its counter at 0 draws the first
+        # slice's random bits instead of its own, so its rounding decisions
+        # stop matching the whole-vector update. The fp32 master does not
+        # depend on the draw, so only the bf16 params may differ.
+        var restarted = _adamw_sr_run[target](
+            master0, grads, [0, split, 0, split, n - split, 0]
+        )
+        assert_equal(_count_param_diffs(whole, 0, restarted, 0, split), 0)
+        var tail = n - split
+        var tail_diffs = _count_param_diffs(
+            whole, split, restarted, split, tail
+        )
+        # Two independent draws round the same value differently with
+        # probability 2 f (1 - f), f = the value's position between its two
+        # bf16 neighbours: 1/3 on average for f uniform. tail / 8 is far
+        # below that and far above the 0 an offset-blind kernel gives.
+        assert_true(tail_diffs > tail // 8)
+        for i in range(n):
+            assert_true(whole.master[i] == restarted.master[i])
+
+
+def _body_adamw_sr_slices_draw_distinct_bits[target: StaticString]() raises:
+    """Two slices holding identical weights and gradients must not round
+    identically: each owns different parameters, so each needs its own draws.
+    """
+    var half = ADAMW_SR_SPLIT
+    var n = 2 * half
+    var one_master = _lcg_normal(half, 303, 0.05)
+    var one_grads = _lcg_normal(half, 404, 0.01)
+    var master0 = List[Float32](length=n, fill=Float32(0))
+    var grads = List[Float32](length=n, fill=Float32(0))
+    for i in range(half):
+        master0[i] = one_master[i]
+        master0[half + i] = one_master[i]
+        grads[i] = one_grads[i]
+        grads[half + i] = one_grads[i]
+    var keyed = _adamw_sr_run[target](
+        master0, grads, [0, half, 0, half, half, half]
+    )
+    # Same inputs, same math: the fp32 masters of the two halves agree...
+    for i in range(half):
+        assert_true(keyed.master[i] == keyed.master[half + i])
+    # ...and the bf16 rounding of them differs in about a third of the
+    # elements (see the 2 f (1 - f) note above).
+    var diffs = _count_param_diffs(keyed, 0, keyed, half, half)
+    assert_true(diffs > half // 8)
+    # The control: with the same sr_offset for both, the halves are the same
+    # computation and round identically, so the difference above is the
+    # offset's doing and nothing else's.
+    var same = _adamw_sr_run[target](
+        master0, grads, [0, half, 0, half, half, 0]
+    )
+    assert_equal(_count_param_diffs(same, 0, same, half, half), 0)
+
+
+def test_adamw_sr_slicing_invariant_gpu() raises:
+    comptime if HAS_TEST_GPU:
+        _body_adamw_sr_slicing_invariant["gpu"]()
+    else:
+        print(
+            "SKIP tests/test_rng_sr.mojo::test_adamw_sr_slicing_invariant_gpu:"
+            " needs an NVIDIA or Apple GPU"
+        )
+
+
+def test_adamw_sr_slicing_invariant_cpu() raises:
+    comptime if HAS_TEST_GPU:
+        _body_adamw_sr_slicing_invariant["cpu"]()
+    else:
+        print(
+            "SKIP tests/test_rng_sr.mojo::test_adamw_sr_slicing_invariant_cpu:"
+            " needs the shared device context for its host buffers"
+        )
+
+
+def test_adamw_sr_slices_draw_distinct_bits() raises:
+    comptime if SR_MASTER_ENABLED:
+        comptime if HAS_TEST_GPU:
+            _body_adamw_sr_slices_draw_distinct_bits["gpu"]()
+            _body_adamw_sr_slices_draw_distinct_bits["cpu"]()
+        else:
+            print(
+                "SKIP tests/test_rng_sr.mojo::"
+                "test_adamw_sr_slices_draw_distinct_bits: needs an NVIDIA or"
+                " Apple GPU"
+            )
+    else:
+        print(
+            "SKIP tests/test_rng_sr.mojo::"
+            "test_adamw_sr_slices_draw_distinct_bits: needs a"
+            " -D LLMM_SR_MASTER=1 build"
         )
 
 
