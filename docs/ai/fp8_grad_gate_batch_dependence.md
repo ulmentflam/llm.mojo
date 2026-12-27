@@ -243,6 +243,11 @@ rather than remembered.
   below 1; the bf16 loss is 5.2484 against fp32's 5.2695. Unbiased rounding
   would not shrink nearly every tensor. Not investigated here; it does not
   bear on this gate, which compares fp8 to bf16.
+  Followed up 2026-12-26 in
+  [`bf16_gradient_norm_deficit.md`](bf16_gradient_norm_deficit.md): not a
+  kernel bias. The bf16 checkpoint is the rounded image of the fp32 one, and
+  fp32 arithmetic on the rounded weights reproduces the deficit; rounding
+  `wte` accounts for nearly all of it.
 - **Each dump now prints its batch.** `batch: B=4 T=64 x[0]=50256
   fnv1a=7526302298491001046` is the current debug batch. A different checksum
   means different tokens, and the reference comparison's numbers will move.
