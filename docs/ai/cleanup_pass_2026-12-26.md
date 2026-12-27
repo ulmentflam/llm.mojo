@@ -1,6 +1,6 @@
 # Repo-wide cleanup pass, 2026-12-26
 
-A cleanup of the whole repository after the Mojo 1.3 move and the structured-kernel work: Python, `llmm/`, the root Mojo programs, the Makefile and scripts, and the docs. The rule for the pass was that nothing may change training numerics, CLI behaviour, log output or generated GPU kernel code without the owner deciding it. Findings that would are listed at the end and were not applied.
+A cleanup of the whole repository after the Mojo 1.3 move and the structured-kernel work: Python, `llmm/`, the root Mojo programs, the Makefile and scripts, and the docs. The rule for the pass was that nothing may change training numerics, CLI behaviour, log output or generated GPU kernel code without the owner deciding it. Findings that would were brought to the owner first; the ones approved are in the follow-up section.
 
 ## Method
 
@@ -68,22 +68,43 @@ All on GB10 with another tenant on the GPU, so correctness only; no timing was c
 
 Not exercised: a multi-rank training run (one GPU visible, so the reduce-scatter removal rests on reading the conditions plus the `WORLD_SIZE=2` kernel comparison); a DDP run of `train_gpt2.py`; `make smoke`, `make benchmark-collectives` and `scripts/sweep_muon.sh` end to end; `make verify-init`.
 
-## Left for the owner
+## Follow-up: behaviour changes the owner approved
 
-These change behaviour or need a decision, so they were not applied.
+The first version of this document listed these as open. They were applied afterwards, each in its own commit.
 
-- **`-k linear` learning-rate schedule rises instead of decaying** (`llmm/scheduler.mojo`); llm.c computes `lr - decay_ratio * (lr - min_lr)`.
-- **`-z` is not validated.** A negative value at `WORLD_SIZE > 1` takes a ZeRO-2-shaped update with no allgather. `-g 0` writes out of bounds and `-g` larger than `-t` is accepted.
+- **`-k linear` follows llm.c.** The schedule computed `min_lr + r * (lr - min_lr)`: after warmup it dropped straight to `lr * final_frac` and climbed back to `lr`. It is now `lr - r * (lr - min_lr)`. The final fraction `-q` sets the direction, so both are available without a new flag: below 1 decays, above 1 rises to `lr * q`, 1.0 is flat. The default `-q 1.0` was flat under both forms, which is why no run showed the bug.
+- **`-z` and `-g` are validated.** `-z` outside 0..3 is refused (a negative value at `WORLD_SIZE > 1` ran a ZeRO-2-shaped update with no allgather). With sampling on, `-g` must satisfy `1 <= genT <= -t + 1`: `-g 0` wrote into a zero-length buffer.
+- **AdamW stochastic rounding draws by flat parameter index.** Under `-D LLMM_SR_MASTER=1` the counter was the element index relative to the pointer passed to each `adamw_update` call. The trainer updates the vector as many offset slices (the untied-head split, the Muon hybrid ranges, each rank's ZeRO shard), so element i of every slice, and of every rank, drew the same random bits. `adamw_update` takes an `sr_offset`, as `muon_update` already did, and every call site passes the slice's flat start. The extra kernel argument exists only in SR builds, so default-build PTX is unchanged.
+- **SR refuses models above 2^32 parameters.** `rng_step_counter` packs `step << 32 | index`; past 2^32 the index spills into the step bits. `gpt3:c4096` (6.7B) and larger now raise at model construction in an SR build.
+- **README evaluation paragraph** says which run each number belongs to: 29.53% is the single-GB10 run, and the Hub repo's current `model.safetensors` is the 7-GPU re-train at 29.97%.
+- **llm.c benchmark hook is tracked.** The `LLMC_B`/`LLMC_T` change lived only as an uncommitted edit in the submodule working tree. It is now `third_party/llmc_benchmark_bt.patch`, applied by `make build-llmc-cpu` when absent.
+- **`tests/compare_grad_dumps.py` exits 2 when the two dumps hold different tensor sets**, as its docstring said. It only warned, so a tensor missing from one side passed by omission.
+
+Verification of the follow-up, same box and caveats as above:
+
+| Check | Result |
+|---|---|
+| `tests/test_scheduler.mojo` (curve pinned to the llm.c formula, three directions) | 12 passed |
+| `-z -1`, `-z 4`, `-g 0`, `-g 2000 -t 64` on the rebuilt trainer | message and usage error |
+| New SR tests in `tests/test_rng_sr.mojo`, built with `-D LLMM_SR_MASTER=1`: one call equals two slices bit for bit; distinct offsets round differently | 16 passed. With the kernel made to ignore `sr_offset`, 3 fail (1985 of 10003 params differ) |
+| Default-build PTX before/after the SR change | fp32 56, bf16 56, fp8 67, fp4 68 kernels, byte-identical |
+| SR trainer builds: default, `WORLD_SIZE=2`, `-D LLMM_UNTIED_HEAD=1` | compile |
+| SR trainer, 20 steps, `-opt adamw` and `-opt muon` | loss falls (11.02 to 8.52 and 8.90) |
+| SR trainer with `-e gpt3:c4096` | refused with the 2^32 message |
+| `make lint`, `check`, `test-mojo` (423 passed, 2 skipped), `verify` (cpu, gpu) | pass |
+| `make verify-fp8-grads` | FAIL on criteria (a)-(c), as before this pass (`mojo_1_3_migration.md` records it red on `main`); the 148 tensor names match on both sides, so the stricter comparer does not change its verdict |
+
+Not exercised: any multi-rank SR run (one GPU), so the per-rank offsets are checked by reading and by the two-rank compile; `make build-llmc-cpu` applying the patch to a clean submodule (the patch was checked with `git apply --check` against the submodule's committed file).
+
+## Still open
+
 - **`DataLoader._load_shard` swallows header errors.**
-- **README evaluation section** cites 29.53% for a Hugging Face repo that now serves the 7-GPU re-train (29.97%).
-- **AdamW stochastic-rounding counter** is slice-relative under `LLMM_SR_MASTER`, so ranks draw the same stream for different parameters.
 - **`ShardedParameter`** is used only by tests and its GPU branch for two or more ranks is broken.
 - **HellaSwag `-s test`** cannot work: labels are stored as uint16 and the test split's are -1.
-- **`tests/compare_grad_dumps.py`** only warns on mismatched tensor sets; its docstring promises exit 2.
 - **`scripts/benchmark_zero.py`** parses trainer output with regexes instead of `scripts/train_log.py`.
-- **`third_party/llm.c`** carries an uncommitted `LLMC_B`/`LLMC_T` patch that the benchmarks depend on.
-- Structural refactors that were judged too large for a cleanup: the precision-dispatch ladders in the trainer and `infer_gpt2.mojo`, splitting `update()`, the 20 near-identical `mojo build` rules, moving `bench_*.mojo` into a directory, and the checkpoint header layout redeclared in about ten Python files.
-- Housekeeping: `make help` omits 27 targets; `make clean` leaves most binaries and the new `.flags` stamps; three finished one-off scripts and 29 unreferenced figures are still tracked; `requests`, `tqdm`, `huggingface_hub` and `safetensors` are imported but only installed transitively.
+- **`make verify-fp8-grads`** is red, as it was before this pass.
+- Structural refactors judged too large for a cleanup: the precision-dispatch ladders in the trainer and `infer_gpt2.mojo`, splitting `update()`, the 20 near-identical `mojo build` rules, moving `bench_*.mojo` into a directory, and the checkpoint header layout redeclared in about ten Python files.
+- Housekeeping: `make help` omits 27 targets; `make clean` leaves most binaries and the `.flags` stamps; three finished one-off scripts and 29 unreferenced figures are still tracked; `requests`, `tqdm`, `huggingface_hub` and `safetensors` are imported but only installed transitively.
 
 ## AI use statement
 

@@ -75,6 +75,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`-k linear` follows llm.c**: the rate ramps from `lr` to `lr * q` (`-q` below 1 decays, above 1 rises); it used to drop to `lr * q` right after warmup and climb back to `lr`. Runs with the default `-q 1.0` are unaffected.
+- `-z` outside 0..3 is refused (a negative value on several ranks ran a ZeRO-2-shaped update with no allgather), and with sampling on `-g` must be in `1..-t+1` (`-g 0` wrote into a zero-length buffer).
+- `-D LLMM_SR_MASTER=1`: AdamW's stochastic-rounding draw is keyed by the flat parameter index (`adamw_update(..., sr_offset)`), so slices of one step and the shards of different ranks no longer share random bits; SR builds refuse models above 2^32 parameters. Default builds are unchanged (PTX byte-identical).
+- `tests/compare_grad_dumps.py` exits 2 when the two dumps hold different tensor sets instead of warning; the llm.c `LLMC_B`/`LLMC_T` benchmark hook is a tracked patch (`third_party/llmc_benchmark_bt.patch`) applied by `make build-llmc-cpu`.
 - `EvalDataLoader` zero-fills its input, target and label buffers: row padding and the unfilled rows of a partial last batch reached the forward pass as uninitialised token ids.
 - The fused LayerNorm forward raises above 2048 channels (`LN_FUSED_CHANNELS_CAP`) instead of overrunning its shared-memory row; `-D LLMM_FP8_GEMM_MUTEX` combined with `-D LLMM_FP8_BWD_MUTEX` is a compile error instead of a self-deadlock on the first backward.
 - `train_gpt2.py`: step time and tok/s were read without a GPU synchronize under DDP and `--device cuda:0`; the DDP train loss printed `world_size` times the mean; "Average of last 20 timings" printed seconds labelled ms; `--dtype float8` passed the argument check and then raised `KeyError`.
