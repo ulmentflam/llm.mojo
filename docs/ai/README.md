@@ -117,6 +117,10 @@ outcome, the older one says so in its first lines.
 - [test_suite_repair_2026-07-11.md](test_suite_repair_2026-07-11.md): four independent test-suite failures and their fixes
 - [pre_merge_smoke_subset.md](pre_merge_smoke_subset.md): `make smoke`: what it covers and what it does not
 
+## Project
+
+- [license_and_attribution_cleanup.md](license_and_attribution_cleanup.md): the MITNC-1.0 license change and the attribution rewrite of main's history
+
 ## Data
 
 - `data/`: logs and JSON behind the Muon and adoption figures
