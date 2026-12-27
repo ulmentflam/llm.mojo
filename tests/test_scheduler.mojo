@@ -5,7 +5,12 @@
 # expected numbers are worked out by hand in the comments.
 # ===----------------------------------------------------------------------=== #
 
-from std.testing import assert_almost_equal, assert_equal, TestSuite
+from std.testing import (
+    assert_almost_equal,
+    assert_equal,
+    assert_true,
+    TestSuite,
+)
 from std.math import sqrt
 from llmm.scheduler import LearningRateScheduler
 
@@ -57,10 +62,10 @@ def test_wsd_sqrt_with_floor_table() raises:
 
 
 def test_zero_warmup_all_schedulers() raises:
-    # -u 0 must give the full lr at step 0, no NaN/inf. (-k linear is left out
-    # on purpose: it interpolates min_lr -> lr, i.e. it RISES; pre-existing,
-    # not part of the WSD work, so its curve is not pinned here.)
+    # -u 0 must give the full lr at step 0, no NaN/inf.
     var c = LearningRateScheduler("cosine", 2.0, 0, 50, 0.0)
+    var l = LearningRateScheduler("linear", 2.0, 0, 50, 0.0)
+    assert_almost_equal(_lr(l, 0), 2.0, atol=1e-6)
     var k = LearningRateScheduler("constant", 2.0, 0, 50, 0.0)
     var w = LearningRateScheduler("wsd", 2.0, 0, 50, 0.0)
     assert_almost_equal(_lr(c, 0), 2.0, atol=1e-6)
@@ -107,6 +112,36 @@ def test_single_step_run() raises:
     assert_almost_equal(_lr(s, 0), 1.0, atol=1e-6)
     var t = LearningRateScheduler("wsd", 1.0, 0, 1, 0.0, 0.4, "linear")
     assert_almost_equal(_lr(t, 0), 1.0, atol=1e-6)
+
+
+def test_linear_decays_like_llmc() raises:
+    # llm.c: lr - r * (lr - lr * frac), r = (step - warmup) / (N - warmup).
+    # lr 1.0, warmup 10, N 110, frac 0.1: r = (step - 10) / 100.
+    var s = LearningRateScheduler("linear", 1.0, 10, 110, 0.1)
+    assert_almost_equal(_lr(s, 0), 0.1, atol=1e-6)  # warmup: (0 + 1) / 10
+    assert_almost_equal(_lr(s, 9), 1.0, atol=1e-6)  # last warmup step
+    assert_almost_equal(_lr(s, 10), 1.0, atol=1e-6)  # ramp starts at max lr
+    assert_almost_equal(_lr(s, 60), 0.55, atol=1e-6)  # halfway
+    assert_almost_equal(_lr(s, 109), 0.109, atol=1e-6)  # last step, r = 0.99
+    # Monotone non-increasing after warmup.
+    var prev = _lr(s, 10)
+    for step in range(11, 110):
+        var cur = _lr(s, step)
+        assert_true(cur <= prev)
+        prev = cur
+
+
+def test_linear_direction_follows_final_fraction() raises:
+    # frac 1.0 holds the rate; frac > 1 rises to lr * frac; frac 0 ends at 0.
+    var flat = LearningRateScheduler("linear", 1.0, 0, 100, 1.0)
+    var up = LearningRateScheduler("linear", 1.0, 0, 100, 2.0)
+    var zero = LearningRateScheduler("linear", 1.0, 0, 100, 0.0)
+    assert_almost_equal(_lr(flat, 50), 1.0, atol=1e-6)
+    assert_almost_equal(_lr(up, 0), 1.0, atol=1e-6)
+    assert_almost_equal(_lr(up, 50), 1.5, atol=1e-6)
+    assert_almost_equal(_lr(up, 99), 1.99, atol=1e-6)
+    assert_almost_equal(_lr(zero, 50), 0.5, atol=1e-6)
+    assert_almost_equal(_lr(zero, 99), 0.01, atol=1e-6)
 
 
 def test_linear_matches_speedrun_form_at_ranking_configs() raises:

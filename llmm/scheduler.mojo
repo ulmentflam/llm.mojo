@@ -56,7 +56,12 @@ struct LearningRateScheduler:
 
     def get_learning_rate_linear(self, step: Int) -> Scalar[DType.float32]:
         """
-        Linear: Warmup linearly to the max learning rate, then decay linearly to the final learning rate (lr * final_learning_rate_fraction).
+        Linear: Warmup linearly to the max learning rate, then move linearly to the final learning rate (lr * final_learning_rate_fraction), as llm.c does.
+
+        The fraction sets the direction: below 1 the rate decays (0.0 ends at
+        zero), above 1 it rises (2.0 ends at twice the max), and 1.0 holds it
+        flat. The ramp starts at the max learning rate either way, so there is
+        no jump at the end of warmup.
         """
         var lr: Scalar[DType.float32] = self.learning_rate
         if step < self.warmup_steps:
@@ -72,7 +77,7 @@ struct LearningRateScheduler:
         var min_lr: Scalar[DType.float32] = (
             self.learning_rate * self.final_learning_rate_fraction
         )
-        lr = min_lr + decay_ratio * (lr - min_lr)
+        lr = lr - decay_ratio * (lr - min_lr)
         return lr
 
     def get_learning_rate_constant(self, step: Int) -> Scalar[DType.float32]:
