@@ -108,7 +108,14 @@ def main():
     keys = sorted(set(a) & set(b))
     missing = sorted(set(a) ^ set(b))
     if missing:
-        print("WARN unmatched:", missing[:10], "..." if len(missing) > 10 else "")
+        # A tensor present on one side only is never compared, so it would
+        # pass by omission: the quiet failure this gate exists to prevent.
+        print(
+            "ERROR: tensors present in only one dump:",
+            missing[:10],
+            "..." if len(missing) > 10 else "",
+        )
+        sys.exit(2)
     if not keys:
         print("ERROR: no matching tensors found")
         sys.exit(2)
