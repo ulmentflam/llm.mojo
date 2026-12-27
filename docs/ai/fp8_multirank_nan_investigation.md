@@ -517,6 +517,15 @@ upstream filings land).
   default does not move these gates. FOLLOW-UP: recalibrate the envelope for
   sm_120, and separately root-cause the ln_1_gamma layer-0..4 cosine collapse
   (the one pathological-looking signature).
+  **Update 2026-12-26:** the GB10 fails the same way, so this is not
+  explained by hardware lineage. The envelope had been fitted to one batch in
+  the GB10's untracked debug state; on llm.c's batch the same July code fails
+  on the GB10 too (cosine min 0.5974). Which batch this box's debug state held
+  was not checked, so that it is the same cause here is an inference. The
+  `ln_1_gamma` collapse is cancellation in a small tensor, batch-dependent, and
+  present with the fp8 backward switched off. See
+  [`fp8_grad_gate_batch_dependence.md`](fp8_grad_gate_batch_dependence.md).
+  The redesigned gate has not been run on sm_120.
 - Shipped: the requantize path is the fp8 DEFAULT; `-D LLMM_FP8_STASH_LEGACY=1`
   keeps the old stash path for reproduction/upstream work. `CUDA_LAUNCH_BLOCKING=1`
   remains the documented env-level defense-in-depth. `uvx ruff` pinned to

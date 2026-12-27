@@ -193,7 +193,7 @@ $(PIXI_STAMP):
         profile-nsys profile-nsys-cpu profile-fp32-ncu profile-fp32-nsys \
         profile-metal \
         build-infer build-infer-bf16 build-infer-notf32 build-infer-fp8 build-infer-untied infer-untied verify-untied-dump infer-max-graph infer-max-eager data-hellaswag eval eval-cpu benchmark-eval \
-        verify-fp8-grads verify-fp8-static-grads calibrate-fp8-scales \
+        verify-fp8-grads verify-fp8-static-grads verify-fp8-grads-selftest calibrate-fp8-scales \
         build-llmc build-llmc-cpu build-llmc-gpu benchmark benchmark-cpu benchmark-gpu benchmark-metal benchmark-zero \
         figure-blindness figure-breakeven figures-wte benchmark-vocab-tiles \
         benchmark-collectives \
@@ -278,9 +278,12 @@ help:
 	@echo "                   ARGS=\"--device gpu -n 128 --prompt ...\" pass-through)"
 	@echo "  infer-max-eager  GPT-2 generation on MAX's eager API (infer_gpt2_max_eager.py;"
 	@echo "                   ARGS=\"--mode eager|compiled ...\" pass-through)"
-	@echo "  verify-fp8-grads Build both grad-dump binaries, dump 148 param-grad tensors fp8 vs"
-	@echo "                   bf16 on the fixed debug-state batch, and run the recalibrated"
-	@echo "                   gradient gate (tests/compare_grad_dumps.py). GPU-only."
+	@echo "  verify-fp8-grads fp8 gradient gate: dump 148 param-grad tensors on the debug-state"
+	@echo "                   batch and compare fp8 vs fp8-forward-only (backward sites, tight)"
+	@echo "                   and fp8 vs bf16 (bulk statistics). GPU-only."
+	@echo "  verify-fp8-static-grads  Same gate for -D LLMM_FP8_STATIC_SCALES=1, at the"
+	@echo "                   shape the static table is calibrated for (B=4, T=1024)"
+	@echo "  verify-fp8-grads-selftest  Inject fp8 scale faults and require the gate to fail"
 	@echo "  data-hellaswag   Download + tokenize the HellaSwag val split (data/hellaswag.py)"
 	@echo "  eval             Build (bf16) + score CHECKPOINT on HellaSwag (default"
 	@echo "                   CHECKPOINT=log124M/model_19552.bin; override on the command line,"
@@ -699,18 +702,28 @@ $(INFER_BIN_FP8): $(INFER_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES) $(INFER_BI
 	@mkdir -p build
 	$(PIXI) run mojo build -D WORLD_SIZE=$(WORLD_SIZE) -D LLMM_PRECISION=fp8 $(MOJO_INCLUDES) $(MOJO_LINK_FLAGS) $(MOJO_DEFINES) -o $(INFER_BIN_FP8) $(INFER_MOJO_SRC)
 
-# Chunk F gradient gate (docs/ai/fp8_training_design.md Chunk F / gotchas E5):
-# dump all 148 param-gradient tensors after one fwd+bwd step on the fixed
-# gpt2_124M_debug_state.bin reference batch, once under the bf16 build and
-# once under the fp8 build, then compare with tests/compare_grad_dumps.py's
-# coordinator-ACCEPTED recalibrated gate (per-tensor cosine floor, relL2
-# envelope, depth-monotonicity, NaN/Inf sentinel — NOT the flat atol that hid
-# bugs before; see MEMORY.md weak-gates-overrule-nothing).
+# fp8 gradient gate (docs/ai/fp8_grad_gate_batch_dependence.md): dump all 148
+# param-gradient tensors after one fwd+bwd step, then make TWO comparisons
+# with tests/compare_grad_dumps.py, because no single one is both tight and
+# stable:
+#   backward   fp8 vs the same build with -D LLMM_FP8_FWD_ONLY=1. Identical
+#              forward in both arms, so the difference is the four backward
+#              fp8 GEMM sites and nothing else. Tight per-tensor envelope.
+#   reference  fp8 vs bf16. The fp8 forward computes a slightly different
+#              function; for small cancellation-heavy tensors (LayerNorm
+#              gamma) the gap depends on the batch (worst per-tensor cosine
+#              0.675..0.938 over nine 256-token batches, same code), so only
+#              bulk statistics (median, p10/p90) are gated.
+# Both must pass. `make verify-fp8-grads-selftest` then checks the gate still
+# FAILS on injected scale faults.
 DUMP_MOJO_SRC := dump_grads_gpt2.mojo
 DUMP_BIN_BF16 := build/dump_grads_gpt2_bf16
 DUMP_BIN_FP8 := build/dump_grads_gpt2_fp8
+DUMP_BIN_FP8_FWDONLY := build/dump_grads_gpt2_fp8_fwdonly
 GRAD_DUMP_DIR_BF16 := build/grad_dump_bf16
 GRAD_DUMP_DIR_FP8 := build/grad_dump_fp8
+GRAD_DUMP_DIR_FP8_FWDONLY := build/grad_dump_fp8_fwdonly
+GRAD_COMPARE := $(PIXI) run -e cuda python3 tests/compare_grad_dumps.py
 
 $(DUMP_BIN_BF16): $(DUMP_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES) $(DUMP_BIN_BF16).flags
 	@mkdir -p build
@@ -720,18 +733,27 @@ $(DUMP_BIN_FP8): $(DUMP_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES) $(DUMP_BIN_F
 	@mkdir -p build
 	$(PIXI) run mojo build -D WORLD_SIZE=$(WORLD_SIZE) -D LLMM_PRECISION=fp8 $(MOJO_INCLUDES) $(MOJO_LINK_FLAGS) $(MOJO_DEFINES) -o $(DUMP_BIN_FP8) $(DUMP_MOJO_SRC)
 
-# GPU-only (both dump binaries require an accelerator); run under the shared
+$(DUMP_BIN_FP8_FWDONLY): $(DUMP_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES) $(DUMP_BIN_FP8_FWDONLY).flags
+	@mkdir -p build
+	$(PIXI) run mojo build -D WORLD_SIZE=$(WORLD_SIZE) -D LLMM_PRECISION=fp8 -D LLMM_FP8_FWD_ONLY=1 $(MOJO_INCLUDES) $(MOJO_LINK_FLAGS) $(MOJO_DEFINES) -o $(DUMP_BIN_FP8_FWDONLY) $(DUMP_MOJO_SRC)
+
+# GPU-only (the dump binaries require an accelerator); run under the shared
 # GPU lock in contended environments: `flock -w 10800 /tmp/llmm-gpu.lock -c
-# 'make verify-fp8-grads'`.
-verify-fp8-grads: $(DUMP_BIN_BF16) $(DUMP_BIN_FP8)
-	@mkdir -p $(GRAD_DUMP_DIR_BF16) $(GRAD_DUMP_DIR_FP8)
+# 'make verify-fp8-grads'`. Runs on the debug state's B=4, T=64 batch; each
+# dump prints a `batch:` line with a token checksum, because the state is an
+# untracked file and the reference comparison's tail depends on its tokens.
+verify-fp8-grads: $(DUMP_BIN_BF16) $(DUMP_BIN_FP8) $(DUMP_BIN_FP8_FWDONLY)
+	@mkdir -p $(GRAD_DUMP_DIR_BF16) $(GRAD_DUMP_DIR_FP8) $(GRAD_DUMP_DIR_FP8_FWDONLY)
 	./$(DUMP_BIN_BF16) $(GRAD_DUMP_DIR_BF16)
 	./$(DUMP_BIN_FP8) $(GRAD_DUMP_DIR_FP8)
-	$(PIXI) run -e cuda python3 tests/compare_grad_dumps.py $(GRAD_DUMP_DIR_FP8) $(GRAD_DUMP_DIR_BF16)
+	./$(DUMP_BIN_FP8_FWDONLY) $(GRAD_DUMP_DIR_FP8_FWDONLY)
+	@rc=0; \
+	$(GRAD_COMPARE) $(GRAD_DUMP_DIR_FP8) $(GRAD_DUMP_DIR_FP8_FWDONLY) --criteria backward --gate fp8-grads-backward || rc=1; \
+	$(GRAD_COMPARE) $(GRAD_DUMP_DIR_FP8) $(GRAD_DUMP_DIR_BF16) --criteria reference --gate fp8-grads-reference || rc=1; \
+	exit $$rc
 
-# W9 untied head: dump the 17th gradient (lm_head) from an fp32 untied GPU
-# build and compare it with the untied reference debug state
-# (test_gpt2's per-tensor criterion). GPU-only; run under the GPU lock.
+# Same tool with -D LLMM_UNTIED_HEAD=1: checks the 17th tensor `lm_head` is
+# dumped and (while the head is idle, slice S1) all zero, plus wte nonzero.
 DUMP_BIN_UNTIED := build/dump_grads_gpt2_untied
 GRAD_DUMP_DIR_UNTIED := build/grad_dump_untied
 
@@ -744,25 +766,96 @@ verify-untied-dump: $(DUMP_BIN_UNTIED)
 	./$(DUMP_BIN_UNTIED) $(GRAD_DUMP_DIR_UNTIED)
 	python3 -I scripts/check_dump_lm_head.py $(GRAD_DUMP_DIR_UNTIED)
 
-# A1 static-scales variant of the same gate (docs/ai/speedrun_techniques_
-# research.md A1): dumps under `-D LLMM_PRECISION=fp8 -D
-# LLMM_FP8_STATIC_SCALES=1` instead of the dynamic-delayed-scaling default,
-# compared against the SAME bf16 reference dump (`verify-fp8-grads`'s
-# `DUMP_BIN_BF16`/`GRAD_DUMP_DIR_BF16`, no need to regenerate it) — the
-# envelope gate (tests/compare_grad_dumps.py) doesn't care which fp8 variant
-# produced the "test" dump.
+# Static-scales variant of the same gate (-D LLMM_FP8_STATIC_SCALES=1). It
+# runs at B=4, T=1024 on real tinyshakespeare text, NOT on the debug batch:
+# the static table is calibrated at that shape, and the loss is a mean over
+# B*T tokens, so at B*T=256 every backward operand is 16x larger than
+# calibrated against a 2x safety margin. The doutput operands saturate and
+# the backward comparison's worst per-tensor cosine falls to 0.59..0.97
+# depending on the batch (0.962..0.989 at the calibrated shape).
 DUMP_BIN_FP8_STATIC := build/dump_grads_gpt2_fp8_static
+DUMP_BIN_FP8_STATIC_FWDONLY := build/dump_grads_gpt2_fp8_static_fwdonly
 GRAD_DUMP_DIR_FP8_STATIC := build/grad_dump_fp8_static
+GRAD_DUMP_DIR_FP8_STATIC_FWDONLY := build/grad_dump_fp8_static_fwdonly
+GRAD_DUMP_DIR_BF16_T1024 := build/grad_dump_bf16_t1024
+STATIC_GATE_SHARD := data/.tinyshakespeare/tiny_shakespeare_val.bin
+STATIC_GATE_ARGS := 1024 4 $(STATIC_GATE_SHARD)
 
 $(DUMP_BIN_FP8_STATIC): $(DUMP_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES) $(DUMP_BIN_FP8_STATIC).flags
 	@mkdir -p build
 	$(PIXI) run mojo build -D WORLD_SIZE=$(WORLD_SIZE) -D LLMM_PRECISION=fp8 -D LLMM_FP8_STATIC_SCALES=1 $(MOJO_INCLUDES) $(MOJO_LINK_FLAGS) $(MOJO_DEFINES) -o $(DUMP_BIN_FP8_STATIC) $(DUMP_MOJO_SRC)
 
-verify-fp8-static-grads: $(DUMP_BIN_BF16) $(DUMP_BIN_FP8_STATIC)
-	@mkdir -p $(GRAD_DUMP_DIR_BF16) $(GRAD_DUMP_DIR_FP8_STATIC)
-	./$(DUMP_BIN_BF16) $(GRAD_DUMP_DIR_BF16)
-	./$(DUMP_BIN_FP8_STATIC) $(GRAD_DUMP_DIR_FP8_STATIC)
-	$(PIXI) run -e cuda python3 tests/compare_grad_dumps.py $(GRAD_DUMP_DIR_FP8_STATIC) $(GRAD_DUMP_DIR_BF16)
+$(DUMP_BIN_FP8_STATIC_FWDONLY): $(DUMP_MOJO_SRC) $(TRAIN_MOJO_SRC) $(LLMM_SOURCES) $(DUMP_BIN_FP8_STATIC_FWDONLY).flags
+	@mkdir -p build
+	$(PIXI) run mojo build -D WORLD_SIZE=$(WORLD_SIZE) -D LLMM_PRECISION=fp8 -D LLMM_FP8_STATIC_SCALES=1 -D LLMM_FP8_FWD_ONLY=1 $(MOJO_INCLUDES) $(MOJO_LINK_FLAGS) $(MOJO_DEFINES) -o $(DUMP_BIN_FP8_STATIC_FWDONLY) $(DUMP_MOJO_SRC)
+
+# The tokenizer script writes the train and val shards together.
+$(STATIC_GATE_SHARD): data/.tinyshakespeare/tiny_shakespeare_train.bin
+
+verify-fp8-static-grads: $(DUMP_BIN_BF16) $(DUMP_BIN_FP8_STATIC) $(DUMP_BIN_FP8_STATIC_FWDONLY) $(STATIC_GATE_SHARD)
+	@mkdir -p $(GRAD_DUMP_DIR_BF16_T1024) $(GRAD_DUMP_DIR_FP8_STATIC) $(GRAD_DUMP_DIR_FP8_STATIC_FWDONLY)
+	./$(DUMP_BIN_BF16) $(GRAD_DUMP_DIR_BF16_T1024) $(STATIC_GATE_ARGS)
+	./$(DUMP_BIN_FP8_STATIC) $(GRAD_DUMP_DIR_FP8_STATIC) $(STATIC_GATE_ARGS)
+	./$(DUMP_BIN_FP8_STATIC_FWDONLY) $(GRAD_DUMP_DIR_FP8_STATIC_FWDONLY) $(STATIC_GATE_ARGS)
+	@rc=0; \
+	$(GRAD_COMPARE) $(GRAD_DUMP_DIR_FP8_STATIC) $(GRAD_DUMP_DIR_FP8_STATIC_FWDONLY) --criteria backward --gate fp8-static-grads-backward || rc=1; \
+	$(GRAD_COMPARE) $(GRAD_DUMP_DIR_FP8_STATIC) $(GRAD_DUMP_DIR_BF16_T1024) --criteria reference --gate fp8-static-grads-reference || rc=1; \
+	exit $$rc
+
+# Gate-of-the-gate: corrupt one fp8 operand scale (LLMM_DUMP_FAULT, see
+# dump_grads_gpt2.mojo's inject_scale_fault) and require the comparer to exit
+# 1. A gate that has never been seen to fail proves nothing by passing: the
+# single-comparison version of this gate could not see any of the backward
+# faults below. Each line is `<arm> <criteria> <fault>`; arm `dyn` runs the
+# default build on the debug batch, `static` the static-scale build at its
+# calibrated shape. Faults, from mildest caught to gross:
+#   qkv:input:5:2      wgrad's input operand clipped at amax/2 (one tensor)
+#   fc:weight:3:16     dgrad's weight operand clipped at amax/16
+#   proj:input:6:16    wgrad's input operand clipped at amax/16
+#   qkv:doutput:2:256  the gradient operand itself clipped (static only: a
+#                      dynamic build recomputes doutput scales in backward)
+#   qkv:input:5:16     static: a forward activation clipped; the one forward
+#                      saturation here large enough for the bulk statistics
+#   *:2:mismatch       operand dequantized by the wrong factor (2x magnitude)
+# Static constants carry 2x or more of headroom, so the same factor is a
+# milder fault there: 16x on a static doutput scale still passes.
+# Not caught, by measurement: a weight scale 2-4x too large (clips a handful
+# of outlier weights, inside healthy noise) and any scale up to 16x too small
+# (fp8 is floating point; a few binades of headroom cost nothing).
+GRAD_SELFTEST_DIR := build/grad_dump_selftest
+GRAD_SELFTEST_FAULTS := \
+	dyn:backward:qkv:input:5:2 \
+	dyn:backward:fc:weight:3:16 \
+	dyn:backward:proj:input:6:16 \
+	dyn:backward:fc:weight:3:2:mismatch \
+	dyn:reference:fc:weight:3:2:mismatch \
+	static:backward:qkv:doutput:2:256 \
+	static:backward:fc:weight:3:64 \
+	static:backward:attn_proj:doutput:4:2:mismatch \
+	static:reference:qkv:input:5:16 \
+	static:reference:fc:input:7:2:mismatch
+
+verify-fp8-grads-selftest: $(DUMP_BIN_BF16) $(DUMP_BIN_FP8) $(DUMP_BIN_FP8_FWDONLY) $(DUMP_BIN_FP8_STATIC) $(DUMP_BIN_FP8_STATIC_FWDONLY) $(STATIC_GATE_SHARD)
+	@mkdir -p $(GRAD_SELFTEST_DIR) $(GRAD_DUMP_DIR_BF16) $(GRAD_DUMP_DIR_BF16_T1024)
+	./$(DUMP_BIN_BF16) $(GRAD_DUMP_DIR_BF16) > /dev/null
+	./$(DUMP_BIN_BF16) $(GRAD_DUMP_DIR_BF16_T1024) $(STATIC_GATE_ARGS) > /dev/null
+	@bad=0; n=0; \
+	for spec in $(GRAD_SELFTEST_FAULTS); do \
+		arm=$${spec%%:*}; rest=$${spec#*:}; crit=$${rest%%:*}; fault=$${rest#*:}; \
+		if [ $$arm = dyn ]; then full=$(DUMP_BIN_FP8); fo=$(DUMP_BIN_FP8_FWDONLY); bf=$(GRAD_DUMP_DIR_BF16); args=""; \
+		else full=$(DUMP_BIN_FP8_STATIC); fo=$(DUMP_BIN_FP8_STATIC_FWDONLY); bf=$(GRAD_DUMP_DIR_BF16_T1024); args="$(STATIC_GATE_ARGS)"; fi; \
+		LLMM_DUMP_FAULT=$$fault ./$$full $(GRAD_SELFTEST_DIR)/test $$args > $(GRAD_SELFTEST_DIR)/test.log 2>&1 || { echo "selftest fault=$$fault status=error (dump failed, see $(GRAD_SELFTEST_DIR)/test.log)"; bad=1; continue; }; \
+		if [ $$crit = backward ]; then \
+			LLMM_DUMP_FAULT=$$fault ./$$fo $(GRAD_SELFTEST_DIR)/ref $$args > $(GRAD_SELFTEST_DIR)/ref.log 2>&1 || { echo "selftest fault=$$fault status=error (dump failed, see $(GRAD_SELFTEST_DIR)/ref.log)"; bad=1; continue; }; \
+			ref=$(GRAD_SELFTEST_DIR)/ref; \
+		else ref=$$bf; fi; \
+		$(GRAD_COMPARE) $(GRAD_SELFTEST_DIR)/test $$ref --criteria $$crit --gate selftest > $(GRAD_SELFTEST_DIR)/compare.log 2>&1; rc=$$?; \
+		n=$$((n+1)); \
+		if [ $$rc -eq 1 ]; then echo "selftest arm=$$arm criteria=$$crit fault=$$fault status=caught failed_criteria=$$(grep -c '^(.*: FAIL' $(GRAD_SELFTEST_DIR)/compare.log)"; \
+		else echo "selftest arm=$$arm criteria=$$crit fault=$$fault status=MISSED (comparer exit $$rc)"; bad=1; fi; \
+	done; \
+	if [ $$bad -eq 0 ]; then echo "result gate=fp8-grads-selftest status=pass faults=$$n"; \
+	else echo "result gate=fp8-grads-selftest status=fail faults=$$n"; exit 1; fi
 
 # A1 calibration tool (docs/ai/speedrun_techniques_research.md A1): runs N
 # fp8 training steps with the existing dynamic delayed-scaling path and
