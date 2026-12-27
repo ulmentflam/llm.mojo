@@ -941,7 +941,16 @@ $(LLMC_DIR)/train_gpt2.c:
 	git submodule update --init $(LLMC_DIR)
 
 # CPU reference (OpenMP). Portable: builds on Linux and macOS.
+# third_party/llmc_benchmark_bt.patch makes the CPU reference read its batch
+# size and sequence length from LLMC_B / LLMC_T (upstream hard-codes B=4,
+# T=64), which scripts/benchmark_train.py sets so every arm runs the same
+# shape. Without it the benchmark would silently time llm.c at 4x64. Applied
+# to the working tree only, like the CUDA fix below; the submodule commit is
+# upstream's.
 build-llmc-cpu: $(LLMC_DIR)/train_gpt2.c
+	@if ! grep -q LLMC_B $(LLMC_DIR)/train_gpt2.c; then \
+		git -C $(LLMC_DIR) apply ../llmc_benchmark_bt.patch; \
+	fi
 	$(MAKE) -C $(LLMC_DIR) train_gpt2
 
 # CUDA reference. Skipped with a notice when no nvcc is present (e.g. macOS).

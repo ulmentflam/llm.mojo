@@ -1,0 +1,16 @@
+diff --git a/train_gpt2.c b/train_gpt2.c
+index 029cd08..2bf0533 100644
+--- a/train_gpt2.c
++++ b/train_gpt2.c
+@@ -1089,6 +1089,11 @@ int main() {
+     const char* val_tokens = access(tiny_shakespeare_val, F_OK) != -1 ? tiny_shakespeare_val : tiny_stories_val;
+     int B = 4; // batch size 4 (i.e. 4 independent token sequences will be trained on)
+     int T = 64; // sequence length 64 (i.e. each sequence is 64 tokens long). must be <= maxT, which is 1024 for GPT-2
++    // llm.mojo benchmark hook: honor LLMM benchmark's B/T so the CPU reference can
++    // be run at the same hyperparameters as the other configs. Defaults (unset env)
++    // leave B=4, T=64 — byte-for-byte the upstream behavior.
++    { const char* e; if ((e = getenv("LLMC_B")) && atoi(e) > 0) B = atoi(e);
++                     if ((e = getenv("LLMC_T")) && atoi(e) > 0) T = atoi(e); }
+     DataLoader train_loader, val_loader;
+     dataloader_init(&train_loader, train_tokens, B, T, 0, 1, 1);
+     dataloader_init(&val_loader, val_tokens, B, T, 0, 1, 0);
