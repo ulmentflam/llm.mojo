@@ -95,6 +95,7 @@ outcome, the older one says so in its first lines.
 - [bf16_backward_nan_upper_triangle_bug.md](bf16_backward_nan_upper_triangle_bug.md): bf16 backward NaN on sm_120
 - [bf16_generation_misaligned_address_bug.md](bf16_generation_misaligned_address_bug.md): `CUDA_ERROR_MISALIGNED_ADDRESS` in bf16 generation
 - [fp8_grad_gate_batch_dependence.md](fp8_grad_gate_batch_dependence.md): why `make verify-fp8-grads` went red with no code change (its batch was swapped), and the two-comparison gate with a fault-injection self-test that replaced it
+- [bf16_gradient_norm_deficit.md](bf16_gradient_norm_deficit.md): why bf16 gradients of the pretrained checkpoint are about 3% short of fp32 (rounded `wte` against a shared hidden-state component, not a kernel bias), with the PyTorch comparison and per-tensor attribution
 - [cpu_avx512_vmovaps_alignment_crash.md](cpu_avx512_vmovaps_alignment_crash.md): CPU custom-op SIGSEGV on AVX-512
 - [dbias_scratch_overrun_silent_zero_bug.md](dbias_scratch_overrun_silent_zero_bug.md): bias gradients silently never written
 - [dloss_seed_race_cpu_backward_bug.md](dloss_seed_race_cpu_backward_bug.md): dL/dloss seed race on the CPU backward
