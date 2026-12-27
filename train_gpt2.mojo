@@ -9429,9 +9429,15 @@ def _print_usage():
         "  -d <int>    total desired batch size (default = B*T*num_processes)"
     )
     print("  -l <float>  learning rate (default = 3e-4)")
-    print("  -k <string> learning rate scheduler (default = cosine)")
+    print(
+        "  -k <string> learning rate scheduler: cosine|linear|constant|wsd"
+        " (default = cosine)"
+    )
     print("  -u <int>    learning rate warmup iterations (default = 0)")
-    print("  -q <float>  final learning rate fraction (default = 1.0)")
+    print(
+        "  -q <float>  final learning rate fraction (default = 1.0); with"
+        " -k linear, below 1 decays and above 1 rises"
+    )
     print("  -cooldown <float> wsd: decay-phase fraction (default = 0.2)")
     print("  -decay_shape <string> wsd: sqrt|linear (default = sqrt)")
     print("  -c <float>  weight decay (default = 0.0)")
@@ -9628,6 +9634,26 @@ def _parse_train_args(
             print("Unknown flag: " + flag)
             _error_usage()
         i += 2
+    if args.zero_stage < 0 or args.zero_stage > 3:
+        print(
+            "Invalid -z / ZERO_STAGE "
+            + String(args.zero_stage)
+            + ": expected 0, 1, 2 or 3"
+        )
+        _error_usage()
+    # Sampling writes genT tokens and runs the forward at lengths 1..genT-1,
+    # which must fit the activations allocated for -t.
+    if args.sample_every > 0 and (
+        args.gen_tokens < 1 or args.gen_tokens - 1 > args.seq_len
+    ):
+        print(
+            "Invalid -g "
+            + String(args.gen_tokens)
+            + ": expected 1 <= genT <= -t + 1 (-t is "
+            + String(args.seq_len)
+            + "); use -s 0 to turn sampling off"
+        )
+        _error_usage()
     if args.optimizer != "adamw" and args.optimizer != "muon":
         print("Invalid -opt '" + args.optimizer + "': expected adamw or muon")
         _error_usage()
