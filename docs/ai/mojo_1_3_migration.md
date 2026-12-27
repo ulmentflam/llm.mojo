@@ -233,6 +233,10 @@ baseline.
    max 0.6611 (envelope median<0.2, max<0.5), 4 depth-monotonicity violations.
    The 1.3 run prints the same summary lines as the 1.2 log. Treat it as a known-red
    gate and compare numbers, not the verdict.
+   **Update 2026-12-26:** root-caused. The gate's debug-state batch was swapped on
+   2026-10-22 and its thresholds had been fitted to the old one; no kernel
+   regressed. The gate was redesigned and is green:
+   [`fp8_grad_gate_batch_dependence.md`](fp8_grad_gate_batch_dependence.md).
 2. **`make test-python`'s `--last-failed` retry masked a collection error.**
    The 1.2 baseline "17 passed, 3 xfailed, exit 0" ran **17 of roughly 440
    tests**: a collection error failed the first pass and the retry reran only

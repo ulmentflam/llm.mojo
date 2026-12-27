@@ -1,41 +1,61 @@
 #!/usr/bin/env python3
 """Compare two grad-dump dirs (raw fp32 .bin per tensor). Reference = dir B.
 
-Usage: compare_grad_dumps.py <dir_test> <dir_ref> [--csv out.csv]
+Usage: compare_grad_dumps.py <dir_test> <dir_ref> --criteria backward|reference
+                             [--gate NAME] [--csv out.csv]
 
-Implements the recalibrated gradient gate from the compounding investigation
-(docs/ai/low_precision_gotchas.md, section E5) --
-NOT the original flat `cos>0.99 && relL2<0.1` per-tensor gate, which is
-structurally unsatisfiable for a real fp8 training step whose gradients
-traverse up to ~12 fp8 GEMMs.
+The fp8 gradient gate is two comparisons, because no single one can be both
+tight and stable (docs/ai/fp8_grad_gate_batch_dependence.md):
 
-Five criteria, ALL must pass for the overall gate to PASS:
-  (a) per-tensor cosine floor > 0.93 for EVERY tensor -- catches gradient-
-      direction reversal, the true optimizer-health failure a real bug causes.
-  (b) relL2 envelope (aggregate, not per-tensor pass/fail): median < 0.20,
-      max < 0.50 -- calibrated to the per-GEMM-verified quantization floors
-      (E4M3 ~0.026-0.036, E5M2 ~0.052) compounding across up to ~12 layers.
-  (c) depth-monotonicity: within each of the 12 per-layer tensor classes
-      (ln_1_gamma, ln_1_beta, qkv_weight, qkv_bias, attn_proj_weight,
-      attn_proj_bias, ln_2_gamma, ln_2_beta, fc_weight, fc_bias, proj_weight,
-      proj_bias), flag any single layer whose relL2 exceeds ~2x the local
-      trend (median of its immediate neighbors in layer-index order). A real
-      per-site quantization/state bug spikes one layer; physics (backprop
-      error compounding with depth) is smooth -- this is what actually
-      catches a per-site bug that the aggregate envelope (b) would hide.
+--criteria backward   test = fp8, ref = the SAME build with
+    -D LLMM_FP8_FWD_ONLY=1 (fp8 forward, bf16 backward). Both arms run the
+    identical forward, so every difference is the backward GEMMs' quantization
+    and nothing else. That error is small and nearly batch-independent
+    (per-tensor cosine >= 0.951 and >= 0.986 outside LayerNorm gamma, over 14
+    batches at two shapes), so the envelope can sit close enough to catch a
+    per-site bug:
+      (a) per-tensor cosine floor: > 0.97, or > 0.90 for LayerNorm gamma.
+      (b) relL2: median < 0.12; per tensor < 0.25, or < 0.50 for gamma.
+      (c) depth spike: outside gamma, no layer's relL2 above 3x the median
+          of its two neighbours in the same class. A wgrad fault touches one
+          tensor, so it stands out against its own class.
+    LayerNorm gamma gets its own bounds: dgamma[c] is a sum over B*T tokens
+    of signed terms that mostly cancel, so the same absolute error is a much
+    larger fraction of what is left.
+
+--criteria reference  test = fp8, ref = bf16. The fp8 forward rounds weights
+    and activations, so the two arms differentiate slightly different
+    functions. For most tensors that is a 15-20% relL2 difference, but for the
+    cancellation-heavy ones the size of the difference depends on the batch:
+    across nine 256-token batches the worst per-tensor cosine of a healthy
+    build ranged from 0.675 to 0.938. A per-tensor floor on this comparison
+    is therefore a statement about the batch, not the code, and min/max
+    statistics cannot be gated. What is stable is the bulk:
+      (a) cosine: median > 0.96, 10th percentile > 0.88.
+      (b) relL2: median < 0.30, 90th percentile < 0.55.
+    This catches gross faults (an operand dequantized by the wrong factor,
+    heavy saturation), in the forward or the backward. It does NOT see a mild
+    forward saturation; the per-GEMM kernel tests and the loss gates cover
+    the forward.
+
+Both profiles also require:
   (d) no NaN/Inf in either dump.
-  (e) non-triviality: no tensor is all-zero in either dump. (a)-(d) are all
-      RELATIVE -- they ask whether two dumps agree, and a tensor that is
-      all-zero in BOTH scores the best possible value on every one of them
-      (cosine 1.0, relL2 0.0, no depth spike, finite). That is the exact
-      tautology this gate was written to replace, and the exact failure that
-      let a dead bias-gradient kernel ship in six trained checkpoints
+  (e) non-triviality: no tensor is all-zero in either dump. Every criterion
+      above is RELATIVE -- it asks whether two dumps agree, and a tensor that
+      is all-zero in BOTH scores the best possible value on every one of them
+      (cosine 1.0, relL2 0.0, no depth spike, finite). That is the failure
+      that let a dead bias-gradient kernel ship in six trained checkpoints
       (docs/ai/dbias_scratch_overrun_silent_zero_bug.md). A dead tensor has
       to be the loudest result here, not the quietest.
 
-Exits nonzero (1) if any criterion is violated, with a clear per-criterion
-report. Exit 2 on usage/setup errors (missing files, shape mismatch, tensor
-count mismatch).
+Thresholds sit 1.35-2.2x outside the worst healthy value measured, and
+`make verify-fp8-grads-selftest` checks that injected scale faults still fail
+them. Change a threshold only together with that evidence: a gate tuned until
+it passes catches nothing.
+
+Exits 1 if any criterion is violated, with a per-criterion report and a final
+`result gate=NAME status=pass|fail` line. Exit 2 on usage/setup errors
+(missing files, shape mismatch, tensor set mismatch, no --criteria).
 """
 
 import glob
@@ -45,11 +65,26 @@ import sys
 
 import numpy as np
 
-# --- Gate thresholds (docs/ai/low_precision_gotchas.md section E5) ---
-COSINE_FLOOR = 0.93
-RELL2_MEDIAN_MAX = 0.20
-RELL2_MAX_MAX = 0.50
-DEPTH_SPIKE_RATIO = 2.0
+# Healthy ranges quoted beside each threshold are the worst value over the
+# calibration set in docs/ai/fp8_grad_gate_batch_dependence.md: dynamic scales
+# on nine B=4,T=64 batches and five B=4,T=1024 batches, static scales on four
+# B=4,T=1024 batches.
+BACKWARD = {
+    "cos_floor": 0.97,  # healthy min 0.9863 (wpe)
+    "cos_floor_gamma": 0.90,  # healthy min 0.9510
+    "rel_median": 0.12,  # healthy max 0.083
+    "rel_max": 0.25,  # healthy max 0.165 (wpe)
+    "rel_max_gamma": 0.50,  # healthy max 0.3225
+    "depth_ratio": 3.0,  # healthy max 2.04x
+}
+REFERENCE = {
+    "cos_median": 0.96,  # healthy min 0.9800
+    "cos_p10": 0.88,  # healthy min 0.9320
+    "rel_median": 0.30,  # healthy max 0.2222
+    "rel_p90": 0.55,  # healthy max 0.3815
+}
+# Classes whose gradient is a heavily cancelling sum over tokens.
+GAMMA_CLASSES = ("ln_1_gamma", "ln_2_gamma", "ln_f_gamma")
 # Local trend uses relL2 values themselves; guard against dividing by a
 # near-zero local trend on otherwise-tiny tensors (spurious spike flags).
 DEPTH_TREND_FLOOR = 0.01
@@ -95,14 +130,34 @@ def local_trend(values, i, radius=1):
     return float(np.median(neigh))
 
 
+def tensor_class(name):
+    m = LAYER_RE.match(name)
+    return m.group(1) if m else name
+
+
+def _arg(flag):
+    if flag in sys.argv:
+        i = sys.argv.index(flag)
+        if i + 1 < len(sys.argv):
+            return sys.argv[i + 1]
+        print(f"ERROR: {flag} needs a value")
+        sys.exit(2)
+    return None
+
+
 def main():
     if len(sys.argv) < 3:
         print(__doc__)
         sys.exit(2)
     dt, dr = sys.argv[1], sys.argv[2]
-    csv = None
-    if "--csv" in sys.argv:
-        csv = sys.argv[sys.argv.index("--csv") + 1]
+    csv = _arg("--csv")
+    criteria = _arg("--criteria")
+    gate = _arg("--gate") or f"fp8-grads-{criteria}"
+    if criteria not in ("backward", "reference"):
+        # No default: the two profiles answer different questions, and a
+        # silent fallback to the looser one would pass a backward bug.
+        print("ERROR: --criteria backward|reference is required")
+        sys.exit(2)
 
     a, b = load(dt), load(dr)
     keys = sorted(set(a) & set(b))
@@ -120,7 +175,7 @@ def main():
         print("ERROR: no matching tensors found")
         sys.exit(2)
 
-    rows = []  # (name, cosine, relL2, nonfinite_test, nonfinite_ref, size)
+    rows = []  # (name, cosine, relL2, nonfinite_test, nonfinite_ref, size, |x|, |y|)
     for k in keys:
         x, y = a[k], b[k]
         if x.shape != y.shape:
@@ -146,133 +201,197 @@ def main():
 
     cosv = np.array([r[1] for r in rows])
     relv = np.array([r[2] for r in rows])
+    is_gamma = {r[0]: tensor_class(r[0]) in GAMMA_CLASSES for r in rows}
+
+    def cos_floor(name):
+        return BACKWARD["cos_floor_gamma" if is_gamma[name] else "cos_floor"]
+
+    def rel_cap(name):
+        return BACKWARD["rel_max_gamma" if is_gamma[name] else "rel_max"]
 
     print(f"{'tensor':32s} {'cosine':>9s} {'relL2':>9s} {'flags':>8s}")
     for k, c, r, nnx, nny, sz, nx, ny in rows:
         flags = []
-        if c <= COSINE_FLOOR:
-            flags.append("COS")
+        if criteria == "backward":
+            if c <= cos_floor(k):
+                flags.append("COS")
+            if r >= rel_cap(k):
+                flags.append("REL")
         if nnx or nny:
             flags.append(f"NONFIN={nnx}/{nny}")
         print(f"{k:32s} {c:9.4f} {r:9.4f} {' '.join(flags):>8s}")
 
+    rel_median = float(np.median(relv))
+    cos_median = float(np.median(cosv))
+    cos_p10 = float(np.percentile(cosv, 10))
+    rel_p90 = float(np.percentile(relv, 90))
+
     print("\n=== SUMMARY ===")
     print(f"tensors: {len(rows)}")
     print(
-        f"cosine : min {cosv.min():.4f}  median {np.median(cosv):.4f}  max {cosv.max():.4f}"
+        f"cosine : min {cosv.min():.4f}  p10 {cos_p10:.4f}  median {cos_median:.4f}  max {cosv.max():.4f}"
     )
     print(
-        f"relL2  : min {relv.min():.4f}  median {np.median(relv):.4f}  max {relv.max():.4f}"
+        f"relL2  : min {relv.min():.4f}  median {rel_median:.4f}  p90 {rel_p90:.4f}  max {relv.max():.4f}"
     )
 
-    # --- Criterion (a): per-tensor cosine floor ---
-    cos_violations = [
-        (k, c) for k, c, r, nnx, nny, sz, nx, ny in rows if c <= COSINE_FLOOR
-    ]
-    crit_a = len(cos_violations) == 0
+    results = []  # (label, passed, detail, [extra lines])
 
-    # --- Criterion (b): relL2 envelope (aggregate) ---
-    rel_median = float(np.median(relv))
-    rel_max = float(relv.max())
-    crit_b = (rel_median < RELL2_MEDIAN_MAX) and (rel_max < RELL2_MAX_MAX)
+    if criteria == "backward":
+        # --- (a) per-tensor cosine floor, by class ---
+        cos_viol = [(k, c) for k, c, *_ in rows if c <= cos_floor(k)]
+        results.append(
+            (
+                f"(a) cosine floor >{BACKWARD['cos_floor']} "
+                f"(gamma >{BACKWARD['cos_floor_gamma']})",
+                not cos_viol,
+                f"{len(cos_viol)} tensor(s) at/below floor",
+                [
+                    f"{k:32s} cosine={c:.4f}"
+                    for k, c in sorted(cos_viol, key=lambda t: t[1])[:10]
+                ],
+            )
+        )
 
-    # --- Criterion (c): depth-monotonicity within each per-layer class ---
-    classes = {}
-    for k, c, r, nnx, nny, sz, nx, ny in rows:
-        m = LAYER_RE.match(k)
-        if m:
-            cls, layer = m.group(1), int(m.group(2))
-            classes.setdefault(cls, {})[layer] = r
-    depth_violations = []
-    for cls, layer_rel in sorted(classes.items()):
-        layers = sorted(layer_rel)
-        values = [layer_rel[layer] for layer in layers]
-        for idx, layer in enumerate(layers):
-            trend = local_trend(values, idx)
-            trend_floor = max(trend, DEPTH_TREND_FLOOR)
-            if values[idx] > DEPTH_SPIKE_RATIO * trend_floor:
-                depth_violations.append(
-                    (cls, layer, values[idx], trend, values[idx] / trend_floor)
-                )
-    crit_c = len(depth_violations) == 0
+        # --- (b) relL2 envelope: median, and a per-tensor cap by class ---
+        rel_viol = [(k, r) for k, c, r, *_ in rows if r >= rel_cap(k)]
+        results.append(
+            (
+                f"(b) relL2 median <{BACKWARD['rel_median']}, per tensor "
+                f"<{BACKWARD['rel_max']} (gamma <{BACKWARD['rel_max_gamma']})",
+                rel_median < BACKWARD["rel_median"] and not rel_viol,
+                f"median={rel_median:.4f}, {len(rel_viol)} tensor(s) at/above cap",
+                [
+                    f"{k:32s} relL2={r:.4f}"
+                    for k, r in sorted(rel_viol, key=lambda t: -t[1])[:10]
+                ],
+            )
+        )
 
-    # --- Criterion (d): NaN/Inf sentinel ---
+        # --- (c) depth spike within each per-layer class, gamma excluded ---
+        # The backward error falls smoothly from the first block to the last
+        # (it compounds along the backward path). A fault in one site's wgrad
+        # corrupts one tensor only, which shows as a spike against its
+        # neighbours long before it reaches the absolute caps above. Gamma
+        # classes are left out: their curve is ragged in healthy builds (2-5
+        # layers above 2x on every batch measured).
+        classes = {}
+        for k, c, r, *_ in rows:
+            m = LAYER_RE.match(k)
+            if m and not is_gamma[k]:
+                classes.setdefault(m.group(1), {})[int(m.group(2))] = r
+        depth_viol = []
+        for cls, layer_rel in sorted(classes.items()):
+            layers = sorted(layer_rel)
+            values = [layer_rel[layer] for layer in layers]
+            for idx, layer in enumerate(layers):
+                trend = max(local_trend(values, idx), DEPTH_TREND_FLOOR)
+                if values[idx] > BACKWARD["depth_ratio"] * trend:
+                    depth_viol.append(
+                        (cls, layer, values[idx], trend, values[idx] / trend)
+                    )
+        results.append(
+            (
+                f"(c) depth spike >{BACKWARD['depth_ratio']}x neighbours "
+                "(gamma excluded)",
+                not depth_viol,
+                f"{len(depth_viol)} violation(s)",
+                [
+                    f"{cls}_layer{layer:02d}: relL2={val:.4f} "
+                    f"local_trend={trend:.4f} ratio={ratio:.2f}x"
+                    for cls, layer, val, trend, ratio in depth_viol
+                ],
+            )
+        )
+    else:
+        # Bulk statistics only: see the module docstring for why no per-tensor
+        # floor or maximum can be gated on this comparison.
+        results.append(
+            (
+                f"(a) cosine median >{REFERENCE['cos_median']}, "
+                f"p10 >{REFERENCE['cos_p10']}",
+                cos_median > REFERENCE["cos_median"] and cos_p10 > REFERENCE["cos_p10"],
+                f"median={cos_median:.4f}, p10={cos_p10:.4f}",
+                [],
+            )
+        )
+        results.append(
+            (
+                f"(b) relL2 median <{REFERENCE['rel_median']}, "
+                f"p90 <{REFERENCE['rel_p90']}",
+                rel_median < REFERENCE["rel_median"] and rel_p90 < REFERENCE["rel_p90"],
+                f"median={rel_median:.4f}, p90={rel_p90:.4f}",
+                [],
+            )
+        )
+
+    # --- (d) NaN/Inf sentinel ---
     nonfin_total = sum(nnx + nny for _, _, _, nnx, nny, _, _, _ in rows)
-    crit_d = nonfin_total == 0
+    results.append(
+        (
+            "(d) NaN/Inf sentinel",
+            nonfin_total == 0,
+            f"{nonfin_total} nonfinite element(s) total",
+            [],
+        )
+    )
 
-    # --- Criterion (e): non-triviality ---
+    # --- (e) non-triviality ---
     # Every criterion above is RELATIVE: it asks whether two dumps agree. None
     # of them can distinguish "these agree" from "there is nothing here to
     # disagree about". A tensor that is all-zero in BOTH dumps scores the best
-    # possible result on every one of (a)-(d): cosine_rel_l2 returns 1.0 for
+    # possible result on every one of them: cosine_rel_l2 returns 1.0 for
     # cosine (the `nx == ny` branch, taken when both norms are 0) and 0.0 for
     # relL2 (the `ny > 0` guard falls through to `float(nx)` == 0.0), the depth
-    # check sees 0 <= 2*trend_floor, and zero is finite.
+    # check sees 0 <= ratio*trend_floor, and zero is finite.
     #
     # That is exactly the failure this gate was written to replace. A scratch
     # overrun left every matmul bias gradient bit-exactly zero for months, and
     # the test guarding it passed by comparing 0 to 0
     # (docs/ai/dbias_scratch_overrun_silent_zero_bug.md). A dead tensor must
     # therefore be the gate's loudest result, not its quietest.
-    empty_ref = [(k, ny) for k, c, r, nnx, nny, sz, nx, ny in rows if ny == 0.0]
-    empty_test = [
-        (k, nx) for k, c, r, nnx, nny, sz, nx, ny in rows if nx == 0.0 and ny > 0.0
-    ]
-    crit_e = not empty_ref and not empty_test
-
-    print("\n=== GATE CRITERIA (docs/ai/low_precision_gotchas.md E5) ===")
-    print(
-        f"(a) cosine floor >{COSINE_FLOOR}     : "
-        f"{'PASS' if crit_a else 'FAIL'} "
-        f"({len(cos_violations)} tensor(s) at/below floor)"
-    )
-    if cos_violations:
-        for k, c in sorted(cos_violations, key=lambda t: t[1])[:10]:
-            print(f"      {k:32s} cosine={c:.4f}")
-    print(
-        f"(b) relL2 envelope (median<{RELL2_MEDIAN_MAX}, max<{RELL2_MAX_MAX}): "
-        f"{'PASS' if crit_b else 'FAIL'} "
-        f"(median={rel_median:.4f}, max={rel_max:.4f})"
-    )
-    print(
-        f"(c) depth-monotonicity (>{DEPTH_SPIKE_RATIO}x local trend): "
-        f"{'PASS' if crit_c else 'FAIL'} "
-        f"({len(depth_violations)} violation(s))"
-    )
-    if depth_violations:
-        for cls, layer, val, trend, ratio in depth_violations:
-            print(
-                f"      {cls}_layer{layer:02d}: relL2={val:.4f} "
-                f"local_trend={trend:.4f} ratio={ratio:.2f}x"
-            )
-    print(
-        f"(d) NaN/Inf sentinel        : {'PASS' if crit_d else 'FAIL'} "
-        f"({nonfin_total} nonfinite element(s) total)"
-    )
-    print(
-        f"(e) non-triviality          : {'PASS' if crit_e else 'FAIL'} "
-        f"({len(empty_ref)} all-zero reference tensor(s), "
-        f"{len(empty_test)} all-zero test tensor(s))"
-    )
+    empty_ref = [k for k, c, r, nnx, nny, sz, nx, ny in rows if ny == 0.0]
+    empty_test = [k for k, c, r, nnx, nny, sz, nx, ny in rows if nx == 0.0 and ny > 0.0]
+    extra = []
     if empty_ref:
-        print(
-            "      All-zero in the REFERENCE dump. Criteria (a)-(d) score these"
+        extra.append(
+            "All-zero in the REFERENCE dump. The relative criteria score these"
             " as a perfect match against anything, so the gate above is blind"
             " to them. A gradient that is bit-exactly zero after a real step"
             " never got written:"
         )
-        for k, _ in empty_ref[:10]:
-            print(f"      {k}")
+        extra += empty_ref[:10]
     if empty_test:
-        print(
-            "      All-zero in the TEST dump while the reference is non-zero"
+        extra.append(
+            "All-zero in the TEST dump while the reference is non-zero"
             " -- the test arm produced no gradient at all for:"
         )
-        for k, _ in empty_test[:10]:
-            print(f"      {k}")
+        extra += empty_test[:10]
+    results.append(
+        (
+            "(e) non-triviality",
+            not empty_ref and not empty_test,
+            f"{len(empty_ref)} all-zero reference tensor(s), "
+            f"{len(empty_test)} all-zero test tensor(s)",
+            extra,
+        )
+    )
 
-    overall = crit_a and crit_b and crit_c and crit_d and crit_e
+    print(f"\n=== GATE CRITERIA ({criteria}) ===")
+    for label, ok, detail, lines in results:
+        print(f"{label}: {'PASS' if ok else 'FAIL'} ({detail})")
+        for line in lines:
+            print(f"      {line}")
+
+    overall = all(ok for _, ok, _, _ in results)
     print(f"\nOVERALL GATE: {'PASS' if overall else 'FAIL'}")
+    # One machine-readable verdict line (AGENTS.md, "Run output: LLM mode").
+    print(
+        f"result gate={gate} status={'pass' if overall else 'fail'} "
+        f"tensors={len(rows)} cos_min={cosv.min():.4f} cos_p10={cos_p10:.4f} "
+        f"cos_median={cos_median:.4f} rel_median={rel_median:.4f} "
+        f"rel_p90={rel_p90:.4f} rel_max={relv.max():.4f}"
+    )
 
     if csv:
         with open(csv, "w") as f:

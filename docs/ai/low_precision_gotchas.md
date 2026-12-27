@@ -532,6 +532,14 @@ point is 1.90×, under threshold. Future agents changing this gate should keep r
 small (1) rather than widen it — a wider window trades bug sensitivity for false
 positives on the naturally-noisy compounding curve.
 
+**Update 2026-12-26:** these numbers (0.9366 / 0.1742 / 0.4616, 0 violations)
+hold only on the batch they were measured on, the first 257 tokens of
+`tiny_shakespeare_train.bin`, which an older `train_gpt2.py` had written into
+this machine's untracked debug state. On eight other 256-token batches the
+same build fails (a)-(c). The gate now makes two comparisons, with different
+criteria; see
+[`fp8_grad_gate_batch_dependence.md`](fp8_grad_gate_batch_dependence.md).
+
 ### FF2 — Bit-stability confirmed: fp8's new kernels are deterministic
 
 **What:** Two identical fp8 10-step runs (same seed/checkpoint/data invocation)

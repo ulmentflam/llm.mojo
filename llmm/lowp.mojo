@@ -870,6 +870,15 @@ struct FP8StaticScaleD12:
     miss an early step's amax (a fresh, not-yet-adapted checkpoint's amax at
     steps 0-3 can be the largest of the whole run) and produce an unsafe
     scale.
+
+    The batch shape is part of "this data". The loss is a mean over B*T
+    tokens, so every backward operand scales as 1/(B*T): at B=4, T=64 the
+    `*_DOUTPUT` tensors are 16x larger than at the calibrated B*T=4096,
+    against a 2x safety factor, and they saturate. Measured on one backward
+    pass (fp8 backward vs bf16 backward on the same fp8 forward): the worst
+    per-tensor gradient cosine is 0.962-0.989 at B=4, T=1024 and
+    0.59-0.97 at B=4, T=64. A larger B*T than calibrated is safe (smaller
+    values only lose precision near the subnormals); a smaller one is not.
     """
 
     comptime QKV_INPUT = Float32(17.398058)
