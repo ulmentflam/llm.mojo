@@ -113,6 +113,11 @@ def _adamw_update[
     # as a plain arg (not Optional) to match the rest of this kernel's
     # "no null pointers / no Optionals in the hot path" style.
     t: UInt32,
+    # Index of `params_ptr[0]` in the full flat parameter vector, only
+    # consumed when `SR_MASTER_ENABLED` (see the SR counter below). `idx` is
+    # relative to `params_ptr`, so a caller that hands in an offset slice says
+    # here where that slice starts.
+    sr_offset: Int,
 ) -> None:
     # This mirrors llm.c's `adamw_update`: read the grad as fp32, keep both Adam
     # moments in fp32, and do the weight update in fp32 against the master copy.
@@ -186,14 +191,20 @@ def _adamw_update[
         )
         var sr_param = SIMD[DType.bfloat16, width]()
         comptime for lane in range(width):
-            # The counter is (step, idx + lane), with idx relative to
-            # params_ptr: unique per step and per element of THIS call, so
-            # repeated runs with the same seed are bit-identical. It is not
-            # unique across calls: a caller that updates the parameter vector
-            # as several offset slices in one step restarts idx at 0 for each
-            # slice, so element i of every slice draws the same random bits
-            # (see rng_step_counter).
-            var counter = rng_step_counter(UInt64(t), UInt64(idx + lane))
+            # The counter is (step, element's index in the full flat
+            # parameter vector). `idx` alone is relative to params_ptr and
+            # restarts at 0 for every call, so a caller that updates the
+            # vector as several offset slices in one step (the Muon AdamW
+            # ranges, a ZeRO rank's shard, the untied head) would hand
+            # element i of every slice the same random bits, and every rank
+            # the same stream for different parameters. Adding the slice's
+            # start, `sr_offset`, keys each draw by the parameter itself:
+            # the rounding of a given weight at a given step is the same
+            # whatever the slicing, rank count or ZeRO stage, and a fixed
+            # seed replays bit-identically (see rng_step_counter).
+            var counter = rng_step_counter(
+                UInt64(t), UInt64(sr_offset + idx + lane)
+            )
             sr_param[lane] = sr_cast_bf16(
                 param[lane], SR_MASTER_SEED, counter, SR_MASTER_STREAM
             )
@@ -225,6 +236,7 @@ def adamw_update_cpu[
     beta1_correction: Scalar[DType.float32],
     beta2_correction: Scalar[DType.float32],
     t: UInt32,
+    sr_offset: Int,
 ) raises -> None:
     var num_chunks = (num_params + CHUNK_SIZE - 1) // CHUNK_SIZE
 
@@ -247,6 +259,7 @@ def adamw_update_cpu[
             beta2_correction,
             base,
             t,
+            sr_offset,
         }:
             var idx = base + local
             _adamw_update[dtype, w, aligned=False](
@@ -261,11 +274,83 @@ def adamw_update_cpu[
                 beta1_correction,
                 beta2_correction,
                 t,
+                sr_offset,
             )
 
         vectorize[width, unroll_factor=UNROLL](count, _simd)
 
     traced_parallelize["adamw_update"](_chunk, num_chunks)
+
+
+@always_inline
+def _adamw_update_gpu_thread[
+    dtype: DType,
+    width: Int,
+](
+    num_params_arg: Int64,
+    params_ptr: MutKernelPtr[dtype],
+    grads_ptr: ImmutKernelPtr[dtype],
+    master_ptr: MutKernelPtr[DType.float32],
+    has_master_flag: UInt8,
+    m_ptr: MutKernelPtr[DType.float32],
+    v_ptr: MutKernelPtr[DType.float32],
+    learning_rate: Scalar[DType.float32],
+    beta1: Scalar[DType.float32],
+    beta2: Scalar[DType.float32],
+    eps: Scalar[DType.float32],
+    weight_decay: Scalar[DType.float32],
+    grad_scale: Scalar[DType.float32],
+    beta1_correction: Scalar[DType.float32],
+    beta2_correction: Scalar[DType.float32],
+    t: UInt32,
+    sr_offset: Int,
+) -> None:
+    """One GPU thread's share of the update: `width` consecutive elements.
+    Shared by the two kernel entry points below, which differ only in whether
+    they carry `sr_offset` as a kernel argument."""
+    var num_params = Int(num_params_arg)
+    var config = AdamWConfig(
+        learning_rate=learning_rate,
+        beta1=beta1,
+        beta2=beta2,
+        eps=eps,
+        weight_decay=weight_decay,
+        grad_scale=grad_scale,
+    )
+    var has_master = has_master_flag != 0
+    var idx = Int((block_idx.x * block_dim.x + thread_idx.x) * width)
+    if idx + width <= num_params:
+        _adamw_update[dtype, width, aligned=True](
+            idx,
+            params_ptr,
+            grads_ptr,
+            master_ptr,
+            has_master,
+            m_ptr,
+            v_ptr,
+            config,
+            beta1_correction,
+            beta2_correction,
+            t,
+            sr_offset,
+        )
+    elif idx < num_params:
+        # Last vector straddles num_params so handle the remainder one element at a time.
+        for i in range(idx, num_params):
+            _adamw_update[dtype, 1, aligned=True](
+                i,
+                params_ptr,
+                grads_ptr,
+                master_ptr,
+                has_master,
+                m_ptr,
+                v_ptr,
+                config,
+                beta1_correction,
+                beta2_correction,
+                t,
+                sr_offset,
+            )
 
 
 def adamw_update_gpu[
@@ -291,47 +376,73 @@ def adamw_update_gpu[
     beta2_correction: Scalar[DType.float32],
     t: UInt32,
 ) -> None:
-    var num_params = Int(num_params_arg)
-    var config = AdamWConfig(
-        learning_rate=learning_rate,
-        beta1=beta1,
-        beta2=beta2,
-        eps=eps,
-        weight_decay=weight_decay,
-        grad_scale=grad_scale,
+    """The kernel of the default (round-to-nearest-even) build. Nothing reads
+    `sr_offset` there, so it is not a kernel argument at all: the constant 0
+    below folds away."""
+    _adamw_update_gpu_thread[dtype, width](
+        num_params_arg,
+        params_ptr,
+        grads_ptr,
+        master_ptr,
+        has_master_flag,
+        m_ptr,
+        v_ptr,
+        learning_rate,
+        beta1,
+        beta2,
+        eps,
+        weight_decay,
+        grad_scale,
+        beta1_correction,
+        beta2_correction,
+        t,
+        0,
     )
-    var has_master = has_master_flag != 0
-    var idx = Int((block_idx.x * block_dim.x + thread_idx.x) * width)
-    if idx + width <= num_params:
-        _adamw_update[dtype, width, aligned=True](
-            idx,
-            params_ptr,
-            grads_ptr,
-            master_ptr,
-            has_master,
-            m_ptr,
-            v_ptr,
-            config,
-            beta1_correction,
-            beta2_correction,
-            t,
-        )
-    elif idx < num_params:
-        # Last vector straddles num_params so handle the remainder one element at a time.
-        for i in range(idx, num_params):
-            _adamw_update[dtype, 1, aligned=True](
-                i,
-                params_ptr,
-                grads_ptr,
-                master_ptr,
-                has_master,
-                m_ptr,
-                v_ptr,
-                config,
-                beta1_correction,
-                beta2_correction,
-                t,
-            )
+
+
+def adamw_update_sr_gpu[
+    dtype: DType,
+    width: Int = 4,
+](
+    num_params_arg: Int64,
+    params_ptr: MutKernelPtr[dtype],
+    grads_ptr: ImmutKernelPtr[dtype],
+    master_ptr: MutKernelPtr[DType.float32],
+    has_master_flag: UInt8,
+    m_ptr: MutKernelPtr[DType.float32],
+    v_ptr: MutKernelPtr[DType.float32],
+    learning_rate: Scalar[DType.float32],
+    beta1: Scalar[DType.float32],
+    beta2: Scalar[DType.float32],
+    eps: Scalar[DType.float32],
+    weight_decay: Scalar[DType.float32],
+    grad_scale: Scalar[DType.float32],
+    beta1_correction: Scalar[DType.float32],
+    beta2_correction: Scalar[DType.float32],
+    t: UInt32,
+    sr_offset_arg: Int64,
+) -> None:
+    """The kernel of a `-D LLMM_SR_MASTER=1` build: `adamw_update_gpu` plus
+    the slice's flat start, which the stochastic-rounding counter needs."""
+    _adamw_update_gpu_thread[dtype, width](
+        num_params_arg,
+        params_ptr,
+        grads_ptr,
+        master_ptr,
+        has_master_flag,
+        m_ptr,
+        v_ptr,
+        learning_rate,
+        beta1,
+        beta2,
+        eps,
+        weight_decay,
+        grad_scale,
+        beta1_correction,
+        beta2_correction,
+        t,
+        Int(sr_offset_arg),
+    )
 
 
 def adamw_update[
@@ -349,7 +460,18 @@ def adamw_update[
     t: UInt32,
     config: AdamWConfig,
     ctx: DeviceContext,
+    sr_offset: Int = 0,
 ) raises:
+    """One AdamW step over `num_params` elements; every pointer already points
+    at the first of them.
+
+    `sr_offset` is the index of that first element in the full flat parameter
+    vector. It only matters under `-D LLMM_SR_MASTER=1`, where it keys the
+    stochastic-rounding draw of element i by `sr_offset + i`: a caller that
+    updates the vector as several offset slices (or one rank's ZeRO shard)
+    passes each slice's flat start, whatever buffer layout the pointers
+    themselves use, so every parameter rounds with its own draw. The default 0
+    is right for a call that covers the whole vector."""
     # Bias-correction denominators (1 - beta**t), matching llm.c; the kernel
     # divides the moments by these to form m_hat / v_hat. `Float32(t)` is a
     # constructor promotion (not a numeric cast), the natural exponent type for
@@ -372,6 +494,7 @@ def adamw_update[
             beta1_correction,
             beta2_correction,
             t,
+            sr_offset,
         )
     elif is_gpu[target]():
         comptime BLOCK_SIZE = 256
@@ -381,29 +504,55 @@ def adamw_update[
         var num_threads = (num_params + width - 1) // width
         var num_blocks = grid_elems(num_threads, BLOCK_SIZE)
 
-        comptime gpu_kernel = adamw_update_gpu[dtype, width]
-        var compiled = dev_ctx.compile_function[gpu_kernel]()
-        dev_ctx.enqueue_function(
-            compiled,
-            Int64(num_params),
-            params_ptr,
-            grads_ptr,
-            master_ptr,
-            UInt8(1) if has_master else UInt8(0),
-            m_ptr,
-            v_ptr,
-            config.learning_rate,
-            config.beta1,
-            config.beta2,
-            config.eps,
-            config.weight_decay,
-            config.grad_scale,
-            beta1_correction,
-            beta2_correction,
-            t,
-            grid_dim=(num_blocks,),
-            block_dim=(BLOCK_SIZE,),
-        )
+        comptime if SR_MASTER_ENABLED:
+            comptime sr_kernel = adamw_update_sr_gpu[dtype, width]
+            var compiled_sr = dev_ctx.compile_function[sr_kernel]()
+            dev_ctx.enqueue_function(
+                compiled_sr,
+                Int64(num_params),
+                params_ptr,
+                grads_ptr,
+                master_ptr,
+                UInt8(1) if has_master else UInt8(0),
+                m_ptr,
+                v_ptr,
+                config.learning_rate,
+                config.beta1,
+                config.beta2,
+                config.eps,
+                config.weight_decay,
+                config.grad_scale,
+                beta1_correction,
+                beta2_correction,
+                t,
+                Int64(sr_offset),
+                grid_dim=(num_blocks,),
+                block_dim=(BLOCK_SIZE,),
+            )
+        else:
+            comptime gpu_kernel = adamw_update_gpu[dtype, width]
+            var compiled = dev_ctx.compile_function[gpu_kernel]()
+            dev_ctx.enqueue_function(
+                compiled,
+                Int64(num_params),
+                params_ptr,
+                grads_ptr,
+                master_ptr,
+                UInt8(1) if has_master else UInt8(0),
+                m_ptr,
+                v_ptr,
+                config.learning_rate,
+                config.beta1,
+                config.beta2,
+                config.eps,
+                config.weight_decay,
+                config.grad_scale,
+                beta1_correction,
+                beta2_correction,
+                t,
+                grid_dim=(num_blocks,),
+                block_dim=(BLOCK_SIZE,),
+            )
     else:
         raise Error("Invalid target")
 

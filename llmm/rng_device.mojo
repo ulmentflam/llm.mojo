@@ -72,6 +72,14 @@
 # dgrad/wgrad d_output; 6 = muon param store. New SR call sites take the next
 # id and record it here.
 #
+# Streams 1 and 6 count with `rng_step_counter(step, i)`, i = the weight's
+# index in the full flat parameter vector, never its index inside whatever
+# slice, shard or owner-space buffer the optimizer call happens to be handed
+# (`sr_offset` in adamw_update, `sr_offset`/`sr_stride` in MuonGroup). A
+# weight's rounding at a given step is then a property of the weight: it does
+# not change with the rank count or ZeRO stage, and no two weights share a
+# draw.
+#
 # All functions here are plain `def`s over scalar `UInt64`/`UInt32`/`Float32`
 # math — no `is_gpu[target]()`/`is_cpu[target]()` branching, unlike the
 # fp8/bf16 *kernel* dispatch elsewhere in this tree. There is nothing
@@ -113,6 +121,10 @@ comptime SR_SEED = UInt64(get_defined_int["LLMM_SR_SEED", 1746221221]())
 # store uses the plain `param.cast[dtype]()` RNE path. Only valid for a bf16
 # param store; fp8/fp4 encoders are not wired through it.
 comptime SR_MASTER_ENABLED = is_defined["LLMM_SR_MASTER"]()
+
+# Largest parameter count the master-store SR counter can index:
+# `rng_step_counter` keeps the element index in the low 32 bits.
+comptime SR_MAX_PARAMETERS = 1 << U32_BITS
 
 
 # ===----------------------------------------------------------------------=== #
