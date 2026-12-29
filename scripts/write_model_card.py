@@ -10,6 +10,8 @@ rather than edited.
 
 Numbers come from docs/ai/v2_arm_results/<arm>.json, written by
 record_arm_result.py from the run's train.log and make eval output.
+The card and a copy of the project's LICENSE are written together so an upload
+keeps the model's MITNC-1.0 terms separate from the training dataset's license.
 """
 
 import argparse
@@ -45,7 +47,9 @@ def main() -> int:
     lo, hi = (100 * x for x in r["hellaswag_ci95"])
 
     card = f"""---
-license: odc-by
+license: other
+license_name: mitnc-1.0
+license_link: LICENSE
 language:
 - en
 library_name: transformers
@@ -123,10 +127,23 @@ make build-bf16 WORLD_SIZE=7
 ```
 
 See the launcher for this arm's exact flags.
+
+## License
+
+The original model weights and training artifacts in this repository are
+released under the **MIT + NO CLAUDE License (MITNC-1.0)**; see [LICENSE](LICENSE).
+This is a source-available license with MIT-style permissions and an explicit
+Anthropic exclusion. Independent users retain their choice of tools under
+Section 2(c).
+
+FineWeb and third-party tokenizer files retain their original terms and
+attribution requirements; this license does not relicense those materials.
 """
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(card)
-    print(f"[write_model_card] wrote {args.out} for {args.arm}")
+    license_path = args.out.parent / "LICENSE"
+    license_path.write_bytes((REPO_ROOT / "LICENSE").read_bytes())
+    print(f"[write_model_card] wrote {args.out} and {license_path} for {args.arm}")
     return 0
 
 

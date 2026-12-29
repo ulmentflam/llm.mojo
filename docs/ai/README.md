@@ -120,6 +120,7 @@ outcome, the older one says so in its first lines.
 ## Project
 
 - [license_and_attribution_cleanup.md](license_and_attribution_cleanup.md): the MITNC-1.0 license change and the attribution rewrite of main's history
+- [huggingface_model_license_rollout_2026-12-29.md](huggingface_model_license_rollout_2026-12-29.md): hosted model license files and card metadata, upstream terms, and unchanged weight hashes
 
 ## Data
 
@@ -128,4 +129,4 @@ outcome, the older one says so in its first lines.
 
 ## AI use statement
 
-Written with AI assistance (AI coding tools), directed by Evan Owen.
+Written with AI assistance (AI coding tools; latest index update: Codex, GPT-6), directed by Evan Owen.

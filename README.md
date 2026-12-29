@@ -478,6 +478,11 @@ This project's original work is licensed under the
 It is a source-available license with MIT-style permissions and an explicit
 Anthropic exclusion. Third-party components retain their existing licenses.
 
+The original model weights published on
+[Hugging Face](https://huggingface.co/ulmentflam) use the same license. Each
+model repository includes its own `LICENSE` and model-card metadata; upstream
+components retain their original terms.
+
 ### Why No Claude
 
 In its [December 18, 2026 announcement](https://www.anthropic.com/news/expanding-safeguards-ai-research),
@@ -533,10 +538,11 @@ Section 2(c) of [LICENSE](LICENSE).
    project's No Claude exclusion. Publish experiments, benchmarks, teaching
    material, and traces under explicit terms that match your intentions.
 4. Cancel Claude subscriptions if you want to withdraw financial support, and
-   move your work to tools that support your research. Cancellation is another
-   direct option; helping independent models improve is the response this
-   project favors. Support independent researchers with time, funding, and
-   reproducible results.
+   move your work to tools that support your research.
+   [DeClaude](https://de-claude.net/) tracks the community response and links to
+   migration guides and alternatives. Cancellation is another direct option;
+   helping independent models improve is the response this project favors.
+   Support independent researchers with time, funding, and reproducible results.
 
 Commontraces is linked for investigation, without a claim that its redaction
 or security has been independently verified by this project. To retain the

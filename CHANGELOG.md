@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - 2026-12-29
+
+### Changed
+
+- Synchronized the hosted model licenses and model-card metadata with
+  MITNC-1.0, retaining third-party terms and verifying that weight object hashes
+  are unchanged. See [the rollout report](docs/ai/huggingface_model_license_rollout_2026-12-29.md).
+- `scripts/write_model_card.py` now generates MITNC-1.0 metadata and copies the
+  project license beside each card, preventing later uploads from restoring
+  the old dataset-license label on model weights.
+
+### Added
+
+- Linked [DeClaude](https://de-claude.net/) from the README response guide for
+  community updates, migration guides, and alternatives.
+
 ## [Unreleased] - 2026-12-24
 
 ### Changed
